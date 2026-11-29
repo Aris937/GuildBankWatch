@@ -1,0 +1,17 @@
+## Interface: 16001
+## Title: Guild Bank Watch
+## Notes: Archive le journal de la banque de guilde.
+## Author: Aris
+## Version: 2.8.1
+## SavedVariables: GuildBankWatchDB
+
+ThemeChoice.lua
+Core.lua
+History.lua
+Analysis.lua
+Widgets.lua
+Themes.lua
+UI.lua
+Lottery.lua
+Stats.lua
+MinimapButton.lua

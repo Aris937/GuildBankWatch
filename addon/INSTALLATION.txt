@@ -1,0 +1,33 @@
+GUILD BANK WATCH (WoW Forever)
+
+
+INSTALLER OU METTRE À JOUR (le plus simple)
+
+1. Télécharge le lanceur : https://guildbankwatch.ariis.workers.dev/download
+2. Lance GuildBankWatchLauncher.exe. Si Windows affiche "Windows a protégé
+   votre ordinateur", clique "Informations complémentaires", puis
+   "Exécuter quand même".
+3. Clique "Installer" (ou "Mettre à jour"). Si le jeu est ouvert, relance-le.
+
+Le lanceur trouve le jeu tout seul et te montre chaque nouvelle version.
+Garde-le : il sert aussi à désinstaller et à préparer les logs (bouton Logs).
+
+
+À LA MAIN (sans le lanceur)
+
+1. Ferme le jeu.
+2. Copie le dossier GuildBankWatch dans :
+   World of Warcraft\_forever_\Interface\AddOns\
+   (pas de dossier dans un dossier : AddOns\GuildBankWatch\GuildBankWatch.toc)
+3. Lance le jeu. Si l'addon est marqué périmé (bouton AddOns), coche
+   "Charger les addons périmés".
+
+Pour une mise à jour : remplace le dossier GuildBankWatch, puis tape /reload.
+Ne supprime jamais le dossier WTF.
+
+
+EN JEU
+
+Rien à faire : l'addon travaille tout seul.
+
+L'addon n'utilise que ce que Blizzard permet aux addons.

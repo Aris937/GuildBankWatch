@@ -1,0 +1,3268 @@
+-- Guild Bank Watch - Core
+--
+-- Le journal Blizzard ne garde que les ~25 dernières lignes par onglet, avec une
+-- heure approximative ("il y a X heures"). Cet addon :
+--   1. interroge chaque onglet un par un quand la banque est ouverte (et toutes les 20 s),
+--      et lit chaque journal dès qu'il arrive,
+--   2. recolle chaque nouveau journal sur ce qu'il a déjà vu (alignement de séquence),
+--      donc pas de doublon, même pour des actions identiques répétées,
+--   3. signale un "trou" si plus de 25 actions ont eu lieu entre deux lectures,
+--   4. partage les nouvelles lignes avec les officiers connectés (en messages privés d'addon,
+--      recollées de la même façon, donc pas de doublon même si 10 officiers voient la même ligne),
+--   5. range l'historique en colonnes (peu de mémoire) et l'écrit en lignes compactes
+--      dans la sauvegarde (fichier léger, chargement rapide),
+--   6. suit le roster de la guilde (classe, rang, arrivées et départs) pour l'analyse,
+--   7. envoie l'historique à qui l'installe ou revient après une absence (History.lua),
+--   8. fait de chaque joueur qui a l'addon un témoin : ce qu'il lit est partagé, marqué
+--      "non vérifié" tant qu'un officier ou un second témoin ne l'a pas vu, et démenti si un
+--      lecteur de confiance lit ce passage du journal sans y trouver la ligne,
+--   9. ne montre rien aux joueurs hors des rangs de confiance de la guilde : ni fenêtre, ni
+--      /gbw, ni message. Leur addon lit la banque quand ils l'ouvrent et l'envoie aux officiers
+--      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
+
+local ADDON, ns = ...
+local VERSION = "2.8.1"
+local GBW = CreateFrame("Frame")
+ns.GBW = GBW
+
+local PREFIX        = "GBWatch3"
+local HPREFIX       = "GBWatchH"   -- l'historique envoyé à un joueur, en privé (History.lua)
+local MAX_ENTRIES   = 100000   -- historique local max
+local MAX_OUTBOX    = 10000    -- lignes en attente pour Discord (si activé)
+local SEQ_KEEP      = 400      -- lignes de journal gardées par onglet pour recoller
+local MAX_SEGMENTS  = 40
+local MOVES_KEEP    = 300
+local ANCHORS       = 3        -- lignes d'ancrage envoyées autour des nouvelles lignes
+local RESCAN_EVERY  = 20       -- secondes, tant que la banque est ouverte
+local QUERY_TIMEOUT = 4
+local SEND_INTERVAL = 1.1      -- 1 message de synchro par seconde (limite Blizzard)
+local MAX_QUEUE_AGE = 6 * 3600 -- messages de synchro plus vieux : abandonnés
+local MEMBER_WAIT   = 3 * 86400 -- les lectures d'un membre attendent un officier connecté, 3 jours au plus
+local VIEWER_WAIT   = 120      -- celles d'un officier, le temps que les autres se fassent connaître
+local POST_MAX      = 400      -- morceaux de journal en attente au plus (le plus vieux part d'abord)
+local WSEQ_KEEP     = 1000     -- lignes des témoins gardées par onglet : celles d'un membre arrivent parfois tard
+local SLACK         = 120      -- marge pour la latence : deux lectures d'une même ligne diffèrent de moins d'une heure
+local FULL_LOG      = 25       -- lignes gardées par Blizzard dans chaque journal
+local ROSTER_EVERY  = 60       -- relecture du roster au plus toutes les 60 s
+local FRESH_ALERT   = 3 * 3600 -- on n'alerte que sur des lignes récentes
+local DEFAULT_TRUST = 2        -- rangs de confiance sans réglage : du chef aux officiers (rang 2 chez nous)
+local MAX_RANK      = 9        -- le jeu a 10 rangs de guilde au plus : 0 à 9
+
+GBW.dataVersion = 0   -- change à chaque ligne archivée
+GBW.linked = {}       -- les guildes dont les séquences ont retrouvé leurs lignes d'archive depuis la connexion
+GBW.infoVersion = 0   -- change quand le roster, les prix ou les réglages changent
+
+local bankOpen = false
+local ticker
+local scanQueue, scanPending, scanToken = {}, nil, nil
+local visitAdded = 0
+local sendQueue = {}
+local postQueue = {}         -- les morceaux de journal, envoyés en privé
+local sendTicker
+local rosterRank, rosterBuiltAt = {}, -1000
+local rosterOnline = {}
+local rx = {}                 -- morceaux de synchro en cours de réception
+local refreshPending, infoPending = false, false
+local alertBudget, alertReset = 0, 0
+
+GBW.TYPE_LABEL = {
+    deposit        = "Dépôt",
+    withdraw       = "Retrait",
+    move           = "Déplacement",
+    repair         = "Réparation",
+    withdrawForTab = "Achat d'onglet",
+    buyTab         = "Achat d'onglet",
+    depositSummary = "Dépôt auto",
+    gap            = "Trou possible",
+}
+
+local talking = false        -- une commande tapée par quelqu'un qui voit l'addon : elle lui répond jusqu'au bout
+local function Print(msg)
+    if not talking and GBW.Viewer and not GBW.Viewer() then return end      -- un membre ne voit rien de l'addon
+    DEFAULT_CHAT_FRAME:AddMessage("|cffd9b35cGuild Bank Watch|r " .. tostring(msg))
+end
+GBW.Print = Print
+
+-- ---------------------------------------------------------------------------
+-- Utilitaires
+-- ---------------------------------------------------------------------------
+local function Realm()
+    local r = GetNormalizedRealmName and GetNormalizedRealmName()
+    if not r or r == "" then r = (GetRealmName() or ""):gsub("[%s%-]", "") end
+    return r
+end
+
+local function FullName(name)
+    if not name or name == "" then return nil end
+    if name:find("-", 1, true) then return name end
+    return name .. "-" .. Realm()
+end
+GBW.FullName = FullName
+GBW.VERSION = VERSION
+
+-- Sur WoW Forever, UnitName("player") ne rend que le prénom (« Prénom ») alors que la liste de
+-- guilde, le journal de la banque et les expéditeurs des messages disent « Prénom Nom ». Notre
+-- nom est donc celui que la guilde nous donne (GBW.fullName : retrouvé par ReadRoster, gardé dans
+-- la sauvegarde pour la connexion suivante). Sans lui, tout ce qui nous compare aux autres se
+-- trompait : notre confiance (l'historique servi comme un simple témoin), nos propres messages
+-- pris pour ceux d'un autre, nos lectures envoyées à nous-même.
+local function Me() return GBW.fullName or FullName(UnitName("player")) or "?" end
+-- sous quoi ce nom est gardé dans la sauvegarde : l'identifiant du personnage si le jeu le donne
+-- (deux personnages d'un même compte peuvent avoir le même prénom), sinon le prénom
+local function MeKey()
+    return (UnitGUID and UnitGUID("player")) or FullName(UnitName("player")) or "?"
+end
+
+-- clé d'un joueur (avec son royaume), mise en cache : appelée pour chaque ligne analysée
+local keyCache = {}
+function GBW.Key(who)
+    local k = keyCache[who]
+    if not k then
+        k = FullName(who) or "?"
+        keyCache[who] = k
+    end
+    return k
+end
+
+-- nom affiché : sans le royaume quand c'est le nôtre
+local shortCache = {}
+function GBW.Short(name)
+    if not name or name == "" then return "?" end
+    local s = shortCache[name]
+    if not s then
+        local base, realm = name:match("^([^%-]+)%-(.+)$")
+        if base and realm == Realm() then s = base else s = name end
+        shortCache[name] = s
+    end
+    return s
+end
+
+-- retire les caractères qui casseraient la synchro, la sauvegarde ou le fichier Discord
+local function Clean(s, maxLen)
+    s = tostring(s == nil and "" or s):gsub("[;\t\"\\|\r\n]", " ")
+    if maxLen and #s > maxLen then
+        local cut = maxLen
+        while cut > 0 do               -- ne pas couper un caractère accentué en deux
+            local b = s:byte(cut + 1)
+            if not b or b < 0x80 or b >= 0xC0 then break end
+            cut = cut - 1
+        end
+        s = s:sub(1, cut)
+    end
+    return s
+end
+GBW.Clean = Clean
+
+local function Split(s, sep)
+    local out, start = {}, 1
+    while true do
+        local i = s:find(sep, start, true)
+        if not i then out[#out + 1] = s:sub(start); return out end
+        out[#out + 1] = s:sub(start, i - 1)
+        start = i + 1
+    end
+end
+
+local function TrimFront(list, max)
+    local n = #list
+    local extra = n - max
+    if extra <= 0 then return end
+    for i = 1, n - extra do list[i] = list[i + extra] end
+    for i = n - extra + 1, n do list[i] = nil end
+end
+
+local function ItemID(link)
+    if not link then return nil end
+    return tonumber(link:match("item:(%d+)"))
+end
+
+local function ItemName(link)
+    if not link then return nil end
+    return link:match("%[(.-)%]")
+end
+GBW.ItemName = ItemName
+
+local function ItemSig(ttype, who, id, name, n, tab1, tab2)
+    return table.concat({ ttype, who or "?", tostring(id or name or "?"), tostring(n or 0),
+        tostring(tab1 or ""), tostring(tab2 or "") }, "|")
+end
+
+local function MoneySig(ttype, who, amount)
+    return table.concat({ ttype, who or "?", tostring(amount or 0) }, "|")
+end
+
+local function Offset(y, mo, d, h)
+    return (y or 0) * 31536000 + (mo or 0) * 2592000 + (d or 0) * 86400 + (h or 0) * 3600
+end
+
+-- précision de l'heure donnée par Blizzard selon l'âge de la ligne
+local function Granularity(o)
+    if not o then return 86400 + 3600 end
+    if o >= 28 * 86400 then return 31 * 86400 end
+    if o >= 86400 then return 86400 + 3600 end
+    return 3600
+end
+
+-- Une ligne lue avant que le jeu connaisse le nom du joueur ("Inconnu") est la même que cette
+-- ligne relue avec son nom : seules les autres parties de la signature comptent.
+-- De même pour l'objet : le jeu ne donne pas le lien d'un objet que ce client n'a jamais vu, même
+-- après l'attente de NAME_WAIT. La ligne est alors lue sans numéro ni nom d'objet ("?" dans sa
+-- signature), et c'est la même ligne que celle qu'un autre client lit avec son objet. Jusqu'à la
+-- 2.5.1 elle ne se recollait sur rien : elle entrait en double, empêchait tout son journal de se
+-- recoller (ses autres lignes entraient une seconde fois), et la lecture d'un officier la
+-- démentait chez le membre qui l'avait envoyée.
+local UNKNOWN = "Inconnu"
+GBW.UNKNOWN = UNKNOWN
+local NOITEM = "|?|"
+local function SameButWho(x, y)
+    local a1, a3 = x:match("^([^|]*)|[^|]*|(.*)$")
+    local b1, b3 = y:match("^([^|]*)|[^|]*|(.*)$")
+    return a1 ~= nil and a1 == b1 and a3 == b3
+end
+
+-- deux signatures de lignes d'objet, à un nom de joueur ou à un objet pas encore connus près
+local function SameLoose(x, y)
+    local a1, a2, a3, a4 = x:match("^([^|]*)|([^|]*)|([^|]*)|(.*)$")
+    if not a1 then return false end
+    local b1, b2, b3, b4 = y:match("^([^|]*)|([^|]*)|([^|]*)|(.*)$")
+    return b1 ~= nil and a1 == b1 and a4 == b4
+        and (a2 == b2 or a2 == UNKNOWN or b2 == UNKNOWN)
+        and (a3 == b3 or a3 == "?" or b3 == "?")
+end
+
+-- deux signatures sont celles d'une même ligne, à un nom ou à un objet pas encore connus près
+local function SameSig(x, y)
+    if x == y then return true end
+    if x:find(NOITEM, 1, true) or y:find(NOITEM, 1, true) then return SameLoose(x, y) end
+    if not (x:find("|Inconnu|", 1, true) or y:find("|Inconnu|", 1, true)) then return false end
+    return SameButWho(x, y)
+end
+
+local function Same(a, b)
+    if not SameSig(a.sig, b.sig) then return false end
+    local tol = math.max(Granularity(a.o), Granularity(b.o)) + SLACK
+    return math.abs(a.t - b.t) <= tol
+end
+
+local function MoneyTabIndex()
+    return (MAX_GUILDBANK_TABS or 8) + 1
+end
+
+local function Secret(v)
+    return issecretvalue and issecretvalue(v)
+end
+
+-- ---------------------------------------------------------------------------
+-- Rangement de l'historique
+-- ---------------------------------------------------------------------------
+-- En mémoire, l'historique d'une guilde est rangé en colonnes (guild.E.t[i], .kt[i]...),
+-- triées par heure : une seule table par colonne au lieu d'une table par ligne.
+--   t    heure (epoch, approximative)
+--   kt   sorte et type en code court : "iw" objet retiré, "md" or déposé, "g" trou...
+--   who  joueur tel que donné par le journal
+--   id   numéro de l'objet (false pour l'or)
+--   n    quantité, ou montant en pièces de cuivre pour l'or
+--   tab  onglet (false pour l'or)
+--   name nom de l'objet, ou nom de l'onglet pour un trou
+--   ex   "onglet1,onglet2" pour un déplacement, "#chaîne d'objet" si le lien porte plus que l'id
+--   at   heure à laquelle la ligne est entrée dans NOTRE archive (pour envoyer à un joueur ce
+--        qui est arrivé pendant son absence)
+--   v    2 vérifiée (lue par nous, par un officier, ou par deux témoins), 1 non vérifiée
+--        (un seul témoin), -1 démentie (un lecteur de confiance a lu ce passage sans elle)
+--   rd   le témoin qui l'a rapportée, tant qu'elle n'est pas vérifiée par un officier
+--   cf   le second témoin qui l'a confirmée (une ligne vérifiée par deux témoins peut encore
+--        être démentie : les deux en répondent)
+--   u    numéro de la ligne dans notre archive (pour la retrouver depuis une séquence)
+-- Dans la sauvegarde, chaque ligne devient une seule chaîne "t;kt;who;id;n;tab;name;ex;at;v;rd;cf;u".
+
+local COLS = { "t", "kt", "who", "id", "n", "tab", "name", "ex", "at", "v", "rd", "cf", "u" }
+
+local TYPE_CODE = { deposit = "d", withdraw = "w", move = "v", repair = "r",
+    withdrawForTab = "x", buyTab = "b", depositSummary = "s" }
+local CODE_TYPE = {}
+for k, v in pairs(TYPE_CODE) do CODE_TYPE[v] = k end
+
+-- GBW.KT[kt] -> { kind = "item"|"money"|"gap", type = "withdraw"... }
+GBW.KT = setmetatable({}, { __index = function(t, kt)
+    local kind, ttype
+    local k = kt:sub(1, 1)
+    if k == "g" then
+        kind, ttype = "gap", "gap"
+    else
+        kind = (k == "m") and "money" or "item"
+        local rest = kt:sub(2)
+        if #rest == 1 then ttype = CODE_TYPE[rest] or rest else ttype = rest:sub(2) end
+    end
+    local v = { kind = kind, type = ttype }
+    rawset(t, kt, v)
+    return v
+end })
+
+local function EncodeKT(kind, ttype)
+    if kind == "gap" then return "g" end
+    local k = (kind == "money") and "m" or "i"
+    return k .. (TYPE_CODE[ttype] or (":" .. Clean(ttype, 30)))
+end
+
+-- partie utile d'un lien d'objet, gardée seulement si elle dit plus que le numéro
+-- (suffixe "de l'ours", enchantement, châsses, bonus)
+local function ExtraLink(link)
+    if not link then return nil end
+    local s = link:match("|Hitem:([^|]+)|h") or link:match("item:([%-%d:]+)")
+    if not s then return nil end
+    local i = 0
+    for part in (s .. ":"):gmatch("([^:]*):") do
+        i = i + 1
+        if ((i >= 2 and i <= 8) or i >= 13) and part ~= "" and part ~= "0" then return s end
+    end
+    return nil
+end
+
+local function EncodeEx(e)
+    local ex = ""
+    if e.type == "move" then ex = tostring(e.tab1 or "") .. "," .. tostring(e.tab2 or "") end
+    local ls = ExtraLink(e.link)
+    if ls then ex = ex .. "#" .. ls end
+    return ex ~= "" and ex or false
+end
+
+-- renvoie onglet1, onglet2, chaîne d'objet
+function GBW.DecodeEx(ex)
+    if not ex then return nil, nil, nil end
+    local moves, ls = ex:match("^([^#]*)#?(.*)$")
+    local t1, t2 = (moves or ""):match("^(%d*),(%d*)$")
+    return tonumber(t1), tonumber(t2), (ls and ls ~= "") and ls or nil
+end
+
+local function NewStore()
+    local E = {}
+    for _, c in ipairs(COLS) do E[c] = {} end
+    return E
+end
+
+-- premier index dont l'heure est > t
+local function UpperBound(T, t)
+    local lo, hi = 1, #T + 1
+    while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if T[mid] <= t then lo = mid + 1 else hi = mid end
+    end
+    return lo
+end
+GBW.UpperBound = UpperBound
+
+-- premier index dont l'heure est >= t
+local function LowerBound(T, t)
+    local lo, hi = 1, #T + 1
+    while lo < hi do
+        local mid = math.floor((lo + hi) / 2)
+        if T[mid] < t then lo = mid + 1 else hi = mid end
+    end
+    return lo
+end
+GBW.LowerBound = LowerBound
+
+-- range une ligne à sa place ; renvoie son numéro
+local function Store(E, t, kt, who, id, n, tab, name, ex, at, v, rd, cf)
+    local T = E.t
+    local last = #T
+    at = at or 0
+    local u = (E.nextU or 0) + 1
+    E.nextU = u
+    if last == 0 or T[last] <= t then
+        local p = last + 1
+        T[p] = t; E.kt[p] = kt; E.who[p] = who; E.id[p] = id
+        E.n[p] = n; E.tab[p] = tab; E.name[p] = name; E.ex[p] = ex; E.at[p] = at
+        E.v[p] = v or 2; E.rd[p] = rd or false; E.cf[p] = cf or false; E.u[p] = u
+    else
+        local p = UpperBound(T, t)
+        table.insert(T, p, t); table.insert(E.kt, p, kt); table.insert(E.who, p, who)
+        table.insert(E.id, p, id); table.insert(E.n, p, n); table.insert(E.tab, p, tab)
+        table.insert(E.name, p, name); table.insert(E.ex, p, ex); table.insert(E.at, p, at)
+        table.insert(E.v, p, v or 2); table.insert(E.rd, p, rd or false)
+        table.insert(E.cf, p, cf or false); table.insert(E.u, p, u)
+    end
+    if at > (E.maxAt or 0) then E.maxAt = at end
+    if #T > MAX_ENTRIES + 500 then
+        for _, c in ipairs(COLS) do TrimFront(E[c], MAX_ENTRIES) end
+    end
+    return u
+end
+
+-- retrouve une ligne par son heure exacte et son numéro
+local function FindU(E, t, u)
+    local T, U = E.t, E.u
+    local i = LowerBound(T, t)
+    while i <= #T and T[i] == t do
+        if U[i] == u then return i end
+        i = i + 1
+    end
+    return nil
+end
+GBW.FindU = FindU
+
+local function StoreEntry(guild, e, v, rd)
+    local kind = e.kind
+    local name, tab, n, id, ex = false, false, 0, false, false
+    if kind == "gap" then
+        name = e.tabName and Clean(e.tabName, 40) or false
+        tab = (type(e.tab) == "number") and e.tab or false
+    elseif kind == "money" then
+        n = e.amount or 0
+    else
+        name = e.name and Clean(e.name, 80) or false
+        tab = (type(e.tab) == "number") and e.tab or false
+        n = e.n or 0
+        id = e.id or false
+        ex = EncodeEx(e)
+        if tab and e.tabName and e.tabName ~= "" then guild.tabNames[tab] = Clean(e.tabName, 40) end
+    end
+    return Store(guild.E, e.t, EncodeKT(kind, e.type), e.who or "", id, n, tab, name, ex, GetServerTime(), v, rd)
+end
+
+-- une ligne vue comme une table (pour l'export, les tests, l'interface)
+function GBW:Entry(guild, i)
+    local E = guild.E
+    local info = GBW.KT[E.kt[i]]
+    local t1, t2, ls = GBW.DecodeEx(E.ex[i])
+    local e = { t = E.t[i], kind = info.kind, type = info.type, who = E.who[i], id = E.id[i] or nil,
+        tab = E.tab[i] or nil, tab1 = t1, tab2 = t2, ls = ls, at = E.at[i], v = E.v[i],
+        rd = E.rd[i] or nil, cf = E.cf[i] or nil, u = E.u[i] }
+    if info.kind == "money" then e.amount = E.n[i] else e.n = E.n[i] end
+    if info.kind == "gap" then e.tabName = E.name[i] or nil else e.name = E.name[i] or nil end
+    if info.kind == "item" and e.tab then e.tabName = guild.tabNames[e.tab] end
+    return e
+end
+
+function GBW:Entries(guild)
+    local out = {}
+    for i = 1, #guild.E.t do out[i] = self:Entry(guild, i) end
+    return out
+end
+
+local function PackGuild(g)
+    local E = g.E
+    if not E then return end
+    local T, KT, WHO, ID, N, TAB, NM, EX, AT = E.t, E.kt, E.who, E.id, E.n, E.tab, E.name, E.ex, E.at
+    local V, RD, CF, U = E.v, E.rd, E.cf, E.u
+    local out = {}
+    for i = 1, #T do
+        out[i] = T[i] .. ";" .. KT[i] .. ";" .. WHO[i] .. ";" .. (ID[i] or "") .. ";" .. (N[i] or 0)
+            .. ";" .. (TAB[i] or "") .. ";" .. (NM[i] or "") .. ";" .. (EX[i] or "") .. ";" .. (AT[i] or 0)
+            .. ";" .. (V[i] or 2) .. ";" .. (RD[i] or "") .. ";" .. (CF[i] or "") .. ";" .. (U[i] or 0)
+    end
+    g.packed = out          -- la table entière n'est remplacée qu'une fois prête
+    g.E = nil
+end
+
+local function SortStore(E)
+    local T = E.t
+    for i = 2, #T do
+        if T[i] < T[i - 1] then
+            local idx = {}
+            for j = 1, #T do idx[j] = j end
+            table.sort(idx, function(a, b) if T[a] ~= T[b] then return T[a] < T[b] end return a < b end)
+            for _, c in ipairs(COLS) do
+                local col, new = E[c], {}
+                for j = 1, #idx do new[j] = col[idx[j]] end
+                E[c] = new
+            end
+            return
+        end
+    end
+end
+
+local function UnpackGuild(g)
+    local E = NewStore()
+    local T, KT, WHO, ID, N, TAB, NM, EX, AT = E.t, E.kt, E.who, E.id, E.n, E.tab, E.name, E.ex, E.at
+    local V, RD, CF, U = E.v, E.rd, E.cf, E.u
+    local n, maxAt, maxU = 0, 0, 0
+    if g.packed then
+        local split = strsplit
+        for _, s in ipairs(g.packed) do
+            local t, kt, who, id, cnt, tab, name, ex, at, v, rd, cf, u
+            if split then
+                t, kt, who, id, cnt, tab, name, ex, at, v, rd, cf, u = split(";", s)
+            else
+                local f = Split(s, ";")
+                t, kt, who, id, cnt, tab, name, ex, at = f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]
+                v, rd, cf, u = f[10], f[11], f[12], f[13]
+            end
+            t = tonumber(t)
+            if t and kt and kt ~= "" then
+                n = n + 1
+                T[n] = t; KT[n] = kt; WHO[n] = who or ""; ID[n] = tonumber(id) or false
+                N[n] = tonumber(cnt) or 0; TAB[n] = tonumber(tab) or false
+                NM[n] = (name and name ~= "") and name or false
+                EX[n] = (ex and ex ~= "") and ex or false
+                local a = tonumber(at) or 0          -- absent avant la version 2.1
+                AT[n] = a
+                if a > maxAt then maxAt = a end
+                V[n] = tonumber(v) or 2              -- absents avant la version 2.2
+                RD[n] = (rd and rd ~= "") and rd or false
+                CF[n] = (cf and cf ~= "") and cf or false
+                local num = tonumber(u)
+                if not num or num <= 0 then num = maxU + 1 end
+                U[n] = num
+                if num > maxU then maxU = num end
+            end
+        end
+        g.packed = nil
+    end
+    E.maxAt = maxAt
+    E.nextU = maxU
+    g.E = E
+    if g.entries then          -- historique de la version 1.0 (une table par ligne)
+        for _, e in ipairs(g.entries) do
+            if e.t and e.kind then
+                if e.kind == "item" and not e.link and e.ls then e.link = "item:" .. e.ls end
+                StoreEntry(g, e)
+            end
+        end
+        g.entries = nil
+    end
+    SortStore(E)
+end
+
+-- ---------------------------------------------------------------------------
+-- Base de données
+-- ---------------------------------------------------------------------------
+local function InitDB()
+    GuildBankWatchDB = GuildBankWatchDB or {}
+    local db = GuildBankWatchDB
+    db.guilds = db.guilds or {}
+    db.settings = db.settings or {}
+    local s = db.settings
+    if s.alertGold == nil then s.alertGold = 500 end
+    if s.alertItemCount == nil then s.alertItemCount = 0 end
+    if s.sync == nil then s.sync = true end
+    if s.discord == nil then s.discord = false end   -- file pour le futur script Discord
+    if s.notify == nil then s.notify = true end      -- prévenir des gualeux (ceux de l'onglet Gualeux)
+    db.outbox = db.outbox or {}
+    db.sendQueue = db.sendQueue or {}
+    db.postQueue = db.postQueue or {}
+    db.vendor = db.vendor or {}                       -- prix marchand des objets déjà vus
+    db.uidCounter = db.uidCounter or 0
+    db.chunkCounter = db.chunkCounter or 0
+    db.fullNames = db.fullNames or {}                 -- [prénom-royaume] = notre nom dans la guilde
+    GBW.fullName = db.fullNames[MeKey()]
+    sendQueue = db.sendQueue
+    postQueue = db.postQueue
+end
+
+local function GuildKey()
+    local name, _, _, realm = GetGuildInfo("player")
+    if not name then return nil end
+    return name .. " - " .. (realm or Realm())
+end
+
+-- Avant la 2.2.1, un nom pas encore chargé s'écrivait "Inconnu" : chacune de ces lignes est le
+-- doublon d'une ligne relue avec son nom. Elles sont retirées ; les démentis et les accusations de
+-- cette période, nés de ces doublons, sont annulés (les lignes redeviennent non vérifiées et seront
+-- rejugées à la prochaine lecture d'un officier).
+local function FixUnknown(g)
+    local E = g.E
+    local keep, n = {}, #E.t
+    for i = 1, n do keep[i] = E.who[i] ~= UNKNOWN end
+    for _, c in ipairs(COLS) do
+        local col, out = E[c], {}
+        for i = 1, n do if keep[i] then out[#out + 1] = col[i] end end
+        E[c] = out
+    end
+    g.liars, g.wcount = {}, {}
+    local V, RD = E.v, E.rd
+    for i = 1, #E.t do
+        if V[i] == -1 then V[i] = 1 end
+        if V[i] == 1 and RD[i] then g.wcount[RD[i]] = (g.wcount[RD[i]] or 0) + 1 end
+    end
+    g.unknownFixed = true
+    GBW.dataVersion = GBW.dataVersion + 1
+end
+
+-- Jusqu'à la 2.5.1, une ligne d'objet lue sans son lien (voir Same) entrait dans l'archive sans
+-- numéro ni nom d'objet : presque toujours le doublon de la vraie ligne, lue par un autre avec son
+-- objet. Venue d'un membre, la lecture d'un officier la démentait et la comptait contre lui ; lue
+-- par un officier, c'est elle qui faisait démentir la vraie ligne du membre. Une fois :
+-- - une ligne sans objet qui double une ligne vérifiée avec objet (même joueur, même quantité,
+--   même onglet, à moins d'une heure) est retirée ;
+-- - si la seule ligne avec objet de la même action avait été démentie et que la ligne sans objet
+--   vient d'un lecteur de confiance, c'est lui qui l'avait vue : la ligne démentie redevient
+--   vraie et la ligne sans objet part ; si un autre officier avait lu l'action avec le même objet,
+--   la ligne démentie est son double : elle part, et son démenti est décompté ;
+-- - si la seule autre trace est la ligne d'un témoin avec l'objet, elle devient vérifiée (le
+--   lecteur de confiance a vu l'action) et la ligne sans objet part ;
+-- - une ligne sans objet venue d'un témoin part dans tous les cas (non vérifiée ou démentie, elle
+--   ne comptait pas) ;
+-- - une ligne sans objet lue par un lecteur de confiance et sans autre trace vérifiée reste :
+--   c'est la seule trace sûre de cette action (« objet inconnu »). Une seule par action : les
+--   relectures d'avant l'avaient souvent rangée plusieurs fois, à moins d'une heure ;
+-- - les démentis nés de ces lignes sont décomptés ;
+-- - plus aucune ligne de séquence ne tient une ligne sans objet : celles qui restent ne sont
+--   plus que des lignes d'archive, et l'action entrera avec son objet le jour où une lecture le
+--   donnera.
+-- Depuis la 2.5.2 l'archive ne reçoit plus de ligne d'objet sans objet (voir ProcessWindow).
+-- Plusieurs lignes sans objet proches d'une même ligne avec objet partent toutes : ce sont presque
+-- toujours les relectures d'une même action, que rien ne permet de compter.
+local function FixBlank(g)
+    local E = g.E
+    local T, KT, V, RD, CF, U = E.t, E.kt, E.v, E.rd, E.cf, E.u
+    local n, tol = #T, 3600 + 2 * SLACK
+    local drop, back, gone, dropped = {}, {}, {}, 0
+    local loose, any, kept = {}, false, {}
+    local seen = {}        -- les lignes de témoin que ce nettoyage tient pour vérifiées
+    for i = 1, n do
+        local info = GBW.KT[KT[i]]
+        if info and info.kind == "item" and info.type ~= "move" and not E.id[i] then
+            loose[U[i]], any = true, true
+            -- les lignes avec objet de la même action autour d'elle : best, vérifiée ; den, démentie ;
+            -- wit, rapportée par un témoin et pas encore vérifiée ; claimed : une ligne que ce
+            -- nettoyage a déjà rétablie ou tenue pour vérifiée, pour une autre ligne sans objet
+            local best, bd, den, dd, wit, wd, claimed
+            local j = LowerBound(T, T[i] - tol)
+            while j <= n and T[j] <= T[i] + tol do
+                if j ~= i and E.id[j] and not drop[j] and KT[j] == KT[i] and E.who[j] == E.who[i]
+                    and E.n[j] == E.n[i] and E.tab[j] == E.tab[i] then
+                    local d = math.abs(T[j] - T[i])
+                    if back[j] or seen[j] then
+                        claimed = true
+                    elseif V[j] == 2 then
+                        if not bd or d < bd then best, bd = j, d end
+                    elseif V[j] == -1 then
+                        if not dd or d < dd then den, dd = j, d end
+                    elseif V[j] == 1 then
+                        if not wd or d < wd then wit, wd = j, d end
+                    end
+                end
+                j = j + 1
+            end
+            local sure = (V[i] == 2 and not RD[i])
+            if not sure then
+                drop[i] = true
+            elseif best then
+                drop[i] = true
+                -- (la même action, rapportée avec le même objet par un membre et démentie par cette
+                -- ligne sans objet : son double part aussi, et le démenti est décompté)
+                if den and E.id[den] == E.id[best] then drop[den] = true end
+            elseif den then
+                back[den] = true
+                drop[i] = true
+            elseif wit then
+                -- seule autre trace, la ligne d'un témoin avec l'objet : le lecteur de confiance a vu
+                -- l'action, le témoin en dit l'objet. Sa ligne devient vérifiée, celle-ci part.
+                seen[wit] = true
+                drop[i] = true
+            elseif claimed then
+                -- (la relecture d'une ligne sans objet déjà réglée : il ne reste rien d'autre autour d'elle)
+                drop[i] = true
+            else
+                -- la seule trace de l'action : une seule est gardée (l'archive est dans l'ordre du temps)
+                local key = KT[i] .. "|" .. E.who[i] .. "|" .. tostring(E.n[i]) .. "|" .. tostring(E.tab[i])
+                if kept[key] and T[i] - kept[key] <= tol then drop[i] = true else kept[key] = T[i] end
+            end
+        end
+    end
+    -- (les démentis et les lignes en attente de ces lignes : décomptés)
+    local function less(count, who)
+        if who and who:sub(1, 1) ~= "*" and count[who] then
+            count[who] = count[who] - 1
+            if count[who] <= 0 then count[who] = nil end
+        end
+    end
+    for j in pairs(back) do
+        less(g.liars, RD[j]); less(g.liars, CF[j])
+        V[j], RD[j], CF[j] = 2, false, false
+    end
+    for j in pairs(seen) do
+        local rd = RD[j]
+        if rd and g.wcount[rd] then g.wcount[rd] = math.max(0, g.wcount[rd] - 1) end
+        V[j], RD[j], CF[j] = 2, false, false
+    end
+    for i in pairs(drop) do
+        if V[i] == -1 then less(g.liars, RD[i]); less(g.liars, CF[i])
+        elseif V[i] == 1 and RD[i] and g.wcount[RD[i]] then g.wcount[RD[i]] = math.max(0, g.wcount[RD[i]] - 1) end
+        gone[U[i]] = true
+        dropped = dropped + 1
+    end
+    if dropped > 0 then
+        for _, c in ipairs(COLS) do
+            local col, out = E[c], {}
+            for i = 1, n do if not drop[i] then out[#out + 1] = col[i] end end
+            E[c] = out
+        end
+        g.dedup = (g.dedup or 0) + dropped
+    end
+    -- les lignes de séquence qui tenaient une ligne sans objet, retirée ou gardée, ne tiennent plus rien
+    if any then
+        for _, all in ipairs({ g.seq or {}, g.wseq or {} }) do
+            for bucket, seq in pairs(all) do
+                if bucket == "money" or tostring(bucket):find("^tab%d+$") then
+                    for _, seg in ipairs(seq) do
+                        for q = 1, #seg do
+                            local el = seg[q]
+                            if el.u and loose[el.u] then el.u, el.et = nil, nil end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    g.blankDone = true
+    GBW.dataVersion = GBW.dataVersion + 1
+end
+
+function GBW:GetGuild()
+    if not GuildBankWatchDB then return nil end
+    local key = GuildKey()
+    if not key then return nil end
+    local g = GuildBankWatchDB.guilds[key]
+    if not g then g = {}; GuildBankWatchDB.guilds[key] = g end
+    if not g.E then
+        g.tabNames = g.tabNames or {}
+        UnpackGuild(g)
+        GBW.dataVersion = GBW.dataVersion + 1
+    end
+    g.seq      = g.seq or {}
+    g.moves    = g.moves or {}
+    g.lastRaw  = g.lastRaw or {}
+    g.tabNames = g.tabNames or {}
+    g.members  = g.members or {}
+    g.ignore   = g.ignore or {}
+    -- le choix des officiers sur un joueur : { s = "ok" (validé), "watch" (surveillé) ou "white"
+    -- (liste blanche), t = quand, by = qui } ; les « Ne plus signaler » d'avant deviennent la liste blanche
+    g.verdicts = g.verdicts or {}
+    for who in pairs(g.ignore) do
+        if not g.verdicts[who] then g.verdicts[who] = { s = "white", t = 0, by = Me() } end
+        g.ignore[who] = nil
+    end
+    -- une annulation n'est gardée que le temps de passer chez les autres officiers (90 jours)
+    for who, v in pairs(g.verdicts) do
+        if v.s == "none" and GetServerTime() - (v.t or 0) > 90 * 86400 then g.verdicts[who] = nil end
+    end
+    g.readAt   = g.readAt or {}
+    g.notified = g.notified or {}
+    g.pool     = nil
+    g.hist     = g.hist or {}
+    g.wseq     = g.wseq or {}      -- séquences de journal vues par les témoins
+    g.wcount   = g.wcount or {}    -- lignes non vérifiées en attente, par témoin
+    g.liars    = g.liars or {}     -- lignes démenties, par témoin qui les a rapportées
+    g.addon    = g.addon or {}     -- qui a l'addon : [nom complet] = dernière fois qu'on l'a entendu
+    -- jusqu'à la 2.2.5, les rangs de confiance n'étaient réglés que pour ce PC : ce réglage le reste,
+    -- jusqu'au premier réglage de la guilde (g.trust, l'heure 0 le laisse passer devant)
+    if not g.trustMoved then
+        g.trustMoved = true
+        local old = GuildBankWatchDB.settings.trustRank
+        if type(old) == "number" and old ~= 1 and not g.trust and not g.trustLocal then   -- 1 : le défaut d'alors
+            g.trustLocal = { r = old, t = 0 }
+        end
+    end
+    if not g.unknownFixed then FixUnknown(g) end
+    if not g.blankDone then FixBlank(g) end
+    g.vers = g.vers or {}          -- la version que chaque addon dit avec sa présence (2.5.2)
+    -- une fois par session : les lignes de séquence d'avant la 2.5.1 retrouvent leur ligne d'archive
+    if not GBW.linked[key] then
+        GBW.linked[key] = true
+        GBW.LinkAll(g)
+    end
+    -- reprise des données de la toute première version
+    if g.recent then
+        for bucket, list in pairs(g.recent) do
+            if bucket ~= "moves" and #list > 0 and not g.seq[bucket] then
+                local seg = {}
+                for _, r in ipairs(list) do seg[#seg + 1] = { sig = r.sig, t = r.t, o = r.o } end
+                g.seq[bucket] = { seg }
+            end
+        end
+        g.recent, g.synced = nil, nil
+    end
+    return g, key
+end
+
+function GBW:Count(guild)
+    return guild and guild.E and #guild.E.t or 0
+end
+
+local function NewUid()
+    GuildBankWatchDB.uidCounter = GuildBankWatchDB.uidCounter + 1
+    return Clean(Me(), 60) .. ":" .. GetServerTime() .. ":" .. GuildBankWatchDB.uidCounter
+end
+
+local function PushOutbox(e)
+    if e.type == "move" or not GuildBankWatchDB.settings.discord then return end
+    local f = { NewUid(), e.t, e.kind, e.type, Clean(e.who, 60), Clean(e.name, 80), e.n or 0,
+        Clean(e.tabName, 40), e.amount or 0, Clean(e.by, 60) }
+    for i = 1, #f do f[i] = Clean(f[i]) end
+    local ob = GuildBankWatchDB.outbox
+    ob[#ob + 1] = "GBW1;" .. table.concat(f, ";")
+    if #ob > MAX_OUTBOX + 200 then TrimFront(ob, MAX_OUTBOX) end
+end
+
+local function ScheduleRefresh()
+    if refreshPending then return end
+    refreshPending = true
+    C_Timer.After(1, function()
+        refreshPending = false
+        if ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
+    end)
+end
+
+-- Le choix des officiers sur un joueur ({ s, t, by }), ou nil (aucun, ou annulé : une annulation
+-- garde son heure, s = "none", pour passer aussi chez les autres officiers).
+function GBW.Verdict(guild, key)
+    local v = guild and guild.verdicts and guild.verdicts[key]
+    if v and v.s ~= "none" then return v end
+    return nil
+end
+
+-- s : "ok" (validé : ne revient qu'en cas de récidive), "watch" (surveillé), "white" (liste blanche),
+-- nil (plus de choix). Dit aussitôt aux officiers connectés (GBW.ShareVerdict) ; les autres l'ont en
+-- revenant (GBW.ShareVerdicts).
+function GBW.SetVerdict(guild, key, s)
+    if not guild or not key then return end
+    local v = { s = s or "none", t = GetServerTime(), by = Me() }
+    local old = guild.verdicts[key]
+    if old and (old.t or 0) >= v.t then v.t = old.t + 1 end     -- deux clics dans la même seconde
+    guild.verdicts[key] = v
+    GBW.infoVersion = GBW.infoVersion + 1
+    if GBW.ShareVerdict then GBW.ShareVerdict(key, v) end
+end
+
+-- roster, prix ou réglage changé : regroupé en une seule mise à jour
+function GBW:InfoChanged()
+    if infoPending then return end
+    infoPending = true
+    C_Timer.After(1.5, function()
+        infoPending = false
+        GBW.infoVersion = GBW.infoVersion + 1
+        if ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
+        if ns.MB then ns.MB.Update() end        -- (le bouton de la minicarte suit les rangs de confiance)
+    end)
+end
+
+local TOL = 3600 + 2 * SLACK      -- deux lectures d'une même ligne, par deux joueurs
+
+-- v : 2 vérifiée (par défaut), 1 rapportée par le témoin rd
+local function AddEntry(guild, e, v, rd)
+    v = v or 2
+    local u = StoreEntry(guild, e, v, rd)
+    GBW.dataVersion = GBW.dataVersion + 1
+    if v == 2 then          -- une ligne non vérifiée n'alerte personne et ne part pas vers Discord
+        PushOutbox(e)
+        GBW:CheckAlert(e)
+    end
+    ScheduleRefresh()
+    return 1, u
+end
+GBW.AddEntry = AddEntry
+GBW.StoreRaw = function(guild, t, kt, who, id, n, tab, name, ex, at, v, rd, cf)
+    return Store(guild.E, t, kt, who, id, n, tab, name, ex, at, v, rd, cf)
+end
+
+-- ---------------------------------------------------------------------------
+-- Confiance des lignes : témoins, confirmations, démentis
+-- ---------------------------------------------------------------------------
+local WITNESS_CAP = 300     -- lignes non vérifiées en attente au plus par témoin
+
+-- ce qui identifie une action, tel que rangé dans l'archive
+local function Fields(d)
+    if d.kind == "money" then return EncodeKT("money", d.type), d.who or "", false, d.amount or 0, false, false end
+    local tab = (type(d.tab) == "number") and d.tab or false
+    return EncodeKT(d.kind, d.type), d.who or "", d.id or false, d.n or 0, tab, EncodeEx(d)
+end
+
+-- la partie "déplacement" d'ex (le reste, la chaîne d'objet, dépend de qui a lu)
+local function MovesOf(ex)
+    if not ex then return "" end
+    return ex:match("^([^#]*)") or ""
+end
+GBW.MovesOf = MovesOf
+
+-- La ligne de l'archive qui correspond à cette action, à "window" secondes près, pas encore
+-- prise (claims, par numéro de ligne) ; want(i) filtre en plus. Renvoie son index.
+-- newest : la plus récente possible (sinon la plus proche en heure).
+local function Match(E, t, kt, who, id, n, tab, ex, claims, window, want, newest)
+    local T, U = E.t, E.u
+    local i = LowerBound(T, t - window)
+    local last, hi, mv = #T, t + window, MovesOf(ex)
+    local best, bd
+    while i <= last and T[i] <= hi do
+        if E.kt[i] == kt and E.who[i] == who and E.id[i] == id and E.n[i] == n and E.tab[i] == tab
+            and MovesOf(E.ex[i]) == mv and not (claims and claims[U[i]]) and (not want or want(i)) then
+            local dt = math.abs(T[i] - t)
+            if newest or not bd or dt < bd then best, bd = i, dt end
+        end
+        i = i + 1
+    end
+    if best and claims then claims[U[best]] = true end
+    return best
+end
+GBW.Match = Match
+
+-- Apparie deux listes d'heures, chacune dans l'ordre du temps (TA : les lignes, TC : les copies
+-- possibles) : une paire ne se fait qu'à TOL près (et si ok(x, y) le permet), deux paires ne se
+-- croisent jamais, le plus de paires possible puis les plus proches en heure.
+-- Renvoie pair[x] = y.
+local function Assign(TA, TC, ok)
+    local a, r, pair = #TA, #TC, {}
+    if a == 0 or r == 0 then return pair end
+    -- M : nombre de paires, D : écart total, sur les x premières lignes et y premières copies
+    local M, D, S = {}, {}, {}
+    local w1 = r + 1
+    for x = 0, a do M[x * w1] = 0; D[x * w1] = 0 end
+    for y = 0, r do M[y] = 0; D[y] = 0 end
+    for x = 1, a do
+        local tx = TA[x]
+        for y = 1, r do
+            local k = x * w1 + y
+            local up, left = k - w1, k - 1
+            local m, d, s = M[up], D[up], 1                  -- 1 : la ligne x reste seule
+            if M[left] > m or (M[left] == m and D[left] < d) then m, d, s = M[left], D[left], 2 end
+            local dt = math.abs(TC[y] - tx)
+            if dt <= TOL and (not ok or ok(x, y)) then
+                local dg = k - w1 - 1
+                local m2, d2 = M[dg] + 1, D[dg] + dt
+                if m2 > m or (m2 == m and d2 < d) then m, d, s = m2, d2, 3 end
+            end
+            M[k], D[k], S[k] = m, d, s
+        end
+    end
+    local x, y = a, r
+    while x > 0 and y > 0 do
+        local s = S[x * w1 + y]
+        if s == 3 then pair[x] = y; x, y = x - 1, y - 1
+        elseif s == 2 then y = y - 1
+        else x = x - 1 end
+    end
+    return pair
+end
+GBW.Assign = Assign
+
+-- ---------------------------------------------------------------------------
+-- Une action, une ligne
+-- ---------------------------------------------------------------------------
+-- Une même action nous arrive par plusieurs chemins : nos lectures, celles des autres officiers,
+-- celles des membres, l'historique qu'un officier nous envoie. Nos séquences de confiance (le
+-- journal de chaque onglet, recollé) disent combien de fois une action a eu lieu ; l'archive ne
+-- doit pas en tenir plus.
+
+-- la signature, celle des séquences de journal, d'une ligne de l'archive (hors déplacements)
+local function SigOf(kt, who, id, name, n)
+    local info = GBW.KT[kt]
+    if info.kind == "money" then return MoneySig(info.type, who, n) end
+    return ItemSig(info.type, who, id or nil, name or nil, n)
+end
+
+-- les heures, triées, des lignes de cette signature dans nos séquences de confiance de l'onglet,
+-- entre lo et hi (skip : des éléments à ne pas compter ; bare : seulement celles qui ne tiennent
+-- pas de ligne d'archive par son numéro)
+local function SeqTimes(guild, bucket, sig, lo, hi, skip, bare)
+    local out = {}
+    for _, seg in ipairs(guild.seq[bucket] or out) do
+        for q = 1, #seg do
+            local el = seg[q]
+            if el.sig == sig and el.t >= lo and el.t <= hi and not (skip and skip[el]) and not (bare and el.u) then
+                out[#out + 1] = el.t
+            end
+        end
+    end
+    table.sort(out)
+    return out
+end
+GBW.SigOf = SigOf
+GBW.SeqTimes = SeqTimes
+
+-- les numéros des lignes d'archive que tiennent les lignes de nos séquences de confiance de l'onglet
+local function Taken(guild, bucket)
+    local out = {}
+    for _, seg in ipairs(guild.seq[bucket] or out) do
+        for q = 1, #seg do
+            local u = seg[q].u
+            if u then out[u] = true end
+        end
+    end
+    return out
+end
+GBW.Taken = Taken
+
+-- Toutes les heures connues d'une ligne d'archive : la sienne, et celles que lui ont données les
+-- lectures qui la tiennent (lignes de nos séquences de confiance et de celles des témoins). Chaque
+-- lecture date une action entre son heure vraie et une heure plus tard : deux lectures de la même
+-- action ne diffèrent donc jamais de plus d'une heure, et une ligne à plus de TOL d'une seule de
+-- ces heures est une autre action, même si elle est proche de la ligne d'archive.
+-- Renvoie span[u] = { la plus petite, la plus grande } pour les lignes tenues par une séquence.
+local function Spans(guild, bucket)
+    local span = {}
+    local function take(seq)
+        if not seq then return end
+        for _, seg in ipairs(seq) do
+            for q = 1, #seg do
+                local el = seg[q]
+                if el.u then
+                    local s = span[el.u]
+                    if not s then span[el.u] = { el.t, el.t }
+                    else
+                        if el.t < s[1] then s[1] = el.t end
+                        if el.t > s[2] then s[2] = el.t end
+                    end
+                end
+            end
+        end
+    end
+    take(guild.seq[bucket])
+    take(guild.wseq[bucket])
+    return span
+end
+GBW.Spans = Spans
+
+-- Pour ranger deux lignes d'archive de même heure (deux actions identiques lues ensemble) dans
+-- l'ordre où elles ont eu lieu : la plus petite heure que nos lectures connaissent à chacune.
+local function Rank(span, u, tc)
+    local s = span[u]
+    return (s and s[1] < tc) and s[1] or tc
+end
+GBW.Rank = Rank
+
+-- la ligne d'heure t peut-elle être la même action que la ligne d'archive (son heure tc, son numéro u) ?
+local function Fits(span, u, tc, t)
+    local s = span[u]
+    local lo, hi = tc, tc
+    if s then
+        if s[1] < lo then lo = s[1] end
+        if s[2] > hi then hi = s[2] end
+    end
+    return t <= lo + TOL and t >= hi - TOL
+end
+GBW.Fits = Fits
+
+-- Les lignes neuves d'un morceau de journal (W[i] pour i dans idx, dans l'ordre du journal),
+-- rapprochées des copies que l'archive a déjà : celles qui ne sont sûres que par des témoins, et
+-- les lignes vérifiées qu'aucune ligne de nos séquences de confiance ne tient déjà (elles sont
+-- venues par l'historique d'un autre : sans cela, la lecture suivante les compterait deux fois).
+-- Une ligne de séquence tient sa ligne d'archive par son numéro (el.u, et son heure el.et : posés
+-- quand elle y entre ou y est reconnue, ou retrouvés par LinkSeq) ; celles qui n'en ont pas
+-- encore tiennent chacune la ligne vérifiée encore libre la plus proche en heure.
+-- fresh : les éléments de séquence de ces lignes neuves, qui ne tiennent encore aucune copie.
+-- Pour chaque sorte d'action, une paire ne se fait qu'à TOL près et deux paires ne se croisent
+-- jamais (deux actions identiques gardent leur ordre des deux côtés) ; on fait le plus de
+-- paires possible, puis les plus proches en heure. Rapprocher ligne par ligne se trompe quand
+-- une seule de deux actions identiques est déjà connue : la première prendrait sa copie.
+-- Renvoie found[i] = index de la copie dans l'archive.
+-- loose : même les copies que nos séquences tiennent sont à prendre (voir Rematch).
+local function MatchAll(guild, bucket, W, idx, claims, fresh, loose)
+    local E = guild.E
+    local found, groups, keys = {}, {}, {}
+    for _, i in ipairs(idx) do
+        local kt, who, id, n, tb, ex = Fields(W[i].data)
+        local key = table.concat({ kt, who, tostring(id), tostring(n), tostring(tb), MovesOf(ex) }, "|")
+        local g = groups[key]
+        if not g then
+            g = { kt = kt, who = who, id = id, n = n, tab = tb, mv = MovesOf(ex), lo = W[i].t, hi = W[i].t,
+                sig = W[i].sig, move = W[i].data.type == "move" }
+            groups[key] = g
+            keys[#keys + 1] = key
+        end
+        g[#g + 1] = i
+        if W[i].t < g.lo then g.lo = W[i].t end
+        if W[i].t > g.hi then g.hi = W[i].t end
+    end
+    local T, U, V, CF = E.t, E.u, E.v, E.cf
+    local taken, span = Taken(guild, bucket), Spans(guild, bucket)
+    for _, key in ipairs(keys) do
+        local g = groups[key]
+        -- les copies de cette sorte d'action autour de ces lignes, dans l'ordre du temps ;
+        -- held : celles qu'une ligne de nos séquences de confiance tient déjà
+        local near, held, free, freeT = {}, {}, {}, {}
+        local j, last, far = LowerBound(T, g.lo - 3 * TOL), #T, g.hi + 3 * TOL
+        while j <= last and T[j] <= far do
+            if E.kt[j] == g.kt and E.who[j] == g.who and E.id[j] == g.id and E.n[j] == g.n
+                and E.tab[j] == g.tab and MovesOf(E.ex[j]) == g.mv and V[j] ~= -1 then
+                local k = #near + 1
+                near[k] = j
+                if taken[U[j]] then
+                    if not loose then held[k] = true end
+                elseif V[j] == 2 and CF[j] == false and not loose then
+                    -- (un déplacement se lit dans deux onglets : ses lignes vérifiées ne sont jamais reprises)
+                    if g.move then held[k] = true else free[#free + 1] = k; freeT[#freeT + 1] = T[j] end
+                end
+            end
+            j = j + 1
+        end
+        if #free > 0 then
+            local els = SeqTimes(guild, bucket, g.sig, g.lo - 2 * TOL, g.hi + 2 * TOL, fresh, true)
+            for x in pairs(Assign(freeT, els)) do held[free[x]] = true end
+        end
+        local C, TC = {}, {}
+        for k, c in ipairs(near) do
+            if not held[k] and not claims[U[c]] and T[c] >= g.lo - TOL and T[c] <= g.hi + TOL then
+                C[#C + 1] = c
+            end
+        end
+        -- (deux copies de même heure : dans l'ordre des heures que nos lectures leur connaissent)
+        table.sort(C, function(a, b)
+            if T[a] ~= T[b] then return T[a] < T[b] end
+            local ra, rb = Rank(span, U[a], T[a]), Rank(span, U[b], T[b])
+            if ra ~= rb then return ra < rb end
+            return a < b
+        end)
+        for y = 1, #C do TC[y] = T[C[y]] end
+        if #C > 0 then
+            local TA = {}
+            for x = 1, #g do TA[x] = W[g[x]].t end
+            local pair = Assign(TA, TC, function(x, y) return Fits(span, U[C[y]], TC[y], TA[x]) end)
+            for x, y in pairs(pair) do
+                found[g[x]] = C[y]
+                claims[U[C[y]]] = true
+            end
+        end
+    end
+    return found
+end
+
+-- un objet que le jeu n'a pas donné (voir Same) : la ligne n'a ni numéro ni nom d'objet
+local function Blank(d)
+    return d.kind == "item" and d.type ~= "move" and not d.id
+end
+
+-- Un journal qui ne se recolle sur rien de connu (unglued) alors que l'archive a déjà presque
+-- toutes ses lignes est un journal déjà lu, que quelque chose a empêché de recoller (un client qui
+-- lit une ligne autrement, une version d'avant). Jusqu'à la 2.5.1, toutes ses lignes entraient
+-- alors une seconde fois, vérifiées : les copies que nos séquences tiennent étaient écartées,
+-- comme « d'autres actions du même journal ». Dans ce cas seulement, ses lignes sont rapprochées
+-- de toutes les copies, et seul ce que l'archive n'a pas entre.
+-- (au moins quatre lignes sur cinq déjà là ; toutes, pour un journal de moins de cinq lignes)
+local REREAD_MIN, REREAD_SHARE = 5, 0.8
+local function Rematch(guild, bucket, W, list, claims, fresh, unglued)
+    if unglued and #list > 0 then
+        local c = {}
+        for u in pairs(claims) do c[u] = true end
+        local found, n = MatchAll(guild, bucket, W, list, c, fresh, true), 0
+        for _ in pairs(found) do n = n + 1 end
+        if n >= ((#list >= REREAD_MIN) and REREAD_SHARE * #list or #list) then
+            for u in pairs(c) do claims[u] = true end
+            return found
+        end
+    end
+    return MatchAll(guild, bucket, W, list, claims, fresh)
+end
+
+-- Une ligne recollée sur une ligne de séquence lue sans son objet lui donne son objet.
+-- Renvoie les lignes de W (leurs index) qui viennent d'en donner un.
+local function GiveItems(W)
+    local given = {}
+    for i = 1, #W do
+        local w = W[i]
+        local el = w.el
+        if el and el.sig ~= w.sig and el.sig:find(NOITEM, 1, true) and not w.sig:find(NOITEM, 1, true) then
+            local a1, a2, _, a4 = el.sig:match("^([^|]*)|([^|]*)|([^|]*)|(.*)$")
+            local item = w.sig:match("^[^|]*|[^|]*|([^|]*)|")
+            if a1 and item then
+                el.sig = a1 .. "|" .. a2 .. "|" .. item .. "|" .. a4
+                given[#given + 1] = i
+            end
+        end
+    end
+    return given
+end
+
+-- Une ligne est confirmée : par un lecteur de confiance (by absent) ou par un second témoin
+-- (by, différent de celui qui l'a rapportée). Une ligne vérifiée par deux témoins et vue
+-- ensuite par un lecteur de confiance ne peut plus être démentie.
+-- Une ligne relayée (rd commence par "*" : reçue dans l'historique d'un témoin, qui la tient
+-- peut-être d'un autre) ne se vérifie que par un lecteur de confiance : sinon un tricheur
+-- ferait valider sa fausse ligne en la renvoyant après qu'un témoin honnête l'a relayée.
+local function Verify(guild, i, by)
+    local E = guild.E
+    local v, rd = E.v[i], E.rd[i]
+    if v == 2 and E.cf[i] and not by then
+        E.rd[i], E.cf[i] = false, false
+        return true
+    end
+    if v ~= 1 or (by and by == rd) then return false end
+    if by and rd and rd:sub(1, 1) == "*" then return false end
+    if rd and guild.wcount[rd] then guild.wcount[rd] = math.max(0, guild.wcount[rd] - 1) end
+    E.v[i] = 2
+    if by then E.cf[i] = by else E.rd[i], E.cf[i] = false, false end
+    GBW.dataVersion = GBW.dataVersion + 1
+    -- (GBW.noOutbox : la vérification de l'historique confirme de vieilles lignes d'un coup, History.lua)
+    if not GBW.noOutbox then PushOutbox(GBW:Entry(guild, i)) end
+    ScheduleRefresh()
+    return true
+end
+GBW.Verify = Verify
+
+-- Un journal lu par un lecteur de confiance montre tout ce qui s'est passé dans l'onglet
+-- entre sa première et sa dernière ligne. Une ligne de témoin placée à coup sûr dans cet
+-- intervalle (les heures du jeu sont arrondies à l'heure) et qui n'y est pas est fausse :
+-- elle est démentie, et ceux qui l'ont rapportée ou confirmée en répondent.
+local function Contradict(guild, bucket, W)
+    local n = #W
+    if n < 2 then return end
+    local lo, hi = W[1].t + 3600 + SLACK, W[n].t - 3600 - SLACK
+    if lo >= hi then return end
+    local E = guild.E
+    local T, V, KT, TAB, CF, RD = E.t, E.v, E.kt, E.tab, E.cf, E.rd
+    local money = (bucket == "money")
+    local tab = (not money) and tonumber(bucket:match("^tab(%d+)$")) or nil
+    local i, last, changed = LowerBound(T, lo), #T, false
+    while i <= last and T[i] <= hi do
+        local v = V[i]
+        if v == 1 or (v == 2 and CF[i]) then
+            local kt = KT[i]
+            local info = GBW.KT[kt]
+            local here = (money and info.kind == "money") or (not money and info.kind == "item" and TAB[i] == tab)
+            -- (une ligne lue sans son objet, voir Same : jamais démentie ; et si c'est le journal
+            -- du lecteur de confiance qui a une ligne sans objet, elle peut être celle du témoin)
+            if here and info.type ~= "move" and (money or E.id[i]) then
+                local seen = false
+                for _, w in ipairs(W) do
+                    if math.abs(w.t - T[i]) <= TOL then
+                        local wkt, wwho, wid, wn, wtab = Fields(w.data)
+                        if wkt == kt and (wwho == E.who[i] or wwho == UNKNOWN or E.who[i] == UNKNOWN)
+                            and (wid == E.id[i] or (not money and not wid)) and wn == E.n[i] and wtab == TAB[i] then
+                            seen = true
+                            break
+                        end
+                    end
+                end
+                if not seen then
+                    V[i] = -1
+                    local rd, cf = RD[i], CF[i]
+                    if rd and rd:sub(1, 1) ~= "*" then      -- qui l'a seulement relayée n'en répond pas
+                        guild.liars[rd] = (guild.liars[rd] or 0) + 1
+                        if v == 1 and guild.wcount[rd] then guild.wcount[rd] = math.max(0, guild.wcount[rd] - 1) end
+                    end
+                    if cf then guild.liars[cf] = (guild.liars[cf] or 0) + 1 end
+                    changed = true
+                end
+            end
+        end
+        i = i + 1
+    end
+    if changed then
+        GBW.dataVersion = GBW.dataVersion + 1
+        GBW:InfoChanged()
+        ScheduleRefresh()
+    end
+end
+-- Les lignes de séquence sans numéro (celles d'avant la 2.5.1, les fins de séquence reçues d'un
+-- officier) : chacune prend la ligne d'archive de la même action rangée à la même seconde
+-- qu'elle (celle que sa lecture a créée), si aucune autre ne la tient.
+local function LinkSeq(guild, bucket)
+    local seq = guild.seq[bucket]
+    if not seq then return end
+    local E = guild.E
+    local T, KT, V, TAB, U = E.t, E.kt, E.v, E.tab, E.u
+    local money = (bucket == "money")
+    local tab = (not money) and tonumber(bucket:match("^tab(%d+)$")) or nil
+    local taken, last = Taken(guild, bucket), #T
+    for _, seg in ipairs(seq) do
+        for q = 1, #seg do
+            local el = seg[q]
+            -- (une ligne de séquence lue sans son objet ne tient aucune ligne d'archive : voir FixBlank)
+            if not el.u and not el.sig:find(NOITEM, 1, true) then
+                local i = LowerBound(T, el.t)
+                while i <= last and T[i] == el.t do
+                    if V[i] ~= -1 and not taken[U[i]] then
+                        local info = GBW.KT[KT[i]]
+                        if ((money and info.kind == "money") or (not money and info.kind == "item" and TAB[i] == tab))
+                            and SigOf(KT[i], E.who[i], E.id[i], E.name[i], E.n[i]) == el.sig then
+                            el.u, el.et = U[i], T[i]
+                            taken[U[i]] = true
+                            break
+                        end
+                    end
+                    i = i + 1
+                end
+            end
+        end
+    end
+end
+
+-- à la connexion, et après un tour d'historique (les lignes des fins de séquence viennent d'arriver)
+function GBW.LinkAll(guild)
+    for bucket in pairs(guild.seq) do
+        if bucket == "money" or bucket:find("^tab%d+$") then LinkSeq(guild, bucket) end
+    end
+end
+
+-- Un morceau de journal lu par un lecteur de confiance montre tout ce qui s'est passé dans
+-- l'onglet entre sa première et sa dernière ligne. L'archive ne peut donc pas y tenir plus de
+-- lignes d'une action que ce morceau n'en montre. Celles en trop sont la même action entrée
+-- plusieurs fois (jusqu'à la 2.5.0 : par l'historique d'un officier et par la lecture d'un membre
+-- arrivée pendant son envoi, puis recopiée d'officier en officier) : elles sont retirées, la moins
+-- sûre d'abord, sans accuser personne.
+-- Seulement d'après le morceau lui-même, tel qu'il a été lu, compté ligne par ligne : jamais
+-- d'après nos séquences gardées, dont le recollage peut cacher un trou (deux actions identiques
+-- à moins d'une heure prises pour une seule), ce qui ferait retirer une vraie ligne. Et seulement
+-- là où c'est prouvé : à plus d'une heure de ses deux bouts (les heures du jeu sont arrondies à
+-- l'heure), pour une action qu'il montre au moins une fois, datée à l'heure près.
+-- upTo : une lecture entière, que le serveur vient de nous donner, montre tout jusqu'à son instant.
+-- Renvoie le nombre de lignes retirées.
+local function Reconcile(guild, bucket, W, upTo)
+    local n = #W
+    if n < 2 then return 0 end
+    -- les lignes du morceau par sorte d'action ; vague : datées au jour près
+    local lines, vague = {}, {}
+    local first, newest = W[1], W[1]
+    for i = 1, n do
+        local w = W[i]
+        if w.t < first.t then first = w end
+        if w.t > newest.t then newest = w end
+        local d = w.data
+        -- un nom que le jeu n'a pas encore donné : cette ligne pourrait être n'importe laquelle
+        if d.who == UNKNOWN and d.type ~= "depositSummary" then return 0 end
+        if Blank(d) then return 0 end        -- de même : un objet que le jeu n'a pas donné
+        if d.type ~= "move" then
+            local l = lines[w.sig]
+            if not l then l = {}; lines[w.sig] = l end
+            l[#l + 1] = w.t
+            if not w.o or w.o >= 86400 then vague[w.sig] = true end
+        end
+    end
+    local start = first.t + SLACK
+    local lo = start + 3600
+    local hi = newest.t - Granularity(newest.o) - SLACK
+    if upTo and upTo > hi then hi = upTo end
+    if lo > hi then return 0 end
+    local E = guild.E
+    local T, KT, V, TAB, AT, CF, U = E.t, E.kt, E.v, E.tab, E.at, E.cf, E.u
+    local money = (bucket == "money")
+    local tab = (not money) and tonumber(bucket:match("^tab(%d+)$")) or nil
+    -- les lignes de l'onglet dans cet intervalle, par sorte d'action
+    local groups, order = {}, {}
+    local i, last = LowerBound(T, lo), #T
+    while i <= last and T[i] <= hi do
+        if V[i] ~= -1 then
+            local info = GBW.KT[KT[i]]
+            local here = (money and info.kind == "money") or (not money and info.kind == "item" and TAB[i] == tab)
+            -- (une ligne entrée plus d'un jour après son heure a peut-être été datée au jour près :
+            -- elle ne compte que si elle reste après le début du morceau avec cette marge)
+            if here and info.type ~= "move" and (AT[i] - T[i] < 86400 or T[i] - 86400 - 3600 >= start) then
+                local sig = SigOf(KT[i], E.who[i], E.id[i], E.name[i], E.n[i])
+                if lines[sig] and not vague[sig] then
+                    local g = groups[sig]
+                    if not g then g = {}; groups[sig] = g; order[#order + 1] = sig end
+                    g[#g + 1] = i
+                end
+            end
+        end
+        i = i + 1
+    end
+    local drop, dropped = {}, 0
+    local taken
+    for _, sig in ipairs(order) do
+        local g = groups[sig]
+        if #g > 1 then
+            local els = lines[sig]
+            table.sort(els)
+            local function paired(skip)
+                local TC, m = {}, 0
+                for x = 1, #g do if x ~= skip and not drop[g[x]] then TC[#TC + 1] = T[g[x]] end end
+                for _ in pairs(Assign(TC, els)) do m = m + 1 end
+                return m, #TC
+            end
+            local m, left = paired(nil)
+            if left > m then
+                -- d'abord celles qu'aucune ligne de nos séquences ne tient par son numéro, la moins
+                -- sûre d'abord, puis la dernière entrée ; jamais une ligne dont le retrait en
+                -- laisserait une autre sans sa place dans le morceau
+                taken = taken or Taken(guild, bucket)
+                local cand = {}
+                for x = 1, #g do cand[x] = x end
+                local function rank(x)
+                    local j = g[x]
+                    return (taken[U[j]] and 3 or 0) + ((V[j] == 1) and 0 or ((CF[j] ~= false) and 1 or 2))
+                end
+                table.sort(cand, function(a, b)
+                    local ra, rb = rank(a), rank(b)
+                    if ra ~= rb then return ra < rb end
+                    if AT[g[a]] ~= AT[g[b]] then return AT[g[a]] > AT[g[b]] end
+                    return g[a] > g[b]
+                end)
+                for _, x in ipairs(cand) do
+                    if left <= m then break end
+                    if paired(x) == m then
+                        drop[g[x]] = true
+                        dropped, left = dropped + 1, left - 1
+                    end
+                end
+            end
+        end
+    end
+    if dropped == 0 then return 0 end
+    for j in pairs(drop) do
+        local rd = E.rd[j]
+        if V[j] == 1 and rd and guild.wcount[rd] then guild.wcount[rd] = math.max(0, guild.wcount[rd] - 1) end
+    end
+    local total = #T
+    for _, c in ipairs(COLS) do
+        local col, out = E[c], {}
+        for j = 1, total do if not drop[j] then out[#out + 1] = col[j] end end
+        E[c] = out
+    end
+    guild.dedup = (guild.dedup or 0) + dropped        -- pour /gbw status
+    GBW.dataVersion = GBW.dataVersion + 1
+    ScheduleRefresh()
+    return dropped
+end
+
+GBW.PushOutbox = PushOutbox
+GBW.ScheduleRefresh = ScheduleRefresh
+GBW.TOL = TOL
+GBW.Me = Me
+GBW.HPREFIX = HPREFIX
+
+-- Un déplacement entre onglets peut apparaître dans le journal des 2 onglets.
+local function IsMoveMirror(guild, s, tab)
+    local moves = guild.moves
+    for i = #moves, 1, -1 do
+        local mv = moves[i]
+        if not mv.mirrored and mv.tab ~= tab and Same(mv, s) then
+            mv.mirrored = true
+            return true
+        end
+    end
+    moves[#moves + 1] = { sig = s.sig, t = s.t, o = s.o, tab = tab }
+    TrimFront(moves, MOVES_KEEP)
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Recollage des journaux
+-- ---------------------------------------------------------------------------
+-- Pour chaque onglet on garde une copie du journal (les SEQ_KEEP dernières lignes),
+-- découpée en "segments" continus. Chaque nouveau journal lu (par nous ou reçu d'un
+-- autre officier) est recollé dessus : ce qui recouvre est déjà connu, le reste est nouveau.
+
+local function SeqCount(seq)
+    local n = 0
+    for _, seg in ipairs(seq) do n = n + #seg end
+    return n
+end
+
+-- L'élément q du segment correspond à W[q + k]. Renvoie k et la taille du recouvrement.
+-- Le journal est une file (on ajoute à la fin, on retire au début) et une lecture à nous le
+-- montre en entier : rien d'inconnu ne peut y précéder une ligne qui était déjà en tête d'une
+-- lecture précédente (seg.head). Un recollage qui l'exigerait est un faux, dû au hasard
+-- (des actions identiques à moins d'une heure d'écart, après un débordement).
+-- Sans aucun recollage exact, une ligne qui ne ressemble pas est tolérée sur au moins PLACE_MIN
+-- lignes recollées. Une ligne de séquence peut porter une heure fausse (de deux actions identiques
+-- du même joueur à une heure d'écart, l'une a pris l'heure de l'autre : les heures du jeu sont
+-- arrondies à l'heure) : à elle seule, elle empêchait tout journal qui la recouvre de se recoller,
+-- chez nous et chez ceux à qui nous envoyons notre fin de séquence, et toutes les lignes de ce
+-- journal entraient une seconde fois.
+-- Renvoie aussi, pour un recollage toléré, la place dans le segment de la ligne tolérée quand ce
+-- n'est pas seulement son heure qui diffère : celle du journal est alors une autre ligne, neuve.
+local PLACE_MIN = 6
+local function Place(seg, W, whole)
+    local L, n = #seg, #W
+    local bestK, bestOv = nil, 0
+    local lastK = n - 1
+    if whole == true and seg.head == true then lastK = 0 end
+    for k = -(L - 1), lastK do
+        local qa = math.max(1, 1 - k)
+        local qb = math.min(L, n - k)
+        local ov = qb - qa + 1
+        if ov > bestOv then
+            local ok = true
+            for q = qa, qb do
+                if not Same(seg[q], W[q + k]) then ok = false; break end
+            end
+            if ok then bestK, bestOv = k, ov end
+        end
+    end
+    if bestK or L < PLACE_MIN or n < PLACE_MIN then return bestK, bestOv end
+    local other
+    for k = -(L - 1), lastK do
+        local qa = math.max(1, 1 - k)
+        local qb = math.min(L, n - k)
+        local ov = qb - qa + 1
+        if ov >= PLACE_MIN and ov > bestOv then
+            local bad, diff = 0, nil
+            for q = qa, qb do
+                if not Same(seg[q], W[q + k]) then
+                    bad = bad + 1
+                    if bad > 1 then break end
+                    if not SameSig(seg[q].sig, W[q + k].sig) then diff = q end
+                end
+            end
+            if bad <= 1 then bestK, bestOv, other = k, ov, diff end
+        end
+    end
+    return bestK, bestOv, other
+end
+
+local function Reverse(t)
+    local r = {}
+    for i = #t, 1, -1 do r[#r + 1] = t[i] end
+    return r
+end
+
+-- On veut la plus ancienne ligne en premier. Dès qu'un journal couvre plusieurs heures,
+-- on apprend dans quel sens Blizzard le renvoie, et on s'en sert ensuite quand toutes
+-- les lignes sont dans la même heure (sens impossible à deviner sinon).
+local function Orient(W, guild)
+    local n = #W
+    if n < 2 then return W end
+    local db = GuildBankWatchDB
+    if W[1].t ~= W[n].t then
+        local order = (W[1].t < W[n].t) and "asc" or "desc"
+        if db.apiOrder == nil then
+            db.apiOrder = order
+            if order == "desc" then
+                -- ce qu'on a rangé avant de connaître le sens l'a été à l'envers
+                for _, seq in pairs(guild.seq) do
+                    for _, seg in ipairs(seq) do
+                        local r = Reverse(seg)
+                        for i = 1, #r do seg[i] = r[i] end
+                        seg.head = nil
+                    end
+                end
+            end
+        end
+        if order == "desc" then return Reverse(W) end
+        return W
+    end
+    if db.apiOrder == "desc" then return Reverse(W) end
+    return W
+end
+
+-- le sens appris dans l'ordre : les têtes "à confirmer" sont sûres
+local function ConfirmHeads(guild)
+    if GuildBankWatchDB.apiOrder ~= "asc" or guild.headsConfirmed then return end
+    for _, seq in pairs(guild.seq) do
+        for _, seg in ipairs(seq) do
+            if seg.head == "maybe" then seg.head = true end
+        end
+    end
+    guild.headsConfirmed = true
+end
+
+local function TrimSeq(seq, keep)
+    while #seq > MAX_SEGMENTS do table.remove(seq, 1) end
+    local extra = SeqCount(seq) - (keep or SEQ_KEEP)
+    while extra > 0 and #seq > 0 do
+        local first = seq[1]
+        if #first <= extra then
+            extra = extra - #first
+            table.remove(seq, 1)
+        else
+            TrimFront(first, #first - extra)
+            extra = 0
+        end
+    end
+end
+
+-- Recolle W (plus ancienne ligne en premier) sur seq.
+-- Renvoie les index de W qui sont nouveaux, true si un trou vient d'apparaître, et true si
+-- le recollage avec le plus récent ne tient qu'à une seule ligne, la plus ancienne de W :
+-- après un débordement, elle peut ressembler par hasard à la dernière connue.
+local function Merge(seq, W, whole, keep)
+    local n = #W
+    local newest = seq[#seq]
+    local matches = {}
+    for _, seg in ipairs(seq) do
+        local k, ov, other = Place(seg, W, whole)
+        if ov > 0 then matches[#matches + 1] = { k = k, ov = ov, seg = seg, other = other } end
+    end
+    -- les segments recollés doivent se suivre dans W dans le même ordre que dans le temps
+    local changed = true
+    while changed do
+        changed = false
+        for i = 1, #matches - 1 do
+            local a, b = matches[i], matches[i + 1]
+            if #a.seg + a.k >= 1 + b.k then
+                table.remove(matches, (a.ov < b.ov) and i or (i + 1))
+                changed = true
+                break
+            end
+        end
+    end
+
+    local covered = {}
+    local touchedNewest, weak = false, false
+    for _, m in ipairs(matches) do
+        if m.seg == newest then
+            touchedNewest = true
+            weak = (m.ov == 1 and #m.seg + m.k == 1)
+        end
+        for q = 1, #m.seg do
+            local i = q + m.k
+            if i >= 1 and i <= n and q ~= m.other then covered[i] = m.seg[q] end
+        end
+    end
+
+    local merged, newIdx = {}, {}
+    local first, last = matches[1], matches[#matches]
+    -- la tête du nouveau segment : celle du segment recollé s'il commence avant W, sinon W[1]
+    -- (sûre si W est un journal entier lu par nous ; "maybe" tant que son sens n'est pas appris)
+    merged.head = whole or nil
+    if first then
+        if first.k < 0 then merged.head = first.seg.head end
+        for q = 1, #first.seg do
+            if q + first.k < 1 then merged[#merged + 1] = first.seg[q] end
+        end
+    end
+    for i = 1, n do
+        -- W[i].el : l'élément de séquence de cette ligne (pour retrouver sa ligne d'archive)
+        if covered[i] then
+            merged[#merged + 1] = covered[i]
+            W[i].el = covered[i]
+        else
+            local el = { sig = W[i].sig, t = W[i].t, o = W[i].o }
+            merged[#merged + 1] = el
+            W[i].el = el
+            newIdx[#newIdx + 1] = i
+        end
+    end
+    if last then
+        for q = 1, #last.seg do
+            if q + last.k > n then merged[#merged + 1] = last.seg[q] end
+        end
+    end
+
+    local out = {}
+    if first then
+        local gone = {}
+        for _, m in ipairs(matches) do gone[m.seg] = true end
+        local placed = false
+        for _, seg in ipairs(seq) do
+            if gone[seg] then
+                if not placed then out[#out + 1] = merged; placed = true end
+            else
+                out[#out + 1] = seg
+            end
+        end
+    else
+        local placed = false
+        for _, seg in ipairs(seq) do
+            if not placed and seg[1] and W[n].t < seg[1].t then
+                out[#out + 1] = merged; placed = true
+            end
+            out[#out + 1] = seg
+        end
+        if not placed then out[#out + 1] = merged end
+    end
+    for i = #seq, 1, -1 do seq[i] = nil end
+    for i = 1, #out do seq[i] = out[i] end
+    TrimSeq(seq, keep)
+
+    local gap = newest ~= nil and not touchedNewest and #newIdx > 0
+        and W[n].t >= newest[#newest].t
+    return newIdx, gap, weak and #newIdx > 0, merged
+end
+
+-- whole : W est un journal entier lu par nous, dans un sens déjà connu
+-- La fin de la séquence de journal d'un onglet (les lignes du dernier journal lu), envoyée avec
+-- l'historique : celui qui la reçoit recolle ensuite ses lectures et la synchro dessus, comme
+-- s'il les avait lues lui-même. Ses lignes à elle arrivent par l'historique.
+function GBW.SeqTail(guild, bucket, n)
+    local seq = guild.seq[bucket]
+    local seg = seq and seq[#seq]
+    local out = {}
+    if not seg then return out end
+    for q = math.max(1, #seg - n + 1), #seg do out[#out + 1] = seg[q] end
+    return out
+end
+
+-- Une fin de séquence qui ne se recolle sur rien alors que l'archive a déjà presque toutes ses
+-- lignes (comme Rematch) est laissée de côté : gardée, ses lignes resteraient « sans ligne
+-- d'archive », et chaque ligne de l'historique viendrait les remplir, donc entrer une seconde fois.
+function GBW.MergeSeed(guild, bucket, W)
+    if #W == 0 then return end
+    local seq = guild.seq[bucket]
+    if not seq then seq = {}; guild.seq[bucket] = seq end
+    local newIdx, _, _, merged = Merge(seq, W, nil)
+    if #newIdx < #W or #W < REREAD_MIN then return end
+    local E = guild.E
+    local T, KT, V, TAB = E.t, E.kt, E.v, E.tab
+    local money = (bucket == "money")
+    local tab = (not money) and tonumber(bucket:match("^tab(%d+)$")) or nil
+    local lo, hi = W[1].t, W[1].t
+    for i = 2, #W do
+        if W[i].t < lo then lo = W[i].t end
+        if W[i].t > hi then hi = W[i].t end
+    end
+    local bySig = {}
+    local i, last = LowerBound(T, lo - TOL), #T
+    while i <= last and T[i] <= hi + TOL do
+        if V[i] ~= -1 then
+            local info = GBW.KT[KT[i]]
+            if info.type ~= "move" and ((money and info.kind == "money")
+                or (not money and info.kind == "item" and TAB[i] == tab)) then
+                local sig = SigOf(KT[i], E.who[i], E.id[i], E.name[i], E.n[i])
+                local l = bySig[sig]
+                if not l then l = {}; bySig[sig] = l end
+                l[#l + 1] = T[i]
+            end
+        end
+        i = i + 1
+    end
+    local known = 0
+    for q = 1, #W do
+        local l = bySig[W[q].sig]
+        if l then
+            for x = 1, #l do
+                if l[x] and math.abs(l[x] - W[q].t) <= TOL then
+                    l[x] = false
+                    known = known + 1
+                    break
+                end
+            end
+        end
+    end
+    if known >= REREAD_SHARE * #W then
+        for k = #seq, 1, -1 do
+            if seq[k] == merged then table.remove(seq, k) end
+        end
+    end
+end
+
+-- fresh : une lecture à nous, que le serveur vient de donner pour cet onglet
+local function ProcessWindow(guild, bucket, W, own, tab, label, whole, fresh)
+    local seq = guild.seq[bucket]
+    if not seq then seq = {}; guild.seq[bucket] = seq end
+    local newIdx, gap, weak, merged = Merge(seq, W, whole)
+    local added = 0
+
+    -- un journal qui n'est pas plein n'a rien pu perdre : pas de trou possible
+    -- (la taille pleine est apprise : la plus grande jamais vue)
+    local db = GuildBankWatchDB
+    if own and #W > (db.maxLog or 0) then db.maxLog = #W end
+    local full = #W >= (db.maxLog or 0)
+    if weak then full = #W >= math.max(db.maxLog or 0, FULL_LOG) end
+    if own and (gap or weak) and full then
+        AddEntry(guild, { t = W[newIdx[1]].t - 1, kind = "gap", type = "gap", who = "",
+            tab = tab, tabName = label, by = Me() })
+    end
+
+    -- Une ligne lue sans son objet (voir Same) ne sert qu'à recoller : elle n'entre pas dans
+    -- l'archive (qui n'en garde que d'avant la 2.5.2, voir FixBlank). Elle y entre le jour où une lecture
+    -- donne son objet : une ligne déjà connue du journal, restée sans ligne d'archive pour cela,
+    -- est alors traitée comme une ligne neuve.
+    local list, late, born, unglued = {}, {}, {}, #newIdx == #W
+    for _, i in ipairs(newIdx) do
+        local w = W[i]
+        born[w.el] = true
+        if not Blank(w.data) and not (w.data.type == "move" and IsMoveMirror(guild, w, tab)) then
+            list[#list + 1] = i
+        end
+    end
+    for _, i in ipairs(GiveItems(W)) do
+        local el = W[i].el
+        if not el.u and not born[el] then
+            born[el] = true
+            late[#late + 1] = i
+        end
+    end
+    -- déjà dans l'archive (rapportées par un témoin, ou reçues par l'historique d'un autre) : on
+    -- les confirme au lieu de les archiver deux fois
+    -- (les confirmations d'abord : une ligne ajoutée décale les numéros de l'archive)
+    -- (late : sa ligne est le plus souvent déjà là, lue par un autre avec son objet, et tenue par
+    -- une autre partie de nos séquences : toute copie est à prendre, sauf celles que tiennent les
+    -- autres lignes de ce même journal recollé, qui sont d'autres actions, par exemple le même
+    -- retrait refait une heure après. Ces lignes sont plus anciennes que les neuves du journal :
+    -- elles prennent leur copie d'abord, sinon la ligne neuve d'une action identique la prendrait.)
+    local claims, found = {}, {}
+    if #late > 0 then
+        for q = 1, #merged do
+            local u = merged[q].u
+            if u then claims[u] = true end
+        end
+        found = MatchAll(guild, bucket, W, late, claims, born, true)
+    end
+    for i, j in pairs(Rematch(guild, bucket, W, list, claims, born, unglued)) do found[i] = j end
+    if #late > 0 then
+        for _, i in ipairs(late) do list[#list + 1] = i end
+        table.sort(list)
+    end
+    for _, i in ipairs(list) do
+        local j = found[i]
+        if j then
+            W[i].el.u, W[i].el.et = guild.E.u[j], guild.E.t[j]
+            Verify(guild, j, nil)
+        end
+    end
+    for _, i in ipairs(list) do
+        if not found[i] then
+            local _, u = AddEntry(guild, W[i].data)
+            W[i].el.u, W[i].el.et = u, W[i].data.t
+            added = added + 1
+        end
+    end
+    Contradict(guild, bucket, W)
+    -- ce que ce morceau de journal prouve compté plusieurs fois est retiré ; une lecture entière,
+    -- que le serveur vient de nous donner, montre tout jusqu'à l'instant où elle a été faite
+    Reconcile(guild, bucket, W, (own and fresh) and (W[1].t + (W[1].o or 0) - SLACK) or nil)
+
+    if own and #newIdx > 0 then GBW:BroadcastWindow(W, newIdx[1], newIdx[#newIdx], tab, label) end
+    return added
+end
+
+-- Les lignes de W que nos séquences de confiance connaissent déjà (sans toucher à ces séquences) :
+-- covered[i] = true. Une ligne qu'elles ne connaissent que sans son objet, restée pour cela sans
+-- ligne d'archive (voir ProcessWindow), n'est pas connue : celle du témoin doit entrer.
+local function CoveredBy(seq, W)
+    local covered = {}
+    if not seq then return covered end
+    local n = #W
+    for _, seg in ipairs(seq) do
+        local k, ov, other = Place(seg, W, nil)
+        if ov == 1 then
+            -- Un seul point de recollage : deux lectures d'une même ligne ne diffèrent jamais d'une
+            -- heure entière (la marge de latence n'est là que pour les recollages sûrs). À une
+            -- heure ou plus, c'est une autre action identique, que le témoin a bien vue.
+            local q = math.max(1, 1 - k)
+            local a, b = seg[q], W[q + k]
+            if math.abs(a.t - b.t) >= math.max(Granularity(a.o), Granularity(b.o)) then ov = 0 end
+        end
+        if ov > 0 then
+            for q = 1, #seg do
+                local i = q + k
+                if i >= 1 and i <= n and q ~= other and (seg[q].u or not seg[q].sig:find(NOITEM, 1, true)) then
+                    covered[i] = true
+                end
+            end
+        end
+    end
+    return covered
+end
+
+-- Un morceau de journal envoyé par un témoin (un joueur hors des rangs de confiance) :
+-- recollé sur les séquences des témoins, à part de celles des lecteurs de confiance. Ce qu'un
+-- autre témoin avait déjà vu est confirmé ; ce que nos séquences de confiance connaissent déjà
+-- est laissé tel quel (recollé dans l'ordre du journal, deux actions identiques restent deux
+-- lignes) ; le reste entre "non vérifié" au nom de ce témoin, sauf s'il est déjà là par un
+-- autre témoin ou par l'historique d'un officier.
+local function WitnessWindow(guild, bucket, W, sender)
+    local wseq = guild.wseq[bucket]
+    if not wseq then wseq = {}; guild.wseq[bucket] = wseq end
+    local known = CoveredBy(guild.seq[bucket], W)
+    local newIdx, _, _, seg = Merge(wseq, W, nil, WSEQ_KEEP)
+    local isNew = {}
+    for _, i in ipairs(newIdx) do isNew[i] = true end
+    local E, claims, list, late = guild.E, {}, {}, {}
+    -- Une ligne neuve n'est aucune de celles déjà placées dans ce morceau de journal : le
+    -- recollage l'a mise à part (souvent juste après elles). Une action identique vue une
+    -- heure plus tôt par un autre témoin garde donc sa ligne.
+    for q = 1, #seg do
+        local u = seg[q].u
+        if u then claims[u] = true end
+    end
+    for i = 1, #W do
+        local el = W[i].el
+        if not isNew[i] and el and el.u then
+            -- déjà vue par un témoin : confirmée si c'en est un autre ; sa copie n'est plus à prendre
+            -- (une ligne lue sans son objet ne confirme rien : elle ressemble à tout retrait du
+            -- même joueur en même quantité, et un tricheur s'en servirait pour valider une fausse ligne)
+            claims[el.u] = true
+            local j = (not Blank(W[i].data)) and FindU(E, el.et, el.u)
+            if j then Verify(guild, j, sender) end
+        elseif not known[i] and W[i].data.type ~= "move" and not Blank(W[i].data) then
+            -- (ce que nos séquences de confiance connaissent déjà n'est ni ajouté ni confirmé ;
+            -- une ligne lue sans son objet, voir Same, ne sert qu'à recoller : elle n'entre jamais
+            -- dans l'archive et ne compte ni pour ni contre personne. Une ligne déjà vue par un
+            -- témoin mais restée sans ligne d'archive, parce qu'il l'avait lue sans son objet,
+            -- entre ici : late, rapprochée de toute copie déjà là.)
+            if isNew[i] then list[#list + 1] = i else late[#late + 1] = i end
+        end
+    end
+    GiveItems(W)
+    -- une copie déjà là (rapportée par un autre témoin, ou vérifiée et reçue par l'historique)
+    -- est confirmée ; le reste entre à son nom
+    -- (les lignes déjà vues d'abord, voir ProcessWindow)
+    local found = {}
+    if #late > 0 then found = MatchAll(guild, bucket, W, late, claims, nil, true) end
+    for i, j in pairs(Rematch(guild, bucket, W, list, claims, nil, #newIdx == #W and next(known) == nil)) do found[i] = j end
+    if #late > 0 then
+        for _, i in ipairs(late) do list[#list + 1] = i end
+        table.sort(list)
+    end
+    for _, i in ipairs(list) do
+        local j = found[i]
+        if j then
+            W[i].el.u, W[i].el.et = E.u[j], E.t[j]
+            Verify(guild, j, sender)
+        end
+    end
+    for _, i in ipairs(list) do
+        if not found[i] and (guild.wcount[sender] or 0) < WITNESS_CAP then
+            local _, u = AddEntry(guild, W[i].data, 1, sender)
+            guild.wcount[sender] = (guild.wcount[sender] or 0) + 1
+            W[i].el.u, W[i].el.et = u, W[i].data.t
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Lecture des journaux
+-- ---------------------------------------------------------------------------
+local function ReadItemTab(tab, scanTime, me)
+    local W, raw = {}, {}
+    local n = GetNumGuildBankTransactions(tab) or 0
+    local tabName = GetGuildBankTabInfo(tab)
+    if not tabName or tabName == "" then tabName = "Onglet " .. tab end
+    local missing, noLink = false, false
+    for i = 1, n do
+        local ttype, who, link, count, tab1, tab2, y, mo, d, h = GetGuildBankTransaction(tab, i)
+        if ttype then
+            if not who or who == "" then missing = true end
+            if not link then noLink = true end
+            if not who or who == "" then who = UNKNOWN end
+            local o = Offset(y, mo, d, h)
+            local id, name = ItemID(link), ItemName(link)
+            raw[#raw + 1] = table.concat({ ttype, who, tostring(link), tostring(count),
+                tostring(tab1), tostring(tab2), tostring(o) }, "~")
+            W[#W + 1] = {
+                sig = ItemSig(ttype, who, id, name, count, tab1, tab2), t = scanTime - o, o = o,
+                data = {
+                    t = scanTime - o, o = o, kind = "item", type = ttype, who = who,
+                    link = link, id = id, name = name, n = count or 0,
+                    tab = tab, tabName = tabName, tab1 = tab1, tab2 = tab2, by = me,
+                },
+            }
+        end
+    end
+    return W, table.concat(raw, "\n"), tabName, missing, noLink
+end
+
+local function ReadMoney(scanTime, me)
+    local W, raw = {}, {}
+    local n = GetNumGuildBankMoneyTransactions and GetNumGuildBankMoneyTransactions() or 0
+    local missing = false
+    for i = 1, n do
+        local ttype, who, amount, y, mo, d, h = GetGuildBankMoneyTransaction(i)
+        if ttype then
+            if (not who or who == "") and ttype ~= "depositSummary" then missing = true end
+            if not who or who == "" then who = UNKNOWN end
+            local o = Offset(y, mo, d, h)
+            raw[#raw + 1] = table.concat({ ttype, who, tostring(amount), tostring(o) }, "~")
+            W[#W + 1] = {
+                sig = MoneySig(ttype, who, amount), t = scanTime - o, o = o,
+                data = { t = scanTime - o, o = o, kind = "money", type = ttype, who = who,
+                    amount = amount or 0, tabName = "Or", by = me },
+            }
+        end
+    end
+    return W, table.concat(raw, "\n"), "Or", missing
+end
+
+-- un journal lu par nous, rangé (r : which, bucket, W avec ses heures du moment de la lecture, fp, label)
+local function TakeRead(guild, r)
+    guild.lastRaw[r.bucket] = r.fp
+    guild.seq[r.bucket] = guild.seq[r.bucket] or {}
+    local W = Orient(r.W, guild)
+    ConfirmHeads(guild)
+    -- tant que le sens du journal n'est pas appris, W est peut-être à l'envers
+    local whole = (GuildBankWatchDB.apiOrder ~= nil or #W == 1) or "maybe"
+    local added = ProcessWindow(guild, r.bucket, W, true, r.which, r.label, whole, r.fresh)
+    visitAdded = visitAdded + added
+end
+
+-- Le jeu donne le nom d'un joueur seulement une fois chargé : avant, il le laisse vide. Un journal
+-- où il manque un nom est relu chaque seconde, NAME_WAIT secondes au plus ; passé ce délai (un
+-- personnage supprimé), il est rangé tel quel et le recollage reconnaît la ligne une fois le nom venu.
+-- De même pour le lien d'un objet, à part : un client qui n'a jamais vu l'objet ne l'aura jamais
+-- (voir Same). La première fois, on attend comme pour un nom ; ensuite, pour ce journal,
+-- LINK_WAIT secondes seulement, tant qu'un lien y manque encore.
+local NAME_WAIT, LINK_WAIT = 10, 2
+local nameWait = { link = {}, cold = {}, seen = {} }
+local proved = {}        -- journaux inchangés déjà comptés face à l'archive depuis la connexion
+local QuerySoon
+
+function GBW:ReadOne(which)
+    local guild = self:GetGuild()
+    if not guild then return end
+    local scanTime, me = GetServerTime(), Me()
+    local W, fp, label, bucket, missing, noLink
+    if which == "money" then
+        W, fp, label, missing = ReadMoney(scanTime, me)
+        bucket = "money"
+    else
+        W, fp, label, missing, noLink = ReadItemTab(which, scanTime, me)
+        bucket = "tab" .. which
+        if label and not label:find("^Onglet %d+$") then guild.tabNames[which] = Clean(label, 40) end
+    end
+    -- journal vide, ou identique à la dernière lecture (rien de neuf, ou cache périmé)
+    if #W == 0 then return end
+    if fp == guild.lastRaw[bucket] then
+        -- rien de neuf, mais le serveur vient de le redonner à notre demande : ce journal prouve
+        -- encore ce que l'archive compte en trop (une fois par session et par journal ; la
+        -- lecture d'avant la 2.5.1 ne nettoyait rien)
+        if scanPending == which and not missing and proved[bucket] ~= fp then
+            proved[bucket] = fp
+            Reconcile(guild, bucket, W, scanTime - SLACK)
+        end
+        return
+    end
+    -- Ce journal est daté de l'instant où ce contenu a été vu pour la première fois : ses « il y a
+    -- N heures » comptent depuis l'arrivée de la réponse du serveur. Une lecture mise en attente
+    -- (un nom ou un lien pas encore chargé, puis la banque refermée) est parfois rangée bien plus
+    -- tard, à la visite suivante, avant que le serveur ait redonné ce journal : datée de ce
+    -- moment-là, toutes ses heures étaient décalées, elle ne se recollait plus sur rien et ses
+    -- lignes entraient une seconde fois.
+    local seen = nameWait.seen[bucket]
+    if not seen or seen.fp ~= fp then
+        seen = { fp = fp, at = scanTime }
+        nameWait.seen[bucket] = seen
+    elseif seen.at ~= scanTime then
+        local d = seen.at - scanTime
+        for i = 1, #W do
+            W[i].t = W[i].t + d
+            W[i].data.t = W[i].data.t + d
+        end
+        scanTime = seen.at
+    end
+    local wait = false
+    if missing then
+        local since = nameWait[bucket]
+        if since and GetTime() - since > 60 then since = nil end      -- une attente ancienne, jamais finie
+        if not since then since = GetTime(); nameWait[bucket] = since end
+        if GetTime() - since < NAME_WAIT then wait = true end
+    end
+    local linkWait, cold = nameWait.link, nameWait.cold
+    if noLink then
+        local since = linkWait[bucket]
+        if since and GetTime() - since > 60 then since = nil end
+        if not since then since = GetTime(); linkWait[bucket] = since end
+        if GetTime() - since < (cold[bucket] and LINK_WAIT or NAME_WAIT) then wait = true else cold[bucket] = true end
+    else
+        cold[bucket] = nil
+    end
+    if wait then QuerySoon(which, 1); return end
+    nameWait[bucket], linkWait[bucket] = nil, nil
+    -- (fresh : le serveur vient de répondre à notre demande pour cet onglet ; sinon ce journal
+    -- est peut-être celui d'une réponse plus ancienne, gardée par le jeu)
+    local r = { which = which, bucket = bucket, W = W, fp = fp, label = label, fresh = (scanPending == which) }
+    -- L'historique d'un témoin est en train d'arriver : ce journal, lu à l'instant où il est
+    -- arrivé (ses heures sont justes), est gardé tel quel et rangé à la fin du tour, dans l'ordre.
+    if ns.H and ns.H.HoldRead(r) then return end
+    TakeRead(guild, r)
+end
+
+-- un journal gardé pendant l'historique d'un témoin, rangé maintenant
+GBW.ReplayRead = function(r)
+    local guild = GBW:GetGuild()
+    if guild then TakeRead(guild, r) end
+end
+
+-- Loin de la banque, le jeu peut ne pas connaître le nombre d'onglets : on prend aussi ceux
+-- que l'archive a déjà vus, et à défaut tous les onglets possibles.
+local function TabCount(guild)
+    local n = GetNumGuildBankTabs() or 0
+    if guild then
+        for tab in pairs(guild.tabNames) do if type(tab) == "number" and tab > n then n = tab end end
+    end
+    if n == 0 and not bankOpen then n = MAX_GUILDBANK_TABS or 8 end
+    return n
+end
+
+-- la lecture à distance : true dès que le serveur a répondu une fois loin de la banque
+local remote = { ok = false, misses = 0, last = -1000, asking = false }
+
+-- Les réponses qui peuvent arriver à la place de celle de notre demande (le jackpot, Lottery.lua) :
+-- celle d'une de nos demandes restée sans réponse (elle peut venir plus tard : 20 s), celle d'une
+-- demande laissée à l'ouverture ou à la fermeture de la banque (4 s), celle d'une demande de
+-- l'interface Blizzard ou d'un autre addon (4 s ; 20 s tant que le serveur est lent : une de nos
+-- demandes est restée sans réponse dans la dernière minute), et chacune de nos demandes (8 s) : une
+-- réponse étrangère décale la file, et la réponse d'une de nos demandes arrive alors à la place de la
+-- suivante. Chacune avec l'heure où elle est partie et si elle était
+-- pour le journal de l'or (money) : la réponse d'un onglet d'objets laisse le journal de l'or tel quel.
+-- (dans GBW : Core.lua est au bout des 200 variables locales de Lua 5.1)
+GBW.strays = { asking = false }
+GBW.Stray = function(sent, wait, money)
+    local st, now = GBW.strays, GetTime()
+    for i = #st, 1, -1 do if now > st[i].till then table.remove(st, i) end end
+    st[#st + 1] = { sent = sent, till = now + wait, money = money }
+end
+-- l'heure de la plus ancienne de ces demandes dont la réponse peut encore arriver (rien : aucune)
+GBW.StraySince = function()
+    local st, now, first = GBW.strays, GetTime(), nil
+    for i = #st, 1, -1 do
+        if now > st[i].till then table.remove(st, i)
+        elseif not first or st[i].sent < first then first = st[i].sent end
+    end
+    return first
+end
+-- vrai si une réponse peut encore arriver à la place de celle d'une demande de l'or partie depuis since :
+-- celle d'une demande plus ancienne, ou celle d'un onglet d'objets, quelle que soit son heure
+GBW.StrayBlocks = function(since)
+    local st, now = GBW.strays, GetTime()
+    for i = #st, 1, -1 do
+        if now > st[i].till then table.remove(st, i)
+        elseif st[i].sent < since or not st[i].money then return true end
+    end
+    return false
+end
+if hooksecurefunc and QueryGuildBankLog then
+    hooksecurefunc("QueryGuildBankLog", function(tab)
+        if not GBW.strays.asking then
+            GBW.Stray(GetTime(), ((GBW.strays.slow or 0) > GetTime()) and 20 or 4, tab == MoneyTabIndex())
+        end
+    end)
+end
+
+local function NextQuery()
+    GBW.strays.asking = false
+    scanPending = table.remove(scanQueue, 1)
+    if not scanPending then
+        scanToken = nil
+        return
+    end
+    local token = {}
+    scanToken = token
+    -- (chaque demande du journal de l'or a son numéro : le jackpot sait à quelle demande le serveur répond)
+    if scanPending == "money" then GBW.moneyAsked = (GBW.moneyAsked or 0) + 1; GBW.moneyQuery = GBW.moneyAsked end
+    local sent = GetTime()
+    GBW.strays.pending, GBW.strays.money = sent, scanPending == "money"   -- (la demande en cours)
+    GBW.Stray(sent, 8, scanPending == "money")
+    GBW.strays.asking = true
+    QueryGuildBankLog(scanPending == "money" and MoneyTabIndex() or scanPending)
+    GBW.strays.asking = false
+    C_Timer.After(QUERY_TIMEOUT, function()
+        if scanToken == token then      -- pas de réponse : on passe à la suite sans lire
+            GBW.Stray(sent, 20, GBW.strays.money)   -- (sa réponse peut encore venir, à la place d'une autre)
+            GBW.strays.slow = GetTime() + 60
+            scanPending = nil
+            NextQuery()
+        end
+    end)
+end
+
+-- (pendant une étape du jackpot qui attend des lectures sûres de l'or, Lottery.lua, pas d'onglet
+-- d'objets : une réponse étrangère décale la file tant qu'elle reste occupée)
+GBW.HoldTabs = function()
+    if not (ns.L and ns.L.Busy and ns.L.Busy()) then return false end
+    for i = #scanQueue, 1, -1 do if scanQueue[i] ~= "money" then table.remove(scanQueue, i) end end
+    return true
+end
+
+function GBW:QueryAll()
+    if scanPending or #scanQueue > 0 then return end
+    if not GBW.HoldTabs() then
+        for tab = 1, (GetNumGuildBankTabs() or 0) do scanQueue[#scanQueue + 1] = tab end
+    end
+    scanQueue[#scanQueue + 1] = "money"
+    NextQuery()
+end
+
+-- Un objet ou de l'or vient de bouger dans la banque ouverte : ce journal est redemandé tout de
+-- suite, en tête de file, sans attendre la relecture des 20 secondes. Une demi-seconde d'attente
+-- regroupe les événements d'un même dépôt.
+local soon = {}
+QuerySoon = function(which, delay)
+    if not (bankOpen or remote.ok) or not which or soon[which] then return end
+    soon[which] = true
+    C_Timer.After(delay or 0.5, function()
+        soon[which] = nil
+        if not (bankOpen or remote.ok) or scanPending == which then return end
+        if which ~= "money" and GBW.HoldTabs() then return end
+        for _, q in ipairs(scanQueue) do if q == which then return end end
+        table.insert(scanQueue, 1, which)
+        if not scanPending then NextQuery() end
+    end)
+end
+
+-- L'or que la banque contient, noté quand on est devant elle (le jeu ne le dit qu'à ce moment-là).
+-- Gardé avec son heure, pour l'onglet Or.
+local function NoteBankGold(sure)
+    if not bankOpen or not GetGuildBankMoney then return end
+    local guild = GBW:GetGuild()
+    local v = GetGuildBankMoney()
+    if not guild or type(v) ~= "number" or v < 0 then return end
+    -- zéro à l'ouverture : le serveur n'a peut-être pas encore répondu. L'évènement de l'or, lui, fait foi.
+    if v == 0 and not sure then return end
+    local old = guild.bankGold
+    guild.bankGold = { v = v, t = GetServerTime() }
+    if not old or old.v ~= v then ScheduleRefresh() end
+end
+
+-- À chaque arrivée de journal (la nôtre ou celle de l'interface Blizzard), on relit tous
+-- les onglets dont le contenu a changé : une donnée arrivée est ainsi lue tout de suite,
+-- jamais plus tard avec une heure faussée.
+local function OnLogUpdate()
+    local guild = GBW:GetGuild()
+    if guild then
+        local now = GetServerTime()
+        guild.lastScan = now
+        if scanPending then
+            guild.readAt[scanPending == "money" and "money" or ("tab" .. scanPending)] = now
+        end
+    end
+    NoteBankGold()
+    -- le serveur vient de répondre alors que la banque est fermée : la lecture à distance marche
+    if not bankOpen and remote.asking and scanPending then remote.ok, remote.misses = true, 0 end
+    for tab = 1, TabCount(guild) do GBW:ReadOne(tab) end
+    GBW:ReadOne("money")
+    -- le jackpot lit lui-même le journal de l'or, à chaque réponse à nos demandes (Lottery.lua)
+    if scanPending == "money" and guild and ns.L and ns.L.OnMoneyLog then ns.L.OnMoneyLog(guild, GBW.moneyQuery) end
+    if scanPending then
+        scanPending, scanToken = nil, nil
+        NextQuery()
+    end
+end
+
+-- Lecture à distance. Le WoW officiel ne donne le journal qu'à un joueur devant la banque ; on ne
+-- sait pas ce que fait le serveur de WoW Forever. On le lui demande donc aussi banque fermée, sans
+-- jamais rien afficher : s'il répond, chaque joueur connecté lit le journal en continu ; s'il ne
+-- répond pas, il ne se passe rien. Toutes les 3 minutes tant qu'on ne sait pas ou que ça marche,
+-- toutes les 30 minutes après trois essais sans réponse.
+local REMOTE_EVERY, REMOTE_SLOW = 180, 1800
+local function RemoteScan()
+    if not GBW.Viewer() then return end     -- un membre ne lit la banque que devant elle
+    if bankOpen or scanPending or #scanQueue > 0 or not IsInGuild() then return end
+    local every = (remote.ok or remote.misses < 3) and REMOTE_EVERY or REMOTE_SLOW
+    if GetTime() - remote.last < every then return end
+    local guild = GBW:GetGuild()
+    if not guild then return end
+    remote.last, remote.asking = GetTime(), true
+    remote.misses = remote.misses + 1                    -- remis à zéro à la première réponse
+    for tab = 1, TabCount(guild) do scanQueue[#scanQueue + 1] = tab end
+    scanQueue[#scanQueue + 1] = "money"
+    NextQuery()
+end
+GBW.RemoteStatus = function()
+    if remote.ok then return "marche" end
+    if remote.last < 0 then return "pas encore essayée" end
+    return "pas de réponse du serveur"
+end
+
+-- ---------------------------------------------------------------------------
+-- Roster : rang (confiance de la synchro), classe, arrivées et départs
+-- ---------------------------------------------------------------------------
+local function ReadRoster()
+    local total = GetNumGuildMembers() or 0
+    if total == 0 then return end
+    local guild = GBW:GetGuild()
+    local now = GetServerTime()
+    local present, count = {}, 0
+    -- Notre propre ligne (voir Me) : celle qui porte l'identifiant de notre personnage si le jeu le
+    -- donne, sinon le seul joueur connecté de notre rang et de notre classe dont le nom commence
+    -- par notre prénom.
+    local short = UnitName("player")
+    local base = FullName(short)
+    local guid = UnitGUID and UnitGUID("player")
+    local _, _, myRank = GetGuildInfo("player")
+    local myClass
+    if UnitClass then _, myClass = UnitClass("player") end
+    local mine, guess, guesses
+    guesses = 0
+    for k in pairs(rosterRank) do rosterRank[k] = nil end
+    for k in pairs(rosterOnline) do rosterOnline[k] = nil end
+    local changed = false
+    for i = 1, total do
+        local name, rankName, rankIndex, _, _, _, _, _, online, _, class, _, _, _, _, _, rguid = GetGuildRosterInfo(i)
+        local full = FullName(name)
+        if full and rankIndex then
+            if full == base or (guid and rguid == guid) then
+                mine = full
+            elseif short and short ~= "" and online and rankIndex == myRank
+                and (not myClass or not class or class == myClass)
+                and full:sub(1, #short + 1) == short .. " " then
+                guess, guesses = full, guesses + 1
+            end
+            count = count + 1
+            present[full] = true
+            rosterRank[full] = rankIndex
+            rosterOnline[full] = online and true or nil
+            if guild then
+                local m = guild.members[full]
+                if not m then
+                    m = {}
+                    guild.members[full] = m
+                    if guild.rosterInit then m.j = now end   -- arrivé depuis l'installation
+                    changed = true
+                end
+                if m.left or m.r ~= rankIndex or m.c ~= class then changed = true end
+                m.c, m.r, m.rn, m.left = class, rankIndex, rankName, nil
+            end
+        end
+    end
+    rosterBuiltAt = GetTime()
+    if not mine and guesses == 1 then mine = guess end
+    -- (plusieurs joueurs connectés ont notre prénom, notre rang et notre classe : le nom sous
+    -- lequel notre propre présence nous est revenue, s'il a bien notre rang)
+    local echo = GBW.echoName
+    if not mine and echo and present[echo] and rosterRank[echo] == myRank then mine = echo end
+    if base then
+        local names = GuildBankWatchDB.fullNames
+        if mine then
+            if mine ~= GBW.fullName then GBW.fullName = mine; changed = true end
+            names[MeKey()] = mine
+        elseif count == total and GBW.fullName and not present[GBW.fullName] then
+            GBW.fullName, names[MeKey()] = nil, nil      -- ce nom n'est plus dans la guilde
+        end
+    end
+    if guild and count == total then
+        -- un roster complet : ceux qui n'y sont plus ont quitté la guilde
+        -- (sauf si le roster a fondu d'un coup : lecture douteuse, on attend la suivante)
+        local prev = guild.rosterSize
+        if guild.rosterInit and prev and total >= prev * 0.8 then
+            for key, m in pairs(guild.members) do
+                if not present[key] and not m.left then m.left = now; changed = true end
+            end
+        end
+        guild.rosterSize = total
+        guild.rosterInit = guild.rosterInit or now
+    end
+    if changed then GBW:InfoChanged() end
+    if GBW.PostWake then GBW.PostWake() end        -- un officier vient peut-être d'arriver
+end
+GBW.ReadRoster = ReadRoster
+
+-- ---------------------------------------------------------------------------
+-- Les rangs de confiance
+-- ---------------------------------------------------------------------------
+-- Réglés une seule fois pour toute la guilde (/gbw trust) par le chef ou un officier déjà de
+-- confiance : son addon l'annonce (« T3 »), puis chaque addon de confiance le redit avec sa
+-- présence (« P3 »), et chaque PC le garde (g.trust : r, l'heure t du réglage, by qui l'a fait).
+-- Ce qu'un autre tape ne change que son propre PC (g.trustLocal), jusqu'au réglage suivant de la
+-- guilde : le plus récent des deux compte.
+
+-- qui peut changer le réglage de toute la guilde : les rangs qu'il met déjà en confiance
+local function GuildTrust(guild)
+    return guild and guild.trust and guild.trust.r or DEFAULT_TRUST
+end
+
+-- Seuls les rangs de confiance de la guilde voient l'addon : la fenêtre, /gbw, les messages dans
+-- la discussion, les lectures des autres. Les autres joueurs le font tourner sans rien en voir :
+-- ils lisent la banque quand ils l'ouvrent et l'envoient aux officiers connectés. Le réglage de
+-- la guilde compte, pas celui qu'un joueur a tapé pour son PC ; tant que le jeu n'a pas donné
+-- notre rang, rien ne se montre.
+local function MyRank()
+    if not IsInGuild() then return nil end      -- (sorti de la guilde : l'ancien rang de la liste ne compte plus)
+    local _, _, r = GetGuildInfo("player")
+    if type(r) ~= "number" then r = rosterRank[Me()] end
+    return r
+end
+
+local function Viewer()
+    local r = MyRank()
+    return r ~= nil and r <= GuildTrust(GBW:GetGuild())
+end
+GBW.Viewer = Viewer
+
+
+-- les rangs dont les lectures comptent sur ce PC
+local function TrustRank(guild)
+    guild = guild or GBW:GetGuild()
+    if not guild then return DEFAULT_TRUST end
+    local l, s = guild.trustLocal, guild.trust
+    if l and (not s or l.t >= s.t) then return l.r end
+    return GuildTrust(guild)
+end
+GBW.TrustRank = function() return TrustRank() end
+GBW.GuildTrust = function(guild) return GuildTrust(guild) end
+
+local function RankNow(name)
+    if rosterRank[name] == nil and GetTime() - rosterBuiltAt > 10 then ReadRoster() end
+    return rosterRank[name]
+end
+
+-- ce joueur voit-il l'addon ? (seuls ceux-là reçoivent nos lectures et notre historique)
+local function CanSee(name)
+    local r = RankNow(name)
+    return r ~= nil and r <= GuildTrust(GBW:GetGuild())
+end
+GBW.CanSee = function(name) return CanSee(name) end
+
+local function CanSetTrust(name)
+    local r = (name == Me()) and MyRank() or RankNow(name)
+    return r ~= nil and r <= GuildTrust(GBW:GetGuild())
+end
+
+-- ce que dit /gbw trust ou /gbw status
+local function TrustText(guild)
+    local text = "Rangs de confiance : 0 à " .. TrustRank(guild)
+    local l, s = guild and guild.trustLocal, guild and guild.trust
+    if l and (not s or l.t >= s.t) then return text .. ", sur ton PC seulement." end
+    if s then return text .. ", réglés pour la guilde par " .. GBW.Short(s.by or "?") .. " le " .. date("%d/%m", s.t) .. "." end
+    return text .. " (sans réglage : du chef aux officiers)."
+end
+
+-- ---------------------------------------------------------------------------
+-- Synchro entre officiers
+-- ---------------------------------------------------------------------------
+-- Quand on lit du nouveau, on envoie aux autres un "morceau" de journal : les nouvelles
+-- lignes + quelques lignes d'ancrage autour. Ils le recollent sur leur copie comme un scan.
+local function IsTrusted(sender)
+    local r = RankNow(sender)
+    return r ~= nil and r <= TrustRank()
+end
+GBW.IsTrusted = IsTrusted
+GBW.RankOf = function(name) return rosterRank[name] end
+
+-- Une ligne non vérifiée compte comme vérifiée tant que celui qui l'a lue de ses yeux est dans les
+-- rangs de confiance (/gbw trust). Rien n'est réécrit dans l'archive : le réglage remis, elle
+-- redevient non vérifiée. Jamais une ligne seulement relayée d'un historique (« *nom »), jamais
+-- celle d'un lecteur déjà pris à mentir, et jamais une ligne dont la même action compte déjà, à TOL
+-- près : une ligne vérifiée identique, ou une ligne identique d'un autre lecteur, rangée avant elle,
+-- qui compte de la même façon. (Deux lignes identiques du même lecteur sont deux actions : son
+-- journal les montrait toutes les deux.)
+-- trusted : une table facultative qui garde la réponse par lecteur le temps d'un calcul.
+local function TrustCounts(guild, i, trusted)
+    local E = guild.E
+    local V, RD = E.v, E.rd
+    if V[i] ~= 1 then return false end
+    local rd = RD[i]
+    if not rd or rd == "" or rd:sub(1, 1) == "*" then return false end
+    local ok
+    if trusted then ok = trusted[rd] end
+    if ok == nil then
+        ok = (guild.liars[rd] or 0) == 0 and IsTrusted(rd)
+        if trusted then trusted[rd] = ok end
+    end
+    if not ok then return false end
+    return not Match(E, E.t[i], E.kt[i], E.who[i], E.id[i], E.n[i], E.tab[i], E.ex[i], nil, TOL, function(j)
+        if j == i then return false end
+        if V[j] == 2 then return true end
+        return V[j] == 1 and j < i and RD[j] ~= rd and TrustCounts(guild, j, trusted)
+    end)
+end
+GBW.TrustCounts = TrustCounts
+
+-- un envoi refusé parce que Blizzard limite le débit : on réessaiera, ce n'est pas un échec
+local function Throttled(res)
+    local R = Enum and Enum.SendAddonMessageResult
+    return R ~= nil and (res == R.AddonMessageThrottle or res == R.ChannelThrottle)
+end
+GBW.SendOk = function(res) return res == nil or res == true or res == 0 end
+GBW.Throttled = Throttled
+GBW.SyncBusy = function() return #sendQueue > 0 or (#postQueue > 0 and sendTicker ~= nil) end
+
+-- Qui peut recevoir nos lectures : un officier (rang de confiance de la guilde) qui a l'addon,
+-- entendu depuis moins d'un quart d'heure (chaque addon le dit à la guilde tous les quarts d'heure)
+-- ou en ligne d'après le roster, et qu'aucun message privé n'a manqué depuis (il est parti).
+local HEARD_FOR = 1020
+local heard, away = {}, {}       -- [nom complet] = GetTime() : entendu ; « aucun joueur nommé »
+local viewersAt, viewersList = -1000, {}
+
+local function Online(name)
+    local h, a = heard[name], away[name]
+    if a and (not h or a >= h) then return false end
+    return (h ~= nil and GetTime() - h < HEARD_FOR) or rosterOnline[name] == true
+end
+
+local function OnlineViewers()
+    if GetTime() - viewersAt < 5 then return viewersList end
+    viewersAt = GetTime()
+    local out, guild = {}, GBW:GetGuild()
+    if guild then
+        local me = Me()
+        for name in pairs(guild.addon) do
+            if name ~= me and Online(name) and GBW.HasAddon(guild, name) and CanSee(name) then out[#out + 1] = name end
+        end
+        table.sort(out)
+    end
+    viewersList = out
+    return out
+end
+GBW.OnlineViewers = OnlineViewers
+
+-- Un morceau de journal part en messages privés d'addon (invisibles dans la discussion) aux
+-- officiers connectés quand il commence (item.to), un message à la fois chez chacun. Sans officier
+-- connecté, celui d'un membre attend (MEMBER_WAIT) : il n'a personne d'autre pour le garder ;
+-- celui d'un officier attend que les autres se fassent connaître, puis est abandonné : ils
+-- l'auront par l'historique. Un destinataire parti en route est retiré ; si tous partent, le
+-- morceau repart de zéro au prochain officier. Renvoie "sent", "wait" ou "empty".
+local function SendPost()
+    while postQueue[1] do
+        local item = postQueue[1]
+        local hold = item.wait and MEMBER_WAIT or VIEWER_WAIT
+        local age = GetServerTime() - (item.at or 0)
+        if item.to then
+            local i = 1
+            while i <= #item.to do
+                if Online(item.to[i]) then i = i + 1
+                else
+                    table.remove(item.to, i)
+                    if i < item.ti then item.ti = item.ti - 1 end
+                end
+            end
+            if item.ti > #item.to then item.ti, item.mi = 1, item.mi + 1 end
+            if #item.to == 0 then item.to = nil; item.gone = item.only end
+        end
+        -- (item.only : pour ses destinataires seulement ; partis, il n'est pas envoyé aux autres)
+        if item.gone or age > (item.to and math.max(hold, MAX_QUEUE_AGE) or hold) then
+            table.remove(postQueue, 1)
+        elseif not item.to then
+            local to = OnlineViewers()
+            if #to == 0 then return "wait" end
+            item.to, item.ti, item.mi, item.tries = {}, 1, 1, 0
+            for i, name in ipairs(to) do item.to[i] = name end
+        elseif item.mi > #item.msgs then
+            table.remove(postQueue, 1)
+        else
+            local target = GBW.WhisperTo(item.to[item.ti])
+            GBW.Whispered(target)
+            local res = C_ChatInfo.SendAddonMessage(PREFIX, item.msgs[item.mi], "WHISPER", target)
+            local ok = GBW.SendOk(res)
+            if ok or not Throttled(res) then
+                item.tries = ok and 0 or (item.tries or 0) + 1
+                if ok then
+                    item.ti = item.ti + 1
+                    if item.ti > #item.to then item.ti, item.mi = 1, item.mi + 1 end
+                elseif item.tries >= 30 then             -- ce destinataire ne reçoit pas : on le laisse
+                    table.remove(item.to, item.ti)
+                    item.tries = 0
+                    if item.ti > #item.to then item.ti, item.mi = 1, item.mi + 1 end
+                    if #item.to == 0 then item.to = nil; item.gone = item.only end
+                end
+            end
+            return "sent"
+        end
+    end
+    return "empty"
+end
+
+local function SendOne()
+    local item = sendQueue[1]
+    if item and item.at and GetServerTime() - item.at > MAX_QUEUE_AGE then table.remove(sendQueue, 1); return end
+    if not IsInGuild() then return end
+    -- en instance, les messages d'addon peuvent être bloqués : on attend d'en sortir
+    if IsInInstance and IsInInstance() then return end
+    if item then                -- d'abord ce qui est dit à la guilde (présence, réglage)
+        local res = C_ChatInfo.SendAddonMessage(PREFIX, item.msg, "GUILD")
+        local ok = (res == nil or res == true or res == 0)
+        if not ok and Throttled(res) then return end
+        item.tries = (item.tries or 0) + 1
+        if ok or item.tries >= 30 then table.remove(sendQueue, 1) end
+        return
+    end
+    -- rien à envoyer maintenant : le ticker s'arrête, et repart avec le prochain morceau ou le
+    -- prochain joueur entendu
+    if SendPost() ~= "sent" and sendTicker then sendTicker:Cancel(); sendTicker = nil end
+end
+
+local function StartSender()
+    if sendTicker or (#sendQueue == 0 and #postQueue == 0) then return end
+    sendTicker = C_Timer.NewTicker(SEND_INTERVAL, SendOne)
+end
+GBW.PostWake = function() viewersAt = -1000; StartSender() end
+
+-- messages de synchro en attente (ceux de la guilde, et ce qui reste des morceaux)
+local function Pending()
+    local n = #sendQueue
+    for _, item in ipairs(postQueue) do n = n + #item.msgs - (item.mi or 1) + 1 end
+    return n
+end
+
+-- Ce qu'en ferait un autre, qui savait ce que nous savions avant la première ligne neuve
+-- (first) : son recollage doit tomber à la vraie place. Dans une suite d'actions identiques,
+-- trois lignes d'ancrage peuvent se recoller une ligne plus loin : une ligne neuve passerait
+-- pour connue chez lui, et sa lecture suivante ne se recollerait plus (25 doublons).
+local function ClearAnchors(W, a, first, b)
+    local known, chunk = {}, {}
+    for i = 1, first - 1 do known[i] = W[i] end
+    for i = a, b do chunk[#chunk + 1] = W[i] end
+    local k, ov = Place(known, chunk, nil)
+    return k == 1 - a and ov == first - a
+end
+
+-- Une ligne d'un morceau en texte court (J3) : "t~o~type~qui~objet~quantité~onglet1~onglet2~montant".
+-- Le nom de l'objet n'y est pas : celui qui reçoit le retrouve par son numéro.
+local function PackLine(d)
+    local f = { d.t, d.o or "", d.type, Clean(d.who, 48), d.id or "", d.n or "", d.tab1 or "", d.tab2 or "", d.amount or "" }
+    for x = 1, #f do
+        f[x] = tostring(f[x])
+        if f[x]:find("[~%^]") then return nil end
+    end
+    return table.concat(f, "~")
+end
+
+function GBW:BroadcastWindow(W, a, b, tab, label)
+    if not GuildBankWatchDB.settings.sync or not IsInGuild() then return end
+    local first = a
+    a = math.max(1, first - ANCHORS)
+    b = math.min(#W, b + ANCHORS)
+    while a > 1 and not ClearAnchors(W, a, first, b) do a = a - 1 end
+    local db = GuildBankWatchDB
+    db.chunkCounter = db.chunkCounter + 1
+    local cid = tostring(db.chunkCounter)
+    local kind = (tab == "money") and "money" or "item"
+    local msgs = { table.concat({ "H3", cid, kind, (kind == "item") and tostring(tab) or "",
+        Clean(label, 24), tostring(b - a + 1) }, "\t") }
+    -- les lignes, autant que possible par message : "J3", le morceau, la place de la première, les lignes
+    local parts, size, at = {}, 0, 1
+    local room = 240 - #cid
+    for i = a, b do
+        local line = PackLine(W[i].data)
+        if not line then return end            -- ne devrait jamais arriver : on n'envoie rien plutôt qu'un morceau incomplet
+        if #parts > 0 and size + #line + 1 > room then
+            msgs[#msgs + 1] = "J3\t" .. cid .. "\t" .. at .. "\t" .. table.concat(parts, "^")
+            parts, size = {}, 0
+        end
+        if #parts == 0 then at = i - a + 1 end
+        parts[#parts + 1] = line
+        size = size + #line + 1
+    end
+    msgs[#msgs + 1] = "J3\t" .. cid .. "\t" .. at .. "\t" .. table.concat(parts, "^")
+    if #postQueue >= POST_MAX then table.remove(postQueue, (#postQueue > 1 and postQueue[1].to) and 2 or 1) end
+    postQueue[#postQueue + 1] = { msgs = msgs, at = GetServerTime(), wait = not Viewer() or nil }
+    StartSender()
+end
+
+-- ---------------------------------------------------------------------------
+-- Qui a l'addon
+-- ---------------------------------------------------------------------------
+-- Chaque addon le dit à la guilde à la connexion, puis tous les quarts d'heure ; une lecture
+-- partagée ou une demande d'historique le dit aussi. Gardé 30 jours après la dernière fois.
+local ADDON_SEEN     = 30 * 86400
+local PRESENCE_EVERY = 900
+
+local function SeenWithAddon(name)
+    local guild = name and GBW:GetGuild()
+    if not guild then return end
+    local now, last = GetServerTime(), guild.addon[name]
+    guild.addon[name] = now
+    if not last or now - last > ADDON_SEEN then ScheduleRefresh() end
+end
+
+function GBW.HasAddon(guild, key)
+    if key == Me() then return true end
+    local t = guild and guild.addon and guild.addon[key]
+    return t ~= nil and GetServerTime() - t <= ADDON_SEEN
+end
+
+-- le réglage de la guilde, à la suite d'un « P3 » ou d'un « T3 » : rang, heure, qui l'a fait
+local function TrustFields(s)
+    return "\t" .. s.r .. "\t" .. s.t .. "\t" .. (s.by or "")
+end
+
+local function SayPresent()
+    if not IsInGuild() or not GuildBankWatchDB.settings.sync then return end
+    local guild = GBW:GetGuild()
+    local s = guild and guild.trust
+    -- (à la suite, depuis la 2.5.2 : la version, pour que /gbw status dise qui est resté sur une
+    -- version d'avant ; puis une marque propre à cette connexion, l'identifiant du personnage et
+    -- l'heure, à quoi nous reconnaissons notre propre message quand le jeu nous le renvoie, voir Me)
+    if not GBW.nonce then
+        local id = (UnitGUID and UnitGUID("player")) or UnitName("player") or "?"
+        -- (et un nombre propre à ce client, l'adresse d'une table neuve : sans lui, deux joueurs au
+        -- même prénom dont la première présence tombe à la même seconde auraient la même marque)
+        local own = ("000000" .. (tostring({}):match("(%x+)%s*$") or "")):sub(-6)
+        GBW.nonce = tostring(id):gsub("[^%w%-]", "") .. "." .. (GetServerTime() % 100000) .. "." .. own
+    end
+    sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. VERSION .. "\t" .. GBW.nonce,
+        at = GetServerTime() }
+    StartSender()
+end
+
+-- Un réglage de la guilde reçu (« T3 », ou avec une présence « P3 ») : pris s'il vient de quelqu'un
+-- de confiance pour le réglage de la guilde, s'il est plus récent que le nôtre et pas dans le futur.
+-- Une présence sans le dernier réglage : si notre rang lui inspire confiance, on le lui redit bientôt
+-- (au plus une fois toutes les deux minutes), pour qu'un nouveau l'ait sans attendre un quart d'heure.
+local quickPresence = -1000
+local function TakeTrust(sender, f, presence)
+    local guild = GBW:GetGuild()
+    if not guild then return end
+    local r, t, by = tonumber(f[2]), tonumber(f[3]), f[4]
+    local mine = guild.trust
+    if r and t and r == math.floor(r) and r >= 0 and r <= MAX_RANK and t > 0 and t <= GetServerTime() + 300
+        and (not mine or t > mine.t or (t == mine.t and (by or "") > (mine.by or "")))
+        and CanSetTrust(sender) then
+        guild.trust = { r = r, t = t, by = Clean(by ~= "" and by or sender, 60) }
+        GBW:InfoChanged()
+        return
+    end
+    mine = guild.trust
+    if not presence or not mine or (t and t >= mine.t) then return end
+    local me = RankNow(Me())
+    if me and me <= (r or DEFAULT_TRUST) and GetTime() - quickPresence > 120 then
+        quickPresence = GetTime()
+        C_Timer.After(3 + math.random() * 15, SayPresent)
+    end
+end
+
+-- Un joueur qui vient d'installer l'addon ne sait pas encore qui l'a : un officier se fait connaître
+-- bientôt (au plus toutes les 30 s), pour que les lectures de ce joueur lui arrivent sans attendre.
+local freshPresence = -1000
+local function GreetFresh()
+    if GetTime() - freshPresence < 30 or not Viewer() then return end
+    freshPresence = GetTime()
+    C_Timer.After(2 + math.random() * 8, SayPresent)
+end
+
+local function StartPresence()
+    C_Timer.After(20 + math.random() * 40, function()
+        SayPresent()
+        C_Timer.NewTicker(PRESENCE_EVERY, SayPresent)
+    end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Les choix des officiers sur un joueur (valider, surveiller, liste blanche), partagés en privé
+-- ---------------------------------------------------------------------------
+-- Un message « V3 » : des choix "joueur~choix~heure~qui" séparés par ^. Jamais sur le canal de la
+-- guilde : un membre ne doit pas pouvoir lire qui est surveillé. Le plus récent gagne (à égalité, le
+-- nom de qui l'a fait départage, pour que tous gardent le même). Seuls ceux qui voient l'addon en
+-- envoient et en prennent.
+local VERDICT_KINDS = { ok = true, watch = true, white = true, none = true }
+
+local function VerdictMessages(list)
+    local out, cur = {}, ""
+    for _, e in ipairs(list) do
+        if cur ~= "" and #cur + 1 + #e > 230 then
+            out[#out + 1] = "V3\t" .. cur
+            cur = e
+        else
+            cur = (cur == "") and e or (cur .. "^" .. e)
+        end
+    end
+    if cur ~= "" then out[#out + 1] = "V3\t" .. cur end
+    return out
+end
+
+local function VerdictEntry(key, v)
+    return key .. "~" .. v.s .. "~" .. (v.t or 0) .. "~" .. (v.by or "")
+end
+
+local function QueuePost(item)
+    if #postQueue >= POST_MAX then table.remove(postQueue, (#postQueue > 1 and postQueue[1].to) and 2 or 1) end
+    postQueue[#postQueue + 1] = item
+    StartSender()
+end
+GBW.QueuePost = QueuePost            -- (les tirages de la loterie, Lottery.lua)
+
+-- un choix qui vient d'être fait : à chaque officier connecté
+function GBW.ShareVerdict(key, v)
+    if not Viewer() or not GuildBankWatchDB.settings.sync then return end
+    QueuePost({ msgs = VerdictMessages({ VerdictEntry(key, v) }), at = GetServerTime() })
+end
+
+-- tous nos choix, à un officier qu'on entend (une fois par session, puis au plus toutes les 6 h)
+local verdictsSent = {}
+function GBW.ShareVerdicts(name)
+    if not Viewer() or not CanSee(name) then return end
+    if verdictsSent[name] and GetTime() - verdictsSent[name] < 6 * 3600 then return end
+    local guild = GBW:GetGuild()
+    if not guild then return end
+    verdictsSent[name] = GetTime()
+    local list = {}
+    for key, v in pairs(guild.verdicts) do list[#list + 1] = VerdictEntry(key, v) end
+    if #list == 0 then return end
+    table.sort(list)
+    QueuePost({ msgs = VerdictMessages(list), at = GetServerTime(), to = { name }, ti = 1, mi = 1, tries = 0 })
+end
+
+-- des choix reçus d'un officier : pris s'ils sont plus récents que les nôtres
+function GBW.TakeVerdicts(sender, text)
+    if not Viewer() or not CanSee(sender) then return end
+    local guild = GBW:GetGuild()
+    if not guild then return end
+    local now, changed = GetServerTime(), false
+    for e in (text .. "^"):gmatch("([^%^]*)%^") do
+        local p = Split(e, "~")
+        local key, s, t = p[1], p[2], tonumber(p[3])
+        if #p == 4 and VERDICT_KINDS[s] and t and t >= 0 and t <= now + 300 and #key <= 60 and key:find("-", 1, true) then
+            local by = Clean(p[4] ~= "" and p[4] or sender, 60)
+            local mine = guild.verdicts[key]
+            if not mine or t > (mine.t or 0) or (t == (mine.t or 0) and by > (mine.by or "")) then
+                guild.verdicts[key] = { s = s, t = t, by = by }
+                changed = true
+            end
+        end
+    end
+    if changed then GBW:InfoChanged() end
+end
+
+local function ProcessReceived(sender, c, replay)
+    -- pendant qu'on nous envoie l'historique, la synchro peut devoir attendre son tour (History.lua)
+    if not replay and ns.H and ns.H.Hold(sender, c) then return end
+    local guild = GBW:GetGuild()
+    if not guild then return end
+    local bucket = (c.kind == "money") and "money" or ("tab" .. c.tab)
+    local now = GetServerTime()
+    local W = {}
+    for i = 1, c.count do
+        local f = c.items[i]
+        local t, o = tonumber(f[4]), tonumber(f[5])
+        -- un témoin ne peut pas dater une ligne dans le futur ni plus de 60 jours en arrière
+        if not c.trusted and (t > now + 600 or t < now - 60 * 86400) then return end
+        local d = { t = t, o = o, type = f[6], who = f[7], by = sender, via = "sync", tabName = c.label }
+        local sig
+        if c.kind == "money" then
+            d.kind = "money"
+            d.amount = tonumber(f[13]) or 0
+            sig = MoneySig(d.type, d.who, d.amount)
+        else
+            d.kind = "item"
+            d.id = tonumber(f[8])
+            d.name = (f[9] ~= "" and f[9]) or nil
+            if not d.name and d.id and C_Item and C_Item.GetItemNameByID then d.name = C_Item.GetItemNameByID(d.id) end
+            d.n = tonumber(f[10]) or 0
+            d.tab, d.tab1, d.tab2 = c.tab, tonumber(f[11]), tonumber(f[12])
+            sig = ItemSig(d.type, d.who, d.id, (f[9] ~= "" and f[9]) or nil, d.n, d.tab1, d.tab2)
+        end
+        W[i] = { sig = sig, t = t, o = o, data = d }
+    end
+    local seq = c.trusted and guild.seq[bucket] or guild.wseq[bucket]
+    -- morceau plus vieux que tout ce qu'on garde : impossible à vérifier, on l'ignore
+    if seq and SeqCount(seq) >= (c.trusted and SEQ_KEEP or WSEQ_KEEP) and seq[1] and seq[1][1] and W[#W].t < seq[1][1].t then return end
+    if c.trusted then
+        ProcessWindow(guild, bucket, W, false, c.tab or "money", c.label)
+    else
+        WitnessWindow(guild, bucket, W, sender)
+    end
+end
+
+GBW.Replay = function(sender, c) ProcessReceived(sender, c, true) end
+
+-- Le nom tel que le jeu nous l'a donné, pour lui répondre en privé : sur WoW Forever les noms
+-- arrivent sans royaume, et "Nom-<notre royaume>" n'existe pas pour le serveur.
+local rawSender = {}
+local function BaseName(name) return (name:match("^([^%-]+)%-") or name) end
+GBW.BaseName = BaseName
+local failedFull = {}       -- noms avec royaume que le serveur a déjà refusés : la fois suivante, sans
+function GBW.WhisperTo(key)
+    if not key then return nil end
+    local target = rawSender[key] or key
+    local suffix = "-" .. Realm()
+    if target:sub(-#suffix) == suffix then target = target:sub(1, -#suffix - 1) end
+    if failedFull[target] then target = BaseName(target) end
+    return target
+end
+
+-- Un message privé de l'addon à un joueur introuvable (il vient de se déconnecter) : le jeu
+-- l'écrit dans le chat. Ce message est caché quand il répond à l'addon (30 s), et l'échange
+-- d'historique avec ce joueur s'arrête.
+local whispered = {}
+function GBW.Whispered(target) whispered[BaseName(target)] = GetTime() end
+local NOT_FOUND
+if type(ERR_CHAT_PLAYER_NOT_FOUND_S) == "string" then
+    NOT_FOUND = "^" .. ERR_CHAT_PLAYER_NOT_FOUND_S:gsub("[%(%)%.%%%+%-%*%?%[%]%^%$]", "%%%0"):gsub("%%%%s", "(.+)") .. "$"
+end
+local function HideNotFound(_, _, msg, ...)
+    if not NOT_FOUND or type(msg) ~= "string" or Secret(msg) then return false end
+    local name = msg:match(NOT_FOUND)
+    local t = name and whispered[BaseName(name)]
+    if not t or GetTime() - t > 30 then return false end
+    if name:find("-", 1, true) then failedFull[name] = true end
+    local k = FullName(name)
+    if k then away[k] = GetTime(); viewersAt = -1000 end
+    if ns.H and ns.H.Unreachable then ns.H.Unreachable(BaseName(name)) end
+    return true
+end
+if ChatFrame_AddMessageEventFilter then ChatFrame_AddMessageEventFilter("CHAT_MSG_SYSTEM", HideNotFound) end
+
+-- une ligne d'un morceau en cours ; false quand le morceau est fini ou abandonné
+local function TakeLine(s, cid, c, idx, f)
+    if not idx or idx < 1 or idx > c.count or c.items[idx] then return true end
+    if not tonumber(f[4]) or not GBW.TYPE_LABEL[f[6]] or f[6] == "gap" or f[7] == "" or f[7] == UNKNOWN then
+        rx[s][cid] = nil
+        return false
+    end
+    c.items[idx] = f
+    c.got = c.got + 1
+    if c.got < c.count then return true end
+    rx[s][cid] = nil
+    ProcessReceived(s, c)
+    return false
+end
+
+local function OnAddonMessage(prefix, text, channel, sender)
+    if Secret(prefix) or Secret(text) or Secret(sender) then return end
+    local key = FullName(sender)
+    if key then rawSender[key] = sender end
+    if prefix ~= PREFIX and prefix ~= HPREFIX then return end
+    if not GuildBankWatchDB.settings.sync then return end
+    local s = key
+    -- Notre propre présence nous revient avec notre nom tel que le jeu le donne aux autres (voir
+    -- Me) : elle seule porte le nombre tiré à notre connexion. Plus sûr que la liste de guilde
+    -- quand plusieurs joueurs connectés ont notre prénom, notre rang et notre classe.
+    if s and s ~= GBW.fullName and GBW.nonce and prefix == PREFIX and channel == "GUILD" and type(text) == "string"
+        and text:sub(1, 3) == "P3\t" and text:sub(-#GBW.nonce - 1) == "\t" .. GBW.nonce then
+        -- (seulement si cet expéditeur porte notre prénom et, dans la liste de guilde, notre rang :
+        -- un membre au même prénom qui renverrait notre présence ne prend pas notre place ; tant
+        -- que la liste n'est pas lue, le nom attend que ReadRoster tranche)
+        local short = UnitName("player")
+        local base = FullName(short)
+        if short and (s == base or s:sub(1, #short + 1) == short .. " ") then
+            local r = RankNow(s)                     -- (lit la liste de guilde si elle ne l'est pas encore)
+            local _, _, mine = GetGuildInfo("player")
+            -- (et notre classe, quand la liste de guilde la donne)
+            local guild = GBW:GetGuild()
+            local m = guild and guild.members and guild.members[s]
+            local cls
+            if UnitClass then _, cls = UnitClass("player") end
+            if m and m.c and cls and m.c ~= cls then
+                r = false
+            end
+            if r ~= nil and type(mine) == "number" then
+                if r == mine then
+                    GBW.fullName = s
+                    GuildBankWatchDB.fullNames[MeKey()] = s
+                end
+            else
+                GBW.echoName = s
+            end
+        end
+    end
+    if not s or s == Me() then return end
+    -- il est là : s'il est officier, ce qui attendait un officier peut partir
+    if not heard[s] or GetTime() - heard[s] >= HEARD_FOR then viewersAt = -1000 end
+    heard[s] = GetTime()
+    StartSender()
+    -- un officier qu'on entend : il reçoit nos choix (seulement chez qui voit l'addon)
+    GBW.ShareVerdicts(s)
+    if GBW.ShareDraws then GBW.ShareDraws(s) end       -- et nos tirages de la loterie (Lottery.lua)
+    local guild = GBW:GetGuild()
+    local fresh = guild and not GBW.HasAddon(guild, s)
+    if prefix == HPREFIX then
+        if channel == "GUILD" then SeenWithAddon(s) end
+        if ns.H and Viewer() then ns.H.OnMessage(text, channel, s) end     -- un membre ne reçoit aucun historique
+        return
+    end
+    if channel ~= "GUILD" and channel ~= "WHISPER" then return end
+    local f = Split(text or "", "\t")
+    if f[1] == "P3" or f[1] == "H3" or f[1] == "T3" then SeenWithAddon(s) end
+    if f[1] == "P3" or f[1] == "T3" then
+        if f[1] == "P3" and guild then
+            local v = f[5]
+            guild.vers[s] = (v and v:match("^%d+%.%d+%.%d+$")) and v or "old"
+            -- nos tirages de la loterie (Lottery.lua), une fois sa version connue ; f[6] est la marque
+            -- de sa connexion : à une nouvelle, ce qu'on lui a envoyé avant a pu se perdre
+            if GBW.ShareDraws then GBW.ShareDraws(s, (channel == "GUILD") and f[6] or nil) end
+        end
+        if channel == "GUILD" then
+            TakeTrust(s, f, f[1] == "P3")
+            if fresh and f[1] == "P3" then GreetFresh() end
+        end
+        return
+    end
+    -- les choix des officiers, en privé seulement
+    if f[1] == "V3" then
+        if channel == "WHISPER" and f[2] then GBW.TakeVerdicts(s, f[2]) end
+        return
+    end
+    -- les tirages de la loterie, en privé seulement (Lottery.lua)
+    if f[1] == "D3" then
+        if channel == "WHISPER" and f[2] and GBW.TakeDraws then GBW.TakeDraws(s, f[2]) end
+        return
+    end
+    -- les lectures des autres : seulement chez qui voit l'addon (un membre ne reçoit rien)
+    if not Viewer() then return end
+    -- le nom de l'expéditeur vient du serveur : un témoin ne peut pas se faire passer pour un officier
+    local trusted = IsTrusted(s)
+    if f[1] == "H3" and #f >= 6 then
+        local count, tab = tonumber(f[6]), tonumber(f[4])
+        if not count or count < 1 or count > (trusted and 200 or 60) then return end
+        if f[3] ~= "money" and (f[3] ~= "item" or not tab) then return end
+        rx[s] = rx[s] or {}
+        local open = 0
+        for cid, c in pairs(rx[s]) do
+            if GetTime() - c.at > 1800 then rx[s][cid] = nil else open = open + 1 end
+        end
+        if not trusted and open >= 4 then return end    -- un témoin n'inonde pas la guilde
+        rx[s][f[2]] = { kind = f[3], tab = tab, label = f[5], count = count, items = {}, got = 0, at = GetTime(),
+            trusted = trusted }
+    elseif f[1] == "I3" and #f >= 13 then
+        local c = rx[s] and rx[s][f[2]]
+        if c then TakeLine(s, f[2], c, tonumber(f[3]), f) end
+    elseif f[1] == "J3" and #f >= 4 then
+        -- plusieurs lignes : "t~o~type~qui~objet~quantité~onglet1~onglet2~montant", séparées par ^
+        local c, idx = rx[s] and rx[s][f[2]], tonumber(f[3])
+        if not c or not idx then return end
+        for line in (f[4] .. "^"):gmatch("([^%^]*)%^") do
+            local p = Split(line, "~")
+            if #p ~= 9 then rx[s][f[2]] = nil; return end
+            local item = { "I3", f[2], tostring(idx), p[1], p[2], p[3], p[4], p[5], "", p[6], p[7], p[8], p[9] }
+            if not TakeLine(s, f[2], c, idx, item) then return end
+            idx = idx + 1
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Alertes
+-- ---------------------------------------------------------------------------
+function GBW:CheckAlert(e)
+    if e.type ~= "withdraw" or GetServerTime() - (e.t or 0) > FRESH_ALERT then return end
+    local s = GuildBankWatchDB.settings
+    local msg
+    if e.kind == "money" then
+        if s.alertGold > 0 and (e.amount or 0) >= s.alertGold * 10000 then
+            local amount = (ns.W and ns.W.Money) and ns.W.Money(e.amount) or GetCoinTextureString(e.amount)
+            msg = GBW.Short(GBW.Key(e.who)) .. " a retiré " .. amount
+        end
+    elseif e.kind == "item" then
+        if s.alertItemCount > 0 and (e.n or 0) >= s.alertItemCount then
+            msg = GBW.Short(GBW.Key(e.who)) .. " a retiré " .. (e.link or e.name or "?") .. " x" .. (e.n or 0)
+        end
+    end
+    if not msg or not Viewer() then return end       -- (un membre n'est prévenu de rien)
+    local now = GetTime()
+    if now > alertReset then alertBudget, alertReset = 5, now + 60 end
+    if alertBudget <= 0 then return end
+    alertBudget = alertBudget - 1
+    Print("|cffff6666Gros retrait|r " .. msg)
+end
+
+-- ---------------------------------------------------------------------------
+-- Ouverture / fermeture de la banque
+-- ---------------------------------------------------------------------------
+local function OnBankOpened()
+    bankOpen = true
+    GBW.bankSince = GetServerTime()          -- (l'heure où la banque a été ouverte)
+    -- une lecture à distance en cours laisse la place à la vraie ; ce qu'elle a trouvé ne s'annonce pas
+    for i = #scanQueue, 1, -1 do scanQueue[i] = nil end
+    if scanPending then GBW.Stray(GBW.strays.pending or GetTime(), QUERY_TIMEOUT, scanPending == "money") end   -- (sa réponse peut encore venir)
+    scanPending, scanToken, remote.asking = nil, nil, false
+    visitAdded = 0
+    if ticker then ticker:Cancel() end
+    ticker = C_Timer.NewTicker(RESCAN_EVERY, function()
+        if bankOpen then GBW:QueryAll() end
+    end)
+    C_Timer.After(0.5, function() if bankOpen then GBW:QueryAll() end end)
+    if ns.L and ns.L.Bank then ns.L.Bank(true) end
+end
+
+local function OnBankClosed()
+    if not bankOpen then return end
+    bankOpen = false
+    if ns.L and ns.L.Bank then ns.L.Bank(false) end       -- (le jackpot se met en pause)
+    if ticker then ticker:Cancel(); ticker = nil end
+    for i = #scanQueue, 1, -1 do scanQueue[i] = nil end
+    if scanPending then GBW.Stray(GBW.strays.pending or GetTime(), QUERY_TIMEOUT, scanPending == "money") end   -- (sa réponse peut encore venir)
+    scanPending, scanToken = nil, nil
+    if visitAdded > 0 and Viewer() then
+        Print(visitAdded .. (visitAdded > 1 and " nouvelles lignes archivées." or " nouvelle ligne archivée.")
+            .. " Tape |cffffff00/gbw|r pour les voir.")
+        if ns.A and ns.A.NotifyRisks then ns.A.NotifyRisks() end
+    end
+    visitAdded = 0
+end
+GBW.IsBankOpen = function() return bankOpen end
+-- le journal de l'or redemandé tout de suite (le jackpot, Lottery.lua)
+GBW.QueryMoneySoon = function(delay) QuerySoon("money", delay) end
+
+local function IsGuildBanker(arg)
+    return Enum and Enum.PlayerInteractionType and arg == Enum.PlayerInteractionType.GuildBanker
+end
+
+GBW:SetScript("OnEvent", function(self, event, ...)
+    if event == "ADDON_LOADED" then
+        if ... == ADDON then
+            InitDB()
+            -- la guilde de ce personnage est relue tout de suite, pendant l'écran de chargement
+            local db = GuildBankWatchDB
+            local key = db.charGuild and db.charGuild[Me()]
+            local g = key and db.guilds[key]
+            if g and not g.E then
+                g.tabNames = g.tabNames or {}
+                UnpackGuild(g)
+                GBW.dataVersion = GBW.dataVersion + 1
+            end
+            if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+                C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+                C_ChatInfo.RegisterAddonMessagePrefix(HPREFIX)
+            end
+            StartSender()
+        end
+    elseif event == "PLAYER_LOGIN" then
+        -- (l'identifiant du personnage peut manquer au chargement de l'addon : le nom gardé sous lui
+        -- est relu ici)
+        if not GBW.fullName and GuildBankWatchDB and GuildBankWatchDB.fullNames then
+            GBW.fullName = GuildBankWatchDB.fullNames[MeKey()]
+        end
+        if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
+        if ns.H then ns.H.OnLogin() end
+        StartPresence()
+        C_Timer.After(45, function()
+            RemoteScan()
+            C_Timer.NewTicker(30, RemoteScan)
+        end)
+    elseif event == "PLAYER_LOGOUT" then
+        -- l'historique part dans la sauvegarde en lignes compactes
+        local db = GuildBankWatchDB
+        db.charGuild = db.charGuild or {}
+        db.charGuild[Me()] = GuildKey()
+        -- ce personnage voit-il l'addon (rang de confiance) : le lanceur ne montre son onglet Thème qu'à
+        -- ceux qui le voient ; rien n'est noté tant que le jeu n'a pas donné notre rang
+        local rank = MyRank()
+        if rank ~= nil then
+            db.viewers = db.viewers or {}
+            db.viewers[Me()] = rank <= GuildTrust(GBW:GetGuild())
+        end
+        -- (ce que la sauvegarde gardait sous notre prénom seul, avant la 2.5.2)
+        local base = FullName(UnitName("player"))
+        if base and base ~= Me() then
+            db.charGuild[base] = nil
+            if db.viewers then db.viewers[base] = nil end
+        end
+        for _, g in pairs(db.guilds) do pcall(PackGuild, g) end
+    elseif event == "GUILD_ROSTER_UPDATE" then
+        if GetTime() - rosterBuiltAt > ROSTER_EVERY then ReadRoster() end
+    elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" then
+        if IsGuildBanker(...) then OnBankOpened() end
+    elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
+        if IsGuildBanker(...) then OnBankClosed() end
+    elseif event == "GUILDBANKFRAME_OPENED" then
+        if not bankOpen then OnBankOpened() end
+    elseif event == "GUILDBANKFRAME_CLOSED" then
+        OnBankClosed()
+    elseif event == "GUILDBANKLOG_UPDATE" then
+        OnLogUpdate()
+    elseif event == "GUILDBANKBAGSLOTS_CHANGED" then
+        if GetCurrentGuildBankTab then QuerySoon(GetCurrentGuildBankTab()) end
+    elseif event == "GUILDBANK_UPDATE_MONEY" then
+        NoteBankGold(true)
+        QuerySoon("money")
+    elseif event == "CHAT_MSG_ADDON" then
+        OnAddonMessage(...)
+    elseif event == "GET_ITEM_INFO_RECEIVED" then
+        if ns.A and ns.A.ItemLoaded then ns.A.ItemLoaded(...) end
+    end
+end)
+
+GBW:RegisterEvent("ADDON_LOADED")
+for _, ev in ipairs({ "PLAYER_LOGIN", "PLAYER_LOGOUT", "GUILD_ROSTER_UPDATE", "CHAT_MSG_ADDON",
+    "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE",
+    "GUILDBANKFRAME_OPENED", "GUILDBANKFRAME_CLOSED", "GUILDBANKLOG_UPDATE", "GET_ITEM_INFO_RECEIVED",
+    "GUILDBANKBAGSLOTS_CHANGED", "GUILDBANK_UPDATE_MONEY" }) do
+    pcall(GBW.RegisterEvent, GBW, ev)   -- certains événements n'existent pas sur tous les clients
+end
+
+-- ---------------------------------------------------------------------------
+-- Commandes
+-- ---------------------------------------------------------------------------
+SLASH_GUILDBANKWATCH1 = "/gbw"
+SLASH_GUILDBANKWATCH2 = "/gbwatch"
+local function Command(msg)
+    msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local cmd, rest = msg:match("^(%S*)%s*(.-)$")
+    cmd = (cmd or ""):lower()
+    local s = GuildBankWatchDB.settings
+
+    if cmd == "" or cmd == "show" then
+        ns.UI:Toggle()
+    elseif cmd == "who" or cmd == "joueur" then
+        ns.UI:Show()
+        ns.UI:Find(rest)
+    elseif cmd == "stats" or cmd == "membres" then
+        ns.UI:Show()
+        ns.UI:Open("members")
+    elseif cmd == "scan" then
+        if bankOpen then GBW:QueryAll(); Print("Lecture lancée.") else Print("Ouvre la banque de guilde d'abord.") end
+    elseif cmd == "alert" then
+        local g = tonumber(rest)
+        if g then s.alertGold = g; Print("Alerte sur les retraits d'or d'au moins " .. g .. " po (0 = désactivée).")
+        else Print("Exemple : /gbw alert 500") end
+    elseif cmd == "alertitems" then
+        local n = tonumber(rest)
+        if n then s.alertItemCount = n; Print("Alerte sur les retraits d'au moins " .. n .. " objets d'un coup (0 = désactivée).")
+        else Print("Exemple : /gbw alertitems 100") end
+    elseif cmd == "trust" then
+        local guild = GBW:GetGuild()
+        local r = tonumber(rest)
+        if not guild then
+            Print("Tu n'es pas dans une guilde.")
+        elseif r and r == math.floor(r) and r >= 0 and r <= MAX_RANK then
+            local now = GetServerTime()
+            if CanSetTrust(Me()) then
+                -- pour toute la guilde : annoncé tout de suite, devant la synchro en attente
+                guild.trust, guild.trustLocal = { r = r, t = now, by = Me() }, nil
+                if s.sync then
+                    table.insert(sendQueue, 1, { msg = "T3" .. TrustFields(guild.trust), at = now })
+                    StartSender()
+                end
+                Print("Rangs de confiance pour toute la guilde : 0 à " .. r .. " (0 = le chef, 1 = le rang juste en dessous...). "
+                    .. "Eux seuls voient l'addon, et ce qu'ils ont lu et liront compte comme vérifié. Chaque joueur qui a l'addon le prend, une fois pour toutes.")
+                local mine = MyRank()
+                if mine and mine > r then Print("Ton rang n'en fait plus partie : l'addon ne te montre plus rien. Un rang de confiance peut le changer.") end
+                if not s.sync then Print("Le partage est coupé : il partira quand tu taperas /gbw sync on.") end
+            else
+                guild.trustLocal = { r = r, t = now }
+                Print("Rangs de confiance sur ton PC seulement : 0 à " .. r .. ". Pour toute la guilde, c'est le chef "
+                    .. "ou un rang de confiance (0 à " .. GuildTrust(guild) .. ") qui le règle.")
+            end
+            GBW:InfoChanged()
+        else
+            Print(TrustText(guild) .. " Exemple : /gbw trust 2.")
+        end
+    elseif cmd == "sync" then
+        if rest == "off" then s.sync = false elseif rest == "on" then s.sync = true end
+        Print("Partage avec la guilde : " .. (s.sync and "activé" or "coupé") .. " (/gbw sync on ou off)")
+    elseif cmd == "notify" then
+        if rest == "off" then s.notify = false elseif rest == "on" then s.notify = true end
+        Print("Prévenir des gualeux : " .. (s.notify and "oui" or "non") .. " (/gbw notify on ou off)")
+    elseif cmd == "discord" then
+        if rest == "off" then s.discord = false elseif rest == "on" then s.discord = true end
+        Print("File pour Discord : " .. (s.discord and "activée" or "désactivée"))
+    elseif cmd == "status" then
+        local guild, key = GBW:GetGuild()
+        Print("Version " .. GBW.VERSION .. ". Guilde : " .. (key or "aucune") .. ". Lignes archivées : " .. GBW:Count(guild)
+            .. ". Messages de synchro en attente : " .. Pending() .. ".")
+        Print("Synchro " .. (s.sync and "activée" or "désactivée") .. ". Alerte or : " .. s.alertGold .. " po.")
+        Print(TrustText(guild))
+        if ns.H then Print("Historique : " .. ns.H.Status() .. ".") end
+        Print("Lecture loin de la banque : " .. GBW.RemoteStatus() .. ".")
+        if guild then
+            local unsure, wrong = 0, 0
+            for _, v in ipairs(guild.E.v) do
+                if v == 1 then unsure = unsure + 1 elseif v == -1 then wrong = wrong + 1 end
+            end
+            Print("Lignes de témoins non vérifiées : " .. unsure .. ". Lignes démenties : " .. wrong
+                .. ". Lignes en double retirées : " .. (guild.dedup or 0) .. ".")
+            -- qui a quelle version, parmi ceux entendus depuis une semaine
+            local now, same, older, names = GetServerTime(), 0, 0, {}
+            for name, t in pairs(guild.addon) do
+                local v = guild.vers[name]
+                if v and now - t <= 7 * 86400 and name ~= Me() then
+                    if v == GBW.VERSION then same = same + 1
+                    else
+                        older = older + 1
+                        if CanSee(name) then names[#names + 1] = GBW.Short(name) end
+                    end
+                end
+            end
+            table.sort(names)
+            while #names > 12 do names[#names] = nil end
+            Print("Addon en " .. GBW.VERSION .. " chez " .. same .. " autres joueurs, autre version chez " .. older
+                .. (#names > 0 and (". Officiers à mettre à jour : " .. table.concat(names, ", ")) or "") .. ".")
+        end
+    elseif cmd == "bouton" or cmd == "button" then
+        local hidden = ns.MB and ns.MB.Toggle()
+        if hidden == nil then Print("Pas de minicarte : pas de bouton.")
+        elseif hidden then Print("Bouton de la minicarte caché. |cffffff00/gbw bouton|r le remet.")
+        else Print("Bouton de la minicarte remis. Il se glisse tout autour de la carte.") end
+    elseif cmd == "save" then
+        ReloadUI()
+    elseif cmd == "reset" then
+        s.ui = nil
+        if ns.UI and ns.UI.ResetPosition then ns.UI:ResetPosition() end
+        Print("Fenêtre remise au centre.")
+    elseif cmd == "purge" then
+        if rest == "confirm" then
+            local _, key = GBW:GetGuild()
+            if key then
+                GuildBankWatchDB.guilds[key] = nil
+                GBW.dataVersion = GBW.dataVersion + 1
+                Print("Historique effacé pour " .. key .. ".")
+                if ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
+            end
+        else
+            Print("Tape |cffffff00/gbw purge confirm|r pour TOUT effacer.")
+        end
+    else
+        Print("|cffffff00/gbw|r ouvre la fenêtre.")
+        Print("|cffffff00/gbw who Pseudo|r ouvre la fiche d'un joueur.")
+        Print("|cffffff00/gbw alert 500|r prévient d'un retrait d'or d'au moins 500 po (0 pour couper).")
+        Print("|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup.")
+        Print("|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon.")
+        Print("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit.")
+        Print("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux.")
+        Print("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre.")
+        Print("|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte.")
+        Print("|cffffff00/gbw purge confirm|r efface tout l'historique de la guilde.")
+    end
+end
+
+-- Un membre : l'addon ne répond à rien. Ce que tape quelqu'un qui voit l'addon lui répond jusqu'au
+-- bout, même si sa commande le sort des rangs de confiance (/gbw trust plus bas que son rang).
+SlashCmdList.GUILDBANKWATCH = function(msg)
+    if not Viewer() then return end
+    talking = true
+    local ok, err = pcall(Command, msg)
+    talking = false
+    if not ok then error(err, 0) end
+end

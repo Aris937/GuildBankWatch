@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>GuildBankWatch.Launcher.Core</RootNamespace>
+    <AssemblyName>GuildBankWatch.Launcher.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="GuildBankWatch.Launcher.Tests" />
+  </ItemGroup>
+
+</Project>

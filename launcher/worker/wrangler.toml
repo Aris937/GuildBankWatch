@@ -1,0 +1,13 @@
+name = "guildbankwatch"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+preview_urls = false
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "guildbankwatch"
+
+[vars]
+# The public half of the publishing key (ECDSA P-256, raw point, base64). Public by nature: it only checks.
+PUBLISH_PUBKEY = "BCDzzsaTrfTTofWLsMpbnCf4B9SOyfk9HAIz1f/BtlhkC5LrPmYgVHyB+7QjLzQXkgWbHEjXhpzSjZtYg6KX1oY="
