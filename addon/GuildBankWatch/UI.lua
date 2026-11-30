@@ -1776,10 +1776,10 @@ local STATUS_TIP = { "D'où viennent ces lignes",
 
 -- les vues, dans l'ordre des onglets
 -- l'onglet des gualeux s'écrit en rouge (Widgets.NavTab, Themes.Tab : red)
-local NAV_VIEWS = { { "history", "Historique" }, { "members", "Membres" }, { "watch", "Gualeux", red = true }, { "gold", "Or" }, { "tabs", "Onglets" },
-    { "lottery", "Loterie" }, { "stats", "Statistiques" } }
--- ce dont les vues Loterie et Statistiques se servent (Lottery.lua, Stats.lua : ce fichier approche des
--- 200 variables locales de Lua)
+local NAV_VIEWS = { { "history", "Historique" }, { "members", "Membres" }, { "watch", "Gualeux", red = true }, { "gold", "Or" },
+    { "costs", "Coûts" }, { "tabs", "Onglets" }, { "lottery", "Loterie" }, { "stats", "Statistiques" } }
+-- ce dont les vues Loterie, Statistiques et Coûts se servent (Lottery.lua, Stats.lua, Costs.lua : ce
+-- fichier approche des 200 variables locales de Lua)
 UI.PAD, UI.Header, UI.PlaceCells, UI.ColumnPos, UI.ClassColor = PAD, Header, PlaceCells, ColumnPos, ClassColor
 
 local function Build()
@@ -1918,7 +1918,7 @@ local function Build()
         content:SetPoint("BOTTOMRIGHT", foot, "TOPRIGHT", 0, 0)
         f.content = content
     end
-    for _, key in ipairs({ "history", "members", "watch", "gold", "tabs", "lottery", "stats", "profile" }) do V[key]:Build(f.content) end
+    for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile" }) do V[key]:Build(f.content) end
 
     f:SetScript("OnShow", function()
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
@@ -2069,6 +2069,7 @@ function UI:Refresh()
     local watching = 0
     if r then for _, m in ipairs(r.watch) do if m.shownLevel ~= "low" then watching = watching + 1 end end end
     navTabs.watch:SetLabel(navTabs.watch.text, watching)
+    UI.FitPeriod()          -- (la pastille des gualeux élargit les onglets : le titre « PÉRIODE » y tient-il encore ?)
     if frame.chrome then
         frame.chrome.watch:SetCount(watching)
         frame.chrome.PlaceRight(watching > 0)

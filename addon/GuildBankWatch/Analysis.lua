@@ -178,7 +178,8 @@ local function NewMember(key)
     return { key = key, name = GBW.Short(key), inV = 0, outV = 0, inGold = 0, outGold = 0, repair = 0,
         inItems = 0, outItems = 0, inN = 0, outN = 0, last = 0, lastOut = 0, burst = 0, snipes = 0,
         sV = 0, sN = 0, sharedN = 0, top = {}, sq = {}, wq = {}, wh = 1,
-        goldInN = 0, goldOutN = 0, repairN = 0, tabBuy = 0, goldLast = 0, goldMax = 0, goldMaxT = 0 }
+        goldInN = 0, goldOutN = 0, repairN = 0, tabBuy = 0, goldLast = 0, goldMax = 0, goldMaxT = 0,
+        repairMax = 0, repairLast = 0 }
 end
 
 local function TabStat(tabs, key)
@@ -346,6 +347,18 @@ function A.Compute(guild, since, check)
 
     -- l'or de la période, pour l'onglet Or
     local gold = { inV = 0, outV = 0, inN = 0, outN = 0, repair = 0, repairN = 0, tabBuy = 0 }
+    -- pour l'onglet Coûts : chaque réparation (1), retrait d'or (2) et retrait d'objets (3) de la
+    -- période, dans l'ordre des heures (t, sorte, montant en cuivre, nombre d'objets), le plus gros de
+    -- chaque sorte, et les trous possibles (gapItem : dans un onglet d'objets, sinon dans le journal de l'or)
+    local costs = { t = {}, k = {}, v = {}, n = {} }
+    local biggest = {}
+    local gapT, gapItem = {}, {}
+    local function Cost(t, k, v, n, key)
+        local j = #costs.t + 1
+        costs.t[j], costs.k[j], costs.v[j], costs.n[j] = t, k, v, n
+        local b = biggest[k]
+        if not b or v > b.v then biggest[k] = { v = v, t = t, key = key } end
+    end
 
     -- 2. les bilans
     for i = first, last do
@@ -358,6 +371,7 @@ function A.Compute(guild, since, check)
             gaps = gaps + 1
             local ts = TabStat(tabs, TAB[i] or "money")
             ts.gaps = ts.gaps + 1
+            gapT[#gapT + 1], gapItem[#gapItem + 1] = t, (TAB[i] and true) or false    -- (l'or : false)
         elseif ttype ~= "move" then
             count = count + 1
             local key = Key(WHO[i])
@@ -379,6 +393,7 @@ function A.Compute(guild, since, check)
                     end
                 elseif ttype == "withdraw" then
                     m.outN = m.outN + 1; m.outItems = m.outItems + n; m.outV = m.outV + v
+                    Cost(t, 3, v, n, key)
                     local cap = id and shared[id]
                     local w = 1
                     if cap then
@@ -425,6 +440,7 @@ function A.Compute(guild, since, check)
                 elseif ttype == "withdraw" then
                     m.goldOutN = m.goldOutN + 1
                     if amount > m.goldMax then m.goldMax, m.goldMaxT = amount, t end
+                    Cost(t, 2, amount, 1, key)
                     gold.outV = gold.outV + amount; gold.outN = gold.outN + 1
                     m.outGold = m.outGold + amount; m.outV = m.outV + amount; m.outN = m.outN + 1
                     m.sV = m.sV + amount; m.sN = m.sN + 1
@@ -435,8 +451,11 @@ function A.Compute(guild, since, check)
                 elseif ttype == "repair" then
                     m.repair = m.repair + amount
                     m.repairN = m.repairN + 1
+                    if amount > m.repairMax then m.repairMax = amount end
+                    if t > m.repairLast then m.repairLast = t end
                     gold.repair = gold.repair + amount; gold.repairN = gold.repairN + 1
                     ts.repair = ts.repair + amount
+                    Cost(t, 1, amount, 1, key)
                 elseif ttype == "withdrawForTab" then
                     -- (« buyTab », l'onglet payé de la poche du joueur, ne sort pas d'or de la banque)
                     m.tabBuy = m.tabBuy + amount
@@ -586,7 +605,7 @@ function A.Compute(guild, since, check)
 
     return { members = members, list = list, watch = watch, tabs = tabs, gaps = gaps, count = count,
         totalIn = totalIn, totalOut = totalOut, refV = refV, refN = refN, since = since, shared = shared,
-        unverified = unverified, gold = gold }
+        unverified = unverified, gold = gold, costs = costs, biggest = biggest, gapT = gapT, gapItem = gapItem }
 end
 
 -- ---------------------------------------------------------------------------
