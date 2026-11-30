@@ -2,7 +2,7 @@
 ## Title: Guild Bank Watch
 ## Notes: Archive le journal de la banque de guilde.
 ## Author: Aris
-## Version: 2.9.0
+## Version: 2.9.1
 ## SavedVariables: GuildBankWatchDB
 
 ThemeChoice.lua

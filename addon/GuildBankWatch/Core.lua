@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.9.0"
+local VERSION = "2.9.1"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -452,6 +452,10 @@ local function PackGuild(g)
             .. ";" .. (V[i] or 2) .. ";" .. (RD[i] or "") .. ";" .. (CF[i] or "") .. ";" .. (U[i] or 0)
     end
     g.packed = out          -- la table entière n'est remplacée qu'une fois prête
+    -- (le dernier numéro donné : sans lui, la ligne retirée qui portait le plus grand rendait le sien
+    -- à la connexion suivante, et une ligne neuve passait pour celle qu'une série d'historique en
+    -- cours avait déjà prise, ou qu'une ligne de séquence tenait encore)
+    g.nextU = math.max(g.nextU or 0, E.nextU or 0)
     g.E = nil
 end
 
@@ -510,7 +514,7 @@ local function UnpackGuild(g)
         g.packed = nil
     end
     E.maxAt = maxAt
-    E.nextU = maxU
+    E.nextU = math.max(maxU, g.nextU or 0)
     g.E = E
     if g.entries then          -- historique de la version 1.0 (une table par ligne)
         for _, e in ipairs(g.entries) do
@@ -710,6 +714,156 @@ local function FixBlank(g)
     GBW.dataVersion = GBW.dataVersion + 1
 end
 
+-- Jusqu'à la 2.9.0, l'historique envoyé par un officier pouvait apporter deux fois la même ligne
+-- (voir H.Next et H.OnLines dans History.lua) : la seconde entrait comme une nouvelle action, à la
+-- même seconde que la première, puis repartait chez les autres officiers par leur propre historique.
+-- Chez un officier, le 30/11/2026 : 475 lignes en trop sur 9 784, presque toutes par paires exactes
+-- (1 et 1, 3 et 3, 14 et 14 : un groupe entier arrivé une seconde fois). Une fois par archive, parmi
+-- les lignes d'une même action rangées à la même seconde, celles qui portent la marque d'un tour
+-- d'historique partent : entrées au moins dix minutes après la première de leur groupe (TWIN_LATE),
+-- dans un lot d'au moins vingt lignes entrées à la même seconde, à une seconde près (TWIN_LOT), et
+-- qu'aucune séquence ne dit être une autre action : ni une des nôtres, qui la tient, ni celle d'un
+-- témoin qui tient à la fois cette copie et une ligne gardée (il a lu les deux). Dans la sauvegarde,
+-- ces copies sont entrées de 21 minutes à plusieurs jours après leur première ligne, par lots de
+-- 300 à 745.
+-- Deux actions identiques de la même seconde arrivent, elles, à quelques secondes d'écart (deux
+-- lectures d'un même joueur dans la seconde, envoyées à part : 17 lignes dans la même sauvegarde,
+-- à 20 s au plus) : elles restent, comme celles entrées ensemble (cinq dépôts d'une même pile lus
+-- d'un coup) et celles que nos séquences tiennent. Une copie retirée qui était vérifiée vérifie une
+-- ligne gardée qui ne l'était pas, avec ses témoins. Ni les trous ni les lignes démenties ne sont
+-- touchés.
+local function FixTwins(g)
+    local TWIN_LATE, TWIN_LOT = 600, 20     -- (ici : le fichier est à la limite des 200 variables locales de Lua)
+    local E = g.E
+    local T, KT, V, RD, CF, U, AT = E.t, E.kt, E.v, E.rd, E.cf, E.u, E.at
+    local n = #T
+    local held = {}
+    for bucket, seq in pairs(g.seq or {}) do
+        if bucket == "money" or tostring(bucket):find("^tab%d+$") then
+            for _, seg in ipairs(seq) do
+                for q = 1, #seg do
+                    local u = seg[q].u
+                    if u then held[u] = true end
+                end
+            end
+        end
+    end
+    -- (un témoin dont une même lecture tient deux lignes du groupe a vu deux actions)
+    local inSeg = {}
+    for bucket, seq in pairs(g.wseq or {}) do
+        if bucket == "money" or tostring(bucket):find("^tab%d+$") then
+            for _, seg in ipairs(seq) do
+                for q = 1, #seg do
+                    local u = seg[q].u
+                    if u then
+                        local l = inSeg[u]
+                        if not l then l = {}; inSeg[u] = l end
+                        l[seg] = true
+                    end
+                end
+            end
+        end
+    end
+    local function both(k, grp)
+        local mine = inSeg[U[k]]
+        if not mine then return false end
+        for _, o in ipairs(grp) do
+            local theirs = (o ~= k) and inSeg[U[o]]
+            if theirs then
+                for seg in pairs(mine) do if theirs[seg] then return true end end
+            end
+        end
+        return false
+    end
+    -- le nombre de lignes entrées à chaque seconde (un lot : cette seconde et ses deux voisines)
+    local entered = {}
+    for k = 1, n do entered[AT[k]] = (entered[AT[k]] or 0) + 1 end
+    local function lot(at) return (entered[at - 1] or 0) + entered[at] + (entered[at + 1] or 0) end
+    local drop, moved, dropped = {}, {}, 0
+    local function waits(k, by)             -- (les lignes en attente au nom d'un témoin)
+        local rd = RD[k]
+        if V[k] == 1 and rd and g.wcount and g.wcount[rd] then g.wcount[rd] = math.max(0, g.wcount[rd] + by) end
+    end
+    local i = 1
+    while i <= n do
+        local j = i
+        while j < n and T[j + 1] == T[i] do j = j + 1 end
+        if j > i then
+            local groups, order = {}, {}
+            for k = i, j do
+                local info = GBW.KT[KT[k]]
+                if info and info.kind ~= "gap" and V[k] ~= -1 then
+                    local key = KT[k] .. "|" .. E.who[k] .. "|" .. tostring(E.id[k]) .. "|" .. tostring(E.n[k])
+                        .. "|" .. tostring(E.tab[k]) .. "|" .. ((E.ex[k] or ""):match("^([^#]*)") or "")
+                    local grp = groups[key]
+                    if not grp then grp = {}; groups[key] = grp; order[#order + 1] = grp end
+                    grp[#grp + 1] = k
+                end
+            end
+            for _, grp in ipairs(order) do
+                if #grp > 1 then
+                    table.sort(grp, function(a, b)
+                        if AT[a] ~= AT[b] then return AT[a] < AT[b] end
+                        return a < b
+                    end)
+                    local first, keep, gone = AT[grp[1]], {}, {}
+                    for x = 1, #grp do
+                        local k = grp[x]
+                        if AT[k] - first >= TWIN_LATE and lot(AT[k]) >= TWIN_LOT and not held[U[k]] and not both(k, grp) then
+                            gone[#gone + 1] = k
+                        else
+                            keep[#keep + 1] = k
+                        end
+                    end
+                    local w = 1
+                    for _, k in ipairs(gone) do
+                        -- (sa vérification passe à une ligne gardée qui n'en avait pas)
+                        if V[k] == 2 then
+                            while keep[w] and V[keep[w]] ~= 1 do w = w + 1 end
+                            local to = keep[w]
+                            if to then
+                                waits(to, -1)
+                                V[to], RD[to], CF[to] = 2, RD[k], CF[k]
+                            end
+                        end
+                        waits(k, -1)
+                        drop[k], moved[U[k]] = true, U[keep[1]]
+                        dropped = dropped + 1
+                    end
+                end
+            end
+        end
+        i = j + 1
+    end
+    if dropped > 0 then
+        for _, c in ipairs(COLS) do
+            local col, out = E[c], {}
+            for k = 1, n do if not drop[k] then out[#out + 1] = col[k] end end
+            E[c] = out
+        end
+        -- une ligne de séquence d'un témoin qui tenait une copie retirée tient la première ligne
+        -- gardée de son groupe, rangée à la même seconde (nos séquences de confiance n'en tenaient
+        -- aucune : une copie qu'elles tiennent reste)
+        for bucket, seq in pairs(g.wseq or {}) do
+            if bucket == "money" or tostring(bucket):find("^tab%d+$") then
+                for _, seg in ipairs(seq) do
+                    for q = 1, #seg do
+                        local el = seg[q]
+                        if el.u and moved[el.u] then el.u = moved[el.u] end
+                    end
+                end
+            end
+        end
+        g.dedup = (g.dedup or 0) + dropped
+    end
+    -- (les lignes d'historique qu'une série en cours gardait en attente : reçues sous une version
+    -- d'avant, donc d'une version d'avant ; voir H.Resolve, la seconde déjà connue)
+    local series = g.hist and g.hist.series
+    for _, p in ipairs(series and series.pending or {}) do p.old = true end
+    g.twinsDone, g.twins = true, dropped
+    GBW.dataVersion = GBW.dataVersion + 1
+end
+
 function GBW:GetGuild()
     if not GuildBankWatchDB then return nil end
     local key = GuildKey()
@@ -757,6 +911,7 @@ function GBW:GetGuild()
     end
     if not g.unknownFixed then FixUnknown(g) end
     if not g.blankDone then FixBlank(g) end
+    if not g.twinsDone then FixTwins(g) end
     g.vers = g.vers or {}          -- la version que chaque addon dit avec sa présence (2.5.2)
     -- une fois par session : les lignes de séquence d'avant la 2.5.1 retrouvent leur ligne d'archive
     if not GBW.linked[key] then
