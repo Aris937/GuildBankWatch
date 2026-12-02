@@ -103,8 +103,10 @@ local ACTION = {
     depositSummary = { "Dépôt auto", C.green },
 }
 
-local DEFAULT_W, DEFAULT_H = 860, 560
-local MIN_W = 840            -- les huit colonnes de Membres tiennent
+local DEFAULT_W, DEFAULT_H = 900, 560
+-- les huit colonnes de Membres tiennent ; Statistiques (2.10.0) : la phrase d'une classe choisie avec
+-- une case du haut et « Tous les membres » tiennent à côté de la recherche, dans le thème Doré
+local MIN_W = 900
 local MIN_H = T.dore and 560 or 460      -- thème Doré : les trois rangées de cartes des Onglets tiennent
 
 local function Plural(n, one, many)

@@ -1,10 +1,12 @@
--- Guild Bank Watch - Statistiques de la guilde (2.7.0)
+-- Guild Bank Watch - Statistiques de la guilde (2.7.0, les plus hauts niveaux et le filtre des barres en 2.10.0)
 --
 -- L'activité de la guilde et sa composition, lues dans la liste de guilde du jeu (pas dans le
 -- journal de la banque) : combien de membres sont en ligne, actifs sur 8 h, sur 24 h, sur 7 jours,
 -- inactifs depuis 30 jours ou plus ; puis la répartition par classe (de la plus nombreuse à la
 -- moins nombreuse), par rang et par niveau. Un clic sur une case du haut ne montre que ces joueurs, dans
--- la liste et dans les répartitions. Le jeu donne la dernière connexion à l'heure près
+-- la liste et dans les répartitions. Chaque classe et chaque rang dit aussi combien de ses joueurs sont
+-- au plus haut niveau de la guilde (la partie vive de sa barre) ; un clic sur une barre ne montre que
+-- ses joueurs dans la liste, les plus hauts niveaux en tête. Le jeu donne la dernière connexion à l'heure près
 -- (GetGuildRosterLastOnline) ; s'il ne la donne pas, l'onglet le dit et montre le reste.
 -- Seuls ceux qui voient l'addon ont cet onglet (le chef et les officiers).
 -- Les animations (les cartes qui montent, les chiffres qui comptent, les barres qui grandissent et
@@ -25,15 +27,15 @@ St.FADE_T = 0.2           -- la liste qui réapparaît après un changement de f
 -- les cartes de l'activité
 St.GROUPS = {
     { key = "online", title = "En ligne", dot = true,
-        help = "Les membres connectés en ce moment.", line = "en ligne" },
+        help = "Les membres connectés en ce moment.", line = "en ligne", one = "en ligne" },
     { key = "h8", title = "Actifs sur 8 h", hours = 8,
-        help = "Les membres en ligne ou connectés ces 8 dernières heures.", line = "connectés ces 8 dernières heures" },
+        help = "Les membres en ligne ou connectés ces 8 dernières heures.", line = "connectés ces 8 dernières heures", one = "connecté ces 8 dernières heures" },
     { key = "h24", title = "Actifs sur 24 h", hours = 24,
-        help = "Les membres en ligne ou connectés ces 24 dernières heures.", line = "connectés ces 24 dernières heures" },
+        help = "Les membres en ligne ou connectés ces 24 dernières heures.", line = "connectés ces 24 dernières heures", one = "connecté ces 24 dernières heures" },
     { key = "d7", title = "Actifs sur 7 jours", hours = 168,
-        help = "Les membres en ligne ou connectés ces 7 derniers jours.", line = "connectés ces 7 derniers jours" },
+        help = "Les membres en ligne ou connectés ces 7 derniers jours.", line = "connectés ces 7 derniers jours", one = "connecté ces 7 derniers jours" },
     { key = "idle", title = "Inactifs depuis 30 j", idle = true,
-        help = "Les membres qui ne se sont pas connectés depuis 30 jours ou plus.", line = "absents depuis 30 jours ou plus" },
+        help = "Les membres qui ne se sont pas connectés depuis 30 jours ou plus.", line = "absents depuis 30 jours ou plus", one = "absent depuis 30 jours ou plus" },
 }
 
 -- (les noms de WoW Forever sont « Prénom Nom » : la colonne des joueurs garde la place ; celle de la
@@ -45,7 +47,10 @@ St.COLS = {
     { field = "last", label = "Connexion", w = 112, justify = "RIGHT", sort = "last",
         tip = { "Dernière connexion", "Donnée par le jeu à l'heure près." } },
 }
-St.PANEL_W = 312
+St.PANEL_W = 336
+-- une ligne de la répartition : le nom, la barre, sa part, le nombre de joueurs et, pour les classes et
+-- les rangs, combien sont au plus haut niveau ; HEAD_H : la ligne des titres de ces colonnes
+St.PCT_W, St.COUNT_W, St.TOP_W, St.COL_GAP, St.HEAD_H = 40, 38, 52, 8, 16
 
 local ADDON_MARK = "  |TInterface\\RaidFrame\\ReadyCheck-Ready:13:13:0:0|t"
 
@@ -130,21 +135,25 @@ function St.Levels(max)
     return out
 end
 
--- la répartition des joueurs de set : { label, n, color, fill, order } ; les classes rangées de
--- la plus nombreuse à la moins nombreuse, les rangs du chef au dernier, les niveaux du plus haut
+-- la répartition des joueurs de set : { label, n, color, fill, id (ce qui la désigne : la classe, le
+-- numéro du rang, le bas de la tranche), top (combien au plus haut niveau, classes et rangs) } ; les
+-- classes rangées de la plus nombreuse à la moins nombreuse, les rangs du chef au dernier, les niveaux
+-- du plus haut au plus bas
 function St.Split(set, mode, max)
     local items = {}
+    max = max or 0
     if mode == "classes" then
         local by = {}
         for _, p in ipairs(set) do
             local k = p.file or p.class
             local it = by[k]
             if not it then
-                it = { label = p.class, n = 0, file = p.file }
+                it = { label = p.class, n = 0, top = 0, file = p.file, id = k }
                 by[k] = it
                 items[#items + 1] = it
             end
             it.n = it.n + 1
+            if max > 0 and p.lvl == max then it.top = it.top + 1 end
         end
         table.sort(items, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.label < b.label end)
         for _, it in ipairs(items) do it.color = UI.ClassColor(it.file); it.fill = it.color end
@@ -153,22 +162,66 @@ function St.Split(set, mode, max)
         for _, p in ipairs(set) do
             local it = by[p.r]
             if not it then
-                it = { label = p.rank, n = 0, r = p.r }
+                it = { label = p.rank, n = 0, top = 0, r = p.r, id = p.r }
                 by[p.r] = it
                 items[#items + 1] = it
             end
             it.n = it.n + 1
+            if max > 0 and p.lvl == max then it.top = it.top + 1 end
         end
         table.sort(items, function(a, b) return a.r < b.r end)
     else
         for _, b in ipairs(St.Levels(max)) do
             local n = 0
             for _, p in ipairs(set) do if p.lvl >= b.lo and p.lvl <= b.hi then n = n + 1 end end
-            items[#items + 1] = { label = b.label, n = n }
+            items[#items + 1] = { label = b.label, n = n, id = b.lo, lo = b.lo, hi = b.hi }
         end
     end
     return items
 end
+
+-- le filtre de droite, part = { mode, id, label, lo, hi } : une classe, un rang ou une tranche de niveaux
+function St.InPart(part, p)
+    if part.mode == "classes" then return (p.file or p.class) == part.id end
+    if part.mode == "ranks" then return p.r == part.id end
+    return p.lvl >= part.lo and p.lvl <= part.hi
+end
+
+-- la phrase au-dessus de la liste quand une barre est choisie : la longue, et la courte (sans les plus
+-- hauts niveaux) pour une fenêtre où la longue ne tient pas. group : la case du haut choisie, ou rien
+function St.Sentence(part, group, n, top, max)
+    local who = part.label
+    if part.mode == "levels" then
+        who = (part.lo == part.hi) and ("Niveau " .. part.lo) or ("Niveaux " .. part.lo .. " à " .. part.hi)
+    end
+    local short
+    if n == 0 then short = who .. " : aucun joueur" .. (group and (" " .. group.one) or "")
+    elseif n == 1 then short = who .. " : 1 joueur" .. (group and (" " .. group.one) or "")
+    else short = who .. " : " .. W.Group(n) .. " joueurs" .. (group and (" " .. group.line) or "") end
+    if part.mode == "levels" or n == 0 or (max or 0) <= 0 then return short, short end
+    return short .. ", dont " .. (top > 0 and W.Group(top) or "aucun") .. " niveau " .. max, short
+end
+
+-- les couleurs de la répartition : la piste d'une barre telle qu'on la voit, la partie d'une barre qui
+-- n'est pas au plus haut niveau (sa couleur fondue dans la piste), une ligne estompée quand une autre
+-- est choisie, la couleur des plus hauts niveaux
+function St.Track()
+    if T.dore then return T.hex("1d1c19") end
+    return { C.panel[1] + (1 - C.panel[1]) * 0.07, C.panel[2] + (1 - C.panel[2]) * 0.07, C.panel[3] + (1 - C.panel[3]) * 0.07, 1 }
+end
+
+function St.Blend(c, to, k)
+    return { c[1] + (to[1] - c[1]) * k, c[2] + (to[2] - c[2]) * k, c[3] + (to[3] - c[3]) * k, 1 }
+end
+
+function St.Tone(c) return St.Blend(c, St.Track(), 0.68) end
+
+function St.Fade(c, faded)
+    if not faded then return c end
+    return St.Blend(c, T.dore and T.WELL or C.panel, 0.62)
+end
+
+function St.Gold() return T.dore and T.GOLD or C.accent end
 
 local SORTERS = {
     name = function(a, b) return a.name < b.name end,
@@ -304,16 +357,44 @@ function St.Fill(row, p)
     W.Color(row.last, c)
 end
 
--- une barre de la répartition : son nom, la barre, la part et le nombre
+-- le cadre d'une ligne de la répartition : doré quand elle est choisie, un fond léger sous la souris
+function St.PaintBox(b)
+    local g = St.Gold()
+    if b.picked or b.hot then b.box:Show() else b.box:Hide() end
+    W.Paint(b.box, { g[1], g[2], g[3], b.picked and (T.dore and 0.07 or 0.09) or 0.04 })
+    local edge = T.dore and T.FRAME_GOLD or { g[1], g[2], g[3], 0.5 }
+    for i = 1, 4 do
+        W.Paint(b.edges[i], edge)
+        if b.picked then b.edges[i]:Show() else b.edges[i]:Hide() end
+    end
+end
+
+-- une ligne de la répartition : son nom, la barre (sa partie vive : les joueurs au plus haut niveau),
+-- sa part, le nombre de joueurs et, pour les classes et les rangs, combien sont au plus haut niveau
 function St.Bar(host)
-    local b = CreateFrame("Frame", nil, host)
+    local b = CreateFrame("Button", nil, host)
+    b.box = W.Rect(b, { 0, 0, 0, 0 }, "BACKGROUND")
+    b.box:SetPoint("TOPLEFT", b, "TOPLEFT", -6, -1)
+    b.box:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 6, 1)
+    b.edges = {}
+    for i, e in ipairs({ { "TOPLEFT", "TOPRIGHT", -1, -1 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 1, 1 },
+        { "TOPLEFT", "BOTTOMLEFT", -1, 1 }, { "TOPRIGHT", "BOTTOMRIGHT", -1, 1 } }) do
+        local t = W.Rect(b, { 0, 0, 0, 0 }, "BORDER")
+        t:SetPoint(e[1], b, e[1], (e[1]:find("LEFT") and -6 or 6), e[3])
+        t:SetPoint(e[2], b, e[2], (e[2]:find("LEFT") and -6 or 6), e[4])
+        if i <= 2 then t:SetHeight(1) else t:SetWidth(1) end
+        b.edges[i] = t
+    end
     b.label = W.Text(b, F.body, C.text)
-    b.pct = W.Text(b, F.body, C.text, "RIGHT")
-    b.pct:SetWidth(50)
-    b.count = W.Text(b, F.small, C.muted, "RIGHT")
-    b.count:SetWidth(44)
+    b.top = W.Text(b, F.body, C.text, "RIGHT")
+    b.top:SetWidth(St.TOP_W)
+    b.top:SetPoint("RIGHT", b, "RIGHT", 0, 0)
+    b.count = W.Text(b, F.body, C.text, "RIGHT")
+    b.count:SetWidth(St.COUNT_W)
     b.count:SetPoint("RIGHT", b, "RIGHT", 0, 0)
-    b.pct:SetPoint("RIGHT", b.count, "LEFT", -2, 0)
+    b.pct = W.Text(b, F.small, C.muted, "RIGHT")
+    b.pct:SetWidth(St.PCT_W)
+    b.pct:SetPoint("RIGHT", b.count, "LEFT", -St.COL_GAP, 0)
     b.track = CreateFrame("Frame", nil, b)
     b.track:SetHeight(7)
     b.track:SetPoint("RIGHT", b.pct, "LEFT", -8, 0)
@@ -325,18 +406,44 @@ function St.Bar(host)
     b.fill:SetWidth(6)
     b.fillBg = W.Rect(b.fill, C.accent, "ARTWORK", 1)
     b.fillBg:SetAllPoints()
-    b.cur, b.target, b.y, b.ty, b.wait = 0, 0, 0, 0, 0
+    b.topBg = W.Rect(b.fill, C.accent, "ARTWORK", 2)
+    b.topBg:SetPoint("TOPLEFT")
+    b.topBg:SetPoint("BOTTOMLEFT")
+    b.topBg:SetWidth(3)
+    b.cur, b.target, b.y, b.ty, b.wait, b.ratio = 0, 0, 0, 0, 0, 0
     b:EnableMouse(true)
     b:SetScript("OnEnter", function(self)
         if not self.item then return end
+        self.over = true
+        self.hot = self.item.n > 0 or self.picked
+        St.PaintBox(self)
         W.Tip(self, function(tt)
             local it = self.item
             tt:SetText(it.label, (it.color or C.text)[1], (it.color or C.text)[2], (it.color or C.text)[3])
-            tt:AddLine(W.Group(it.n) .. " sur " .. W.Group(St.setN or 0) .. " (" .. St.Pct(St.setN and St.setN > 0 and it.n / St.setN * 100 or 0) .. ")",
-                0.8, 0.82, 0.86)
+            tt:AddLine(W.Group(it.n) .. (it.n <= 1 and " joueur sur " or " joueurs sur ") .. W.Group(St.setN or 0)
+                .. " (" .. St.Pct(St.setN and St.setN > 0 and it.n / St.setN * 100 or 0) .. ")", 0.8, 0.82, 0.86)
+            if self.two and it.n > 0 and St.snap and St.snap.max > 0 then
+                local g = St.Gold()
+                tt:AddLine("dont " .. ((it.top or 0) > 0 and W.Group(it.top) or "aucun") .. " niveau " .. St.snap.max, g[1], g[2], g[3])
+            end
+            if it.n > 0 or self.picked then
+                tt:AddLine(" ")
+                tt:AddLine(self.picked and "Clic : retirer ce filtre." or "Clic : ne voir que ces joueurs.", 0.55, 0.58, 0.64)
+            end
         end, "ANCHOR_LEFT")
     end)
-    b:SetScript("OnLeave", function(self) W.Untip(self) end)
+    b:SetScript("OnLeave", function(self)
+        self.over, self.hot = false, false
+        St.PaintBox(self)
+        W.Untip(self)
+    end)
+    -- (une barre sans joueur ne se choisit pas ; choisie, elle se retire toujours)
+    b:SetScript("OnClick", function(self)
+        if not (self.item and (self.item.n > 0 or self.picked)) then return end
+        St:PickPart(self.item)
+        -- (la bulle dit ce que fera le prochain clic)
+        if self.over and self.item then self:GetScript("OnEnter")(self) end
+    end)
     return b
 end
 
@@ -355,12 +462,14 @@ function St:Build(parent)
     -- sur quoi portent la liste et les répartitions (thème Doré : dans la bande des outils, après la recherche)
     local line = T.dore and -T.TOOLS_H / 2 or -(12 + cardH + 19)
     self.summary = W.Text(root, F.body, C.text)
+    self.probe = W.Text(root, F.body, C.text)       -- (jamais montré : il mesure la phrase, sans largeur imposée)
+    self.probe:Hide()
     self.summary:SetPoint("LEFT", root, "TOPLEFT", T.dore and (T.TOOL_X + 6) or PAD, line)
-    self.all = W.Button(root, "Tous les membres", function() St:Pick(nil) end, { h = T.dore and 26 or 22, font = F.small })
+    self.all = W.Button(root, "Tous les membres", function() St:All() end, { h = T.dore and 26 or 22, font = F.small })
     self.all:SetPoint("LEFT", self.summary, "RIGHT", 12, 0)
     self.hint = W.Text(root, F.small, C.faint)
     self.hint:SetPoint("LEFT", self.summary, "RIGHT", 12, 0)
-    self.hint:SetText("clic sur une case du haut pour ne voir que ces joueurs")
+    self.hint:SetText("clic sur une case ou sur une barre pour ne voir que ces joueurs")
 
     -- la liste des joueurs
     local top = T.dore and -(T.TOOLS_H + cardH + 8) or (line - 17)
@@ -377,6 +486,7 @@ function St:Build(parent)
     self.header = UI.Header(self.host, St.COLS, function(field)
         if St.sort == field then St.desc = not St.desc
         else St.sort = field; St.desc = (field == "level") end
+        St.back = nil           -- (un tri choisi à la main reste, même le filtre d'une barre retiré)
         St.key = nil
         UI:Refresh()
     end)
@@ -411,17 +521,22 @@ function St:Build(parent)
     self.panel = panel
     self.seg = ns.L.Seg(panel, { { "classes", "Classes" }, { "ranks", "Rangs" }, { "levels", "Niveaux" } }, function(key)
         if St.mode == key then return end
-        St.mode = key
+        St.mode = key           -- (une barre choisie ne vaut que dans sa répartition : St:CheckPart la retire)
         St.key = nil
         St.grow = true          -- (les barres repartent de zéro)
         UI:Refresh()
     end)
     self.seg:SetPoint("TOPLEFT", panel, "TOPLEFT", 10, -9)
-    self.barsTop = 9 + (T.dore and 26 or 22) + 10
+    self.barsTop = 9 + (T.dore and 26 or 22) + 10 + St.HEAD_H
     self.bars = {}
     self.barsHost = CreateFrame("Frame", nil, panel)
     self.barsHost:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -self.barsTop)
     self.barsHost:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -12, 8)
+    -- les titres des deux colonnes de nombres, au-dessus d'elles
+    self.colN = W.Text(panel, F.small, C.muted, "RIGHT")
+    self.colN:SetText("Joueurs")
+    self.colTop = W.Text(panel, F.small, St.Gold(), "RIGHT")
+    self.colTop:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", 0, 6)
     self.panelEmpty = W.Text(panel, F.small, T.EMPTY, "CENTER")
     self.panelEmpty:SetPoint("CENTER", self.barsHost, "CENTER", 0, 0)
 
@@ -464,12 +579,67 @@ events:SetScript("OnEvent", function()
     end)
 end)
 
+-- le filtre d'une barre retiré : la liste reprend le tri qu'elle avait avant lui
+function St:DropPart()
+    self.part = nil
+    if self.back then
+        self.sort, self.desc = self.back[1], self.back[2]
+        self.back = nil
+    end
+end
+
+-- un clic sur une barre : ne voir que ses joueurs dans la liste (un second clic : les revoir tous). Une
+-- classe ou un rang met les plus hauts niveaux en tête ; une tranche de niveaux ne change pas le tri
+function St:PickPart(it)
+    if it and self.part and self.part.mode == self.mode and self.part.id == it.id then it = nil end
+    if it then
+        self.part = { mode = self.mode, id = it.id, label = it.label, lo = it.lo, hi = it.hi, file = it.file }
+        self.partVer = nil
+        if self.mode ~= "levels" then
+            if not self.back then self.back = { self.sort, self.desc } end
+            self.sort, self.desc = "level", true
+        end
+    else
+        self:DropPart()
+    end
+    self.key = nil
+    self.fadeAt = GetTime()
+    UI:Refresh()
+end
+
+-- la barre choisie vaut-elle encore, la liste de guilde relue ? Un rang renommé, déplacé ou vidé, une
+-- classe qui n'a plus personne, une tranche de niveaux disparue : elle est retirée. Une tranche dont
+-- les bornes ont bougé (le plus haut niveau de la guilde a monté) : elle les suit
+function St:CheckPart(snap)
+    local part = self.part
+    if not part then return end
+    if part.mode ~= self.mode then self:DropPart() return end
+    if self.partVer == self.ver then return end
+    self.partVer = self.ver
+    local found
+    for _, it in ipairs(St.Split(snap.list, part.mode, snap.max)) do
+        if it.id == part.id then found = it break end
+    end
+    if not found or (part.mode == "ranks" and found.label ~= part.label) then self:DropPart() return end
+    if part.mode == "levels" then part.lo, part.hi, part.label = found.lo, found.hi, found.label end
+end
+
+-- « Tous les membres » : ni case du haut, ni barre
+function St:All()
+    self:DropPart()
+    if self.sel then self:Pick(nil) return end
+    self.key = nil
+    self.fadeAt = GetTime()
+    UI:Refresh()
+end
+
 function St:Pick(key)
     if key and St.snap and St.snap.noLast and key ~= "online" then return end
     if self.sel == key then key = nil end
     self.sel = key
     -- les inactifs : le plus longtemps absent d'abord ; les autres : le plus récent d'abord
     if self.sort == "last" then self.desc = (key == "idle") end
+    if self.back and self.back[1] == "last" then self.back[2] = (key == "idle") end
     self.key = nil
     self.fadeAt = GetTime()
     for _, c in ipairs(self.cards) do self:PaintCard(c) end
@@ -498,7 +668,7 @@ function St:Layout()
     local PAD = UI.PAD
     local n = #self.cards
     local total = (self.root:GetWidth() or 0) - 2 * PAD
-    if total < 300 then total = 860 - 2 * PAD end
+    if total < 300 then total = 900 - 2 * PAD end
     local cw = math.floor((total - (n - 1) * 8) / n)
     for i, c in ipairs(self.cards) do
         c.x = PAD + (i - 1) * (cw + 8)
@@ -516,6 +686,36 @@ function St:Layout()
         for _, b in ipairs(self.bars) do if b.item then b.ty = (b.index or 0) * self.rowH end end
     end
     self:PlaceBars(true)
+    self:FitSummary()
+end
+
+-- la phrase et son bouton tiennent dans la fenêtre : sinon la phrase courte, puis la phrase coupée
+function St:FitSummary()
+    local s = self.summary
+    local long, short = self.sumLong or "", self.sumShort or self.sumLong or ""
+    local w = self.root:GetWidth() or 0
+    if w < 300 then w = 900 end
+    local room = w - (T.dore and (T.TOOL_X + 6) or UI.PAD) - UI.PAD
+    if self.all:IsShown() then room = room - 12 - (self.all:GetWidth() or 0) end
+    local probe = self.probe
+    local function wide(text)
+        probe:SetText(text)
+        return (probe.GetUnboundedStringWidth and probe:GetUnboundedStringWidth() or probe:GetStringWidth()) or 0
+    end
+    local text, w = long, wide(long)
+    self.sumCut = nil
+    if w > room and short ~= long then
+        text, w = short, wide(short)
+        self.sumCut = "short"
+    end
+    s:SetText(text)
+    -- (la largeur toujours posée : celle de la phrase, deux pixels de marge, ou la place qui reste)
+    if w > room then
+        s:SetWidth(math.max(60, room))
+        self.sumCut = "cut"
+    else
+        s:SetWidth(math.ceil(w) + 2)
+    end
 end
 
 -- une carte à son instant de l'ouverture : elle monte de 7 pixels en apparaissant
@@ -551,10 +751,20 @@ function St:PlaceBars(snap)
             b.track:ClearAllPoints()
             b.track:SetPoint("LEFT", b.label, "RIGHT", 8, 0)
             b.track:SetPoint("RIGHT", b.pct, "LEFT", -8, 0)
-            local tw = math.max(10, width - (self.labelW or 84) - 8 - 8 - 50 - 2 - 44)
+            -- le nombre de joueurs : à gauche des plus hauts niveaux, ou au bord (les niveaux)
+            b.count:ClearAllPoints()
+            if b.two then b.count:SetPoint("RIGHT", b.top, "LEFT", -St.COL_GAP, 0) else b.count:SetPoint("RIGHT", b, "RIGHT", 0, 0) end
+            local right = St.PCT_W + St.COL_GAP + St.COUNT_W + (b.two and (St.COL_GAP + St.TOP_W) or 0)
+            local tw = math.max(10, width - (self.labelW or 84) - 8 - 8 - right)
             -- (un nombre qui n'est pas zéro se voit toujours : 6 pixels au moins)
             if b.target <= 0 and b.cur < 0.01 then b.fill:Hide()
-            else b.fill:Show(); b.fill:SetWidth(math.max(6, tw * b.cur)) end
+            else
+                local fw = math.max(6, tw * b.cur)
+                b.fill:Show(); b.fill:SetWidth(fw)
+                -- (la partie vive : les joueurs au plus haut niveau, 3 pixels au moins s'il y en a)
+                if b.two and b.ratio > 0 then b.topBg:Show(); b.topBg:SetWidth(math.min(fw, math.max(3, fw * b.ratio)))
+                else b.topBg:Hide() end
+            end
         end
     end
 end
@@ -609,7 +819,10 @@ function St:Refresh(guild)
         self.snap = nil
         for _, c in ipairs(self.cards) do c:Hide() end
         self.summary:SetText("")
+        self.sumLong, self.sumShort = "", ""
+        self:DropPart()
         self.hint:Hide(); self.all:Hide()
+        self.colN:Hide(); self.colTop:Hide()
         self.list:SetData({})
         self.empty:SetText("Tu n'es pas dans une guilde.")
         self.empty:Show()
@@ -619,7 +832,10 @@ function St:Refresh(guild)
     local snap = self:Prepare()
     if snap.noLast and self.sel and self.sel ~= "online" then self.sel = nil end
     local q = UI.S.search or ""
-    local key = self.ver .. "|" .. tostring(self.sel) .. "|" .. self.mode .. "|" .. q .. "|" .. self.sort .. "|" .. tostring(self.desc)
+    self:CheckPart(snap)
+    local part = self.part
+    local pkey = part and (part.mode .. ":" .. tostring(part.id)) or ""
+    local key = self.ver .. "|" .. tostring(self.sel) .. "|" .. self.mode .. "|" .. q .. "|" .. self.sort .. "|" .. tostring(self.desc) .. "|" .. pkey
     if self.key == key then return end
     self.key = key
     local all = snap.list
@@ -653,28 +869,54 @@ function St:Refresh(guild)
     local set = {}
     if group then for _, p in ipairs(all) do if St.In(group, p) then set[#set + 1] = p end end else set = all end
     local n = #set
-    if group then
-        if n == 0 then self.summary:SetText("Aucun joueur " .. group.line)
-        elseif n == 1 then self.summary:SetText("1 joueur " .. group.line)
-        else self.summary:SetText("Les " .. W.Group(n) .. " joueurs " .. group.line) end
+    -- ceux de la barre choisie, parmi eux ; top : combien sont au plus haut niveau
+    local shown, top = set, 0
+    if part then
+        shown = {}
+        for _, p in ipairs(set) do
+            if St.InPart(part, p) then
+                shown[#shown + 1] = p
+                if snap.max > 0 and p.lvl == snap.max then top = top + 1 end
+            end
+        end
+    end
+    if part then
+        self.sumLong, self.sumShort = St.Sentence(part, group, #shown, top, snap.max)
+        self.all:Show(); self.hint:Hide()
+    elseif group then
+        if n == 0 then self.sumLong = "Aucun joueur " .. group.one
+        elseif n == 1 then self.sumLong = "1 joueur " .. group.one
+        else self.sumLong = "Les " .. W.Group(n) .. " joueurs " .. group.line end
+        self.sumShort = self.sumLong
         self.all:Show(); self.hint:Hide()
     else
-        self.summary:SetText(N > 0 and ("Les " .. W.Group(N) .. " membres de la guilde") or "La liste de guilde n'est pas encore arrivée")
+        self.sumLong = N > 0 and ("Les " .. W.Group(N) .. " membres de la guilde") or "La liste de guilde n'est pas encore arrivée"
+        self.sumShort = self.sumLong
         self.all:Hide()
         if N > 0 then self.hint:Show() else self.hint:Hide() end
     end
+    self:FitSummary()
 
     -- la liste : la recherche, puis le tri
     local rows = {}
-    for _, p in ipairs(set) do
+    for _, p in ipairs(shown) do
         if q == "" or W.Fold(p.name):find(q, 1, true) then rows[#rows + 1] = p end
     end
     local cmp = SORTERS[self.sort] or SORTERS.last
     local desc = self.desc
-    table.sort(rows, function(a, b) if desc then return cmp(b, a) end return cmp(a, b) end)
+    if self.sort == "level" then
+        -- (à niveau égal : le plus récemment connecté d'abord, dans les deux sens)
+        local last = SORTERS.last
+        table.sort(rows, function(a, b)
+            if a.lvl ~= b.lvl then if desc then return a.lvl > b.lvl end return a.lvl < b.lvl end
+            return last(a, b)
+        end)
+    else
+        table.sort(rows, function(a, b) if desc then return cmp(b, a) end return cmp(a, b) end)
+    end
     self.header:Mark(self.sort, self.desc)
     -- (la liste de guilde relue toutes les 30 s : la liste garde l'endroit où on l'a fait défiler)
-    local view = tostring(self.sel) .. "|" .. q .. "|" .. self.sort .. "|" .. tostring(self.desc)
+    local view = tostring(self.sel) .. "|" .. pkey .. "|" .. q .. "|" .. self.sort .. "|" .. tostring(self.desc)
     self.list:SetData(rows, view == self.listView)
     self.listView = view
     if #rows == 0 then
@@ -684,10 +926,37 @@ function St:Refresh(guild)
         self.empty:Hide()
     end
 
-    -- la répartition
+    -- la répartition (de tous ceux de la case du haut : la barre choisie y reste parmi les autres)
     self.seg:Set(self.mode)
     local items = St.Split(set, self.mode, snap.max)
     St.setN = n
+    -- la barre choisie reste parmi les autres, même sans joueur dans la case du haut : un clic la retire
+    if part and part.mode == self.mode and self.mode ~= "levels" then
+        local there = false
+        for _, it in ipairs(items) do if it.id == part.id then there = true break end end
+        if not there then
+            local ghost = { label = part.label, n = 0, top = 0, id = part.id, file = part.file, r = part.id }
+            if self.mode == "classes" then
+                ghost.color = UI.ClassColor(part.file)
+                ghost.fill = ghost.color
+                items[#items + 1] = ghost
+            else
+                local at = #items + 1
+                for k, it in ipairs(items) do if it.r > part.id then at = k break end end
+                table.insert(items, at, ghost)
+            end
+        end
+    end
+    local two = self.mode ~= "levels" and snap.max > 0
+    self.colN:ClearAllPoints()
+    self.colN:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", -(two and (St.TOP_W + St.COL_GAP) or 0), 6)
+    if #items > 0 then self.colN:Show() else self.colN:Hide() end
+    if two and #items > 0 then
+        self.colTop:SetText("Niveau " .. snap.max)
+        self.colTop:Show()
+    else
+        self.colTop:Hide()
+    end
     local peak = 1
     for _, it in ipairs(items) do if it.n > peak then peak = it.n end end
     self.rowH = self:RowH(#items)
@@ -706,7 +975,8 @@ function St:Refresh(guild)
         local w = b.label.GetUnboundedStringWidth and b.label:GetUnboundedStringWidth() or b.label:GetStringWidth()
         widest = math.max(widest, w or 0)
     end
-    self.labelW = math.max(60, math.min(120, math.floor(widest + 6)))
+    -- (avec la colonne des plus hauts niveaux, un nom très long laisse 50 pixels à la barre)
+    self.labelW = math.max(60, math.min(two and 100 or 120, math.floor(widest + 6)))
     local grow = self.grow
     self.grow = false
     for i, it in ipairs(items) do
@@ -715,11 +985,28 @@ function St:Refresh(guild)
         local cur, y = 0, (i - 1) * self.rowH
         if not grow and old then cur, y = old.cur, old.y end
         b.item = it
+        b.two = two
+        b.picked = (part ~= nil and part.id == it.id) or false
+        local faded = part ~= nil and not b.picked
+        local col = it.fill or (T.dore and T.GOLD_DIM or C.accent)
         b.label:SetText(it.label)
-        W.Color(b.label, it.color or C.text)
-        W.Paint(b.fillBg, it.fill or (T.dore and T.GOLD_DIM or C.accent))
+        W.Color(b.label, St.Fade(it.color or C.text, faded))
+        W.Paint(b.fillBg, St.Fade(two and St.Tone(col) or col, faded))
+        W.Paint(b.topBg, St.Fade(col, faded))
         b.pct:SetText(St.Pct(n > 0 and it.n / n * 100 or 0))
-        b.count:SetText("(" .. W.Group(it.n) .. ")")
+        W.Color(b.pct, St.Fade(C.muted, faded))
+        b.count:SetText(W.Group(it.n))
+        W.Color(b.count, St.Fade(C.text, faded))
+        if two then
+            b.top:SetText(W.Group(it.top or 0))
+            W.Color(b.top, St.Fade(St.Gold(), faded))
+            b.top:Show()
+        else
+            b.top:Hide()
+        end
+        b.ratio = (two and it.n > 0) and (it.top or 0) / it.n or 0
+        b.hot = (b.over and (it.n > 0 or b.picked)) or false
+        St.PaintBox(b)
         b.target = it.n / peak
         b.index = i - 1
         b.ty = (i - 1) * self.rowH
@@ -727,7 +1014,7 @@ function St:Refresh(guild)
         b.wait = grow and ((i - 1) * 0.035 + (self.openAt and 0.1 or 0)) or 0
         b:Show()
     end
-    for i = #items + 1, #self.bars do self.bars[i]:Hide(); self.bars[i].item = nil end
+    for i = #items + 1, #self.bars do self.bars[i]:Hide(); self.bars[i].item = nil; self.bars[i].picked = false end
     if #items == 0 then
         self.panelEmpty:SetText(N > 0 and "Personne ici." or "")
         self.panelEmpty:Show()
