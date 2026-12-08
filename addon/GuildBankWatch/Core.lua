@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.11.0"
+local VERSION = "2.12.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -3198,6 +3198,12 @@ GBW:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         if ... == ADDON then
             InitDB()
+            -- le thème gardé dans la sauvegarde (Settings.lua), avant que la fenêtre se construise ; une
+            -- erreur des Réglages n'empêche jamais la suite (la guilde, la synchro)
+            if ns.Set then
+                local ok, err = pcall(ns.Set.Load)
+                if not ok then local handler = geterrorhandler and geterrorhandler(); if handler then handler(err) end end
+            end
             -- la guilde de ce personnage est relue tout de suite, pendant l'écran de chargement
             local db = GuildBankWatchDB
             local key = db.charGuild and db.charGuild[Me()]
@@ -3221,6 +3227,11 @@ GBW:SetScript("OnEvent", function(self, event, ...)
         end
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
         if ns.H then ns.H.OnLogin() end
+        -- la fenêtre qui revient après un rechargement demandé dans les Réglages
+        if ns.Set then
+            local ok, err = pcall(ns.Set.Login)
+            if not ok then local handler = geterrorhandler and geterrorhandler(); if handler then handler(err) end end
+        end
         StartPresence()
         C_Timer.After(45, function()
             RemoteScan()

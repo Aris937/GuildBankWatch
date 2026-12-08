@@ -1,10 +1,12 @@
 -- Guild Bank Watch - Thèmes de la fenêtre
 --
 -- Deux thèmes : Simple, celui de toujours, et Doré (cadre doré, titre en haut, onglets en bas,
--- comme les fenêtres du jeu). Le lanceur écrit le choix dans ThemeChoice.lua (ns.ThemeChoice,
--- "dore" ou "simple") ; il est lu au chargement de l'addon, donc après un /reload. Les couleurs et
--- les polices de Widgets.lua sont changées sur place : la fenêtre, construite à sa première
--- ouverture, les prend telles quelles. Ce fichier dessine aussi tout ce qui n'existe que dans le
+-- comme les fenêtres du jeu). Le choix se fait dans les Réglages de la fenêtre et se garde dans la
+-- sauvegarde (Settings.lua, depuis la 2.12.0 ; le lanceur peut encore l'écrire dans ThemeChoice.lua).
+-- Il s'applique au chargement de l'addon, donc après un /reload : T.Apply une première fois ici, puis
+-- avec le choix gardé quand la sauvegarde est lue (Set.Load). Les couleurs et les polices de
+-- Widgets.lua sont changées sur place : la fenêtre, construite à sa première ouverture, les prend
+-- telles quelles. Ce fichier dessine aussi tout ce qui n'existe que dans le
 -- thème Doré (le cadre, le sceau, l'en-tête, les onglets du bas, les cartes, les pastilles).
 -- Les formes rondes viennent de nos images (Media), teintées par le jeu.
 
@@ -70,6 +72,16 @@ T.CSV_BG     = hex("070708")
 T.WHITE      = { 1, 1, 1, 1 }
 T.BLACK      = { 0, 0, 0, 1 }
 
+-- les colonnes des listes, avec leurs largeurs de chaque thème (T.Widths) : remises à chaque T.Apply,
+-- car le thème gardé dans la sauvegarde n'est connu qu'après le chargement des fichiers (2.12.0)
+local columns = {}
+local function SetWidths(e)
+    local list, i = T.dore and e.dore or e.base, 0
+    for _, c in ipairs(e.spec) do
+        if not c.flex then i = i + 1; c.w = list[i] or e.base[i] end
+    end
+end
+
 function T.Apply(name)
     local dore = (name == "dore")
     T.dore, T.name = dore, dore and "dore" or "simple"
@@ -97,6 +109,7 @@ function T.Apply(name)
     W.RED_TOP, W.RED_BOTTOM = hex("8e2219"), hex("651510")
     W.RED_HOT_TOP, W.RED_HOT_BOTTOM = hex("a32a1f"), hex("761a13")
     W.RED_EDGE = hex("a8853a")
+    for _, e in ipairs(columns) do SetWidths(e) end
 end
 
 -- ---------------------------------------------------------------------------
@@ -276,13 +289,17 @@ function T.HeadMark(b, on, desc)
     b.arrow:Show()
 end
 
--- les colonnes du thème Doré : les largeurs fixes, dans l'ordre (la colonne souple garde la sienne)
+-- les colonnes du thème Doré : les largeurs fixes, dans l'ordre (la colonne souple garde la sienne) ;
+-- celles du thème Simple sont celles de la liste telle qu'écrite. Gardées pour chaque T.Apply.
 function T.Widths(spec, widths)
-    if not T.dore then return end
-    local i = 0
+    local base = {}
     for _, c in ipairs(spec) do
-        if not c.flex then i = i + 1; c.w = widths[i] or c.w end
+        if not c.flex then base[#base + 1] = c.w end
     end
+    local e = { spec = spec, base = base, dore = {} }
+    for i = 1, #base do e.dore[i] = widths[i] or base[i] end
+    columns[#columns + 1] = e
+    SetWidths(e)
 end
 
 -- une carte : fond dégradé, liseré (doré au survol), un reflet clair sous le bord du haut
@@ -619,8 +636,9 @@ end
 -- Le cadre de la fenêtre dans le thème Doré
 -- ---------------------------------------------------------------------------
 -- ctx : close, dragStart, dragStop, setPeriod(clé), openWatch, open(vue), search(texte), find(texte),
--- export, resizeStart, resizeStop, statusTip, periods ({ clé, texte }), views ({ clé, texte })
--- Renvoie : content, guild, sub, search, status, csv, watch, tabs[clé], periods[clé], PlaceRight
+-- export, resizeStart, resizeStop, statusTip, periods ({ clé, texte }), views ({ clé, texte }),
+-- gear(parent) (le bouton des Réglages)
+-- Renvoie : content, guild, sub, search, status, csv, watch, gear, tabs[clé], periods[clé], PlaceRight
 function T.Chrome(f, ctx)
     local out = { tabs = {}, periods = {} }
     -- le cadre : trois anneaux (noir, doré, brun) et le fond, aux coins arrondis
@@ -646,6 +664,11 @@ function T.Chrome(f, ctx)
     title:SetText("Guild Bank Watch")
     local close = W.Button(tb, "×", ctx.close, { w = 18, h = 18, red = true, font = F.title, color = hex("f3d27a") })
     close:SetPoint("RIGHT", -5, 0)
+    -- l'engrenage des Réglages, à gauche de la croix
+    if ctx.gear then
+        out.gear = ctx.gear(tb)
+        out.gear:SetPoint("RIGHT", close, "LEFT", -4, 0)
+    end
 
     -- le sceau, à cheval sur le coin
     local seal = CreateFrame("Frame", nil, f)

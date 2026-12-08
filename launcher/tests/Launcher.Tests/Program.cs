@@ -215,11 +215,18 @@ internal static class Program
                 Check(refused, "un thème inconnu est refusé");
                 File.WriteAllText(Path.Combine(dir, ThemeAccess.FileName), "ns.ThemeChoice = \"rouge\"");
                 Check(ThemeAccess.Read(game) is null, "un fichier qui dit n'importe quoi ne compte pas");
-                // le fichier que l'addon livre est celui que le lanceur écrit pour « simple »
+                // depuis la 2.12.0, l'addon livre ce fichier sans choix (le thème se choisit aussi en jeu) :
+                // il se lit comme « aucun choix », et le choix du lanceur y est remis après une mise à jour
                 var shipped = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "..",
                     "addon", "GuildBankWatch", ThemeAccess.FileName));
                 if (File.Exists(shipped))
-                    Check(File.ReadAllText(shipped) == ThemeAccess.FileText(ThemeAccess.Simple), "le ThemeChoice.lua livré : le même texte");
+                {
+                    File.Copy(shipped, Path.Combine(dir, ThemeAccess.FileName), true);
+                    Check(ThemeAccess.Read(game) is null, "le ThemeChoice.lua livré : sans choix");
+                    Check(!ThemeAccess.Ensure(game, null) && ThemeAccess.Read(game) is null, "sans choix dans le lanceur : rien n'est écrit");
+                    Check(ThemeAccess.Ensure(game, ThemeAccess.Dore) && ThemeAccess.Read(game) == ThemeAccess.Dore,
+                        "le choix du lanceur remis dans le fichier livré");
+                }
                 else
                     Console.WriteLine("   (addon livré introuvable : " + shipped + ")");
                 return Task.CompletedTask;

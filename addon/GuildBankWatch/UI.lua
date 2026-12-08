@@ -23,7 +23,7 @@ local frame
 local V = {}
 UI.V = V
 local navTabs, periodChips = {}, {}
-local HEADER_H, NAV_H, FOOT_H, PAD = 52, 36, 28, T.dore and T.PAD or 14
+local HEADER_H, NAV_H, FOOT_H, PAD = 52, 36, 28, 14     -- (PAD : selon le thème, posé par Build)
 local GOLD_ICON = "Interface\\Icons\\INV_Misc_Coin_01"
 -- la petite coche verte à côté du pseudo de ceux qui ont l'addon
 local ADDON_MARK = "  |TInterface\\RaidFrame\\ReadyCheck-Ready:13:13:0:0|t"
@@ -107,7 +107,7 @@ local DEFAULT_W, DEFAULT_H = 900, 560
 -- les huit colonnes de Membres tiennent ; Statistiques (2.10.0) : la phrase d'une classe choisie avec
 -- une case du haut et « Tous les membres » tiennent à côté de la recherche, dans le thème Doré
 local MIN_W = 900
-local MIN_H = T.dore and 560 or 460      -- thème Doré : les trois rangées de cartes des Onglets tiennent
+local MIN_H = 460      -- thème Doré : 560, les trois rangées de cartes des Onglets tiennent (posé par Build)
 
 local function Plural(n, one, many)
     return W.Group(n) .. " " .. ((n > 1) and many or one)
@@ -1786,6 +1786,10 @@ UI.PAD, UI.Header, UI.PlaceCells, UI.ColumnPos, UI.ClassColor = PAD, Header, Pla
 
 local function Build()
     local s = GuildBankWatchDB.settings
+    -- (le thème est choisi quand la sauvegarde est lue, après le chargement de ce fichier)
+    PAD = T.dore and T.PAD or 14
+    UI.PAD = PAD
+    MIN_H = T.dore and 560 or 460
     S.period = s.period or S.period
     local f = CreateFrame("Frame", "GuildBankWatchFrame", UIParent)
     frame = f
@@ -1822,6 +1826,9 @@ local function Build()
             resizeStart = function() f:StartSizing("BOTTOMRIGHT") end,
             resizeStop = function() f:StopMovingOrSizing(); SavePos(); UI:Layout() end,
             statusTip = STATUS_TIP, periods = periods, views = NAV_VIEWS,
+            -- (pas d'engrenage si Settings.lua n'est pas chargé : le jeu ne lit un fichier ajouté par une
+            -- mise à jour qu'après un redémarrage, pas au /reload)
+            gear = ns.Set and function(parent) return ns.Set:Button(parent, { w = 18, h = 18, icon = 12, iconColor = T.hex("f3d27a") }) end,
         })
         f.chrome, f.sub, f.search, f.status, f.csv, f.content = ch, ch.sub, ch.search, ch.status, ch.csv, ch.content
         f.periodBox = ch.periodBox
@@ -1852,10 +1859,12 @@ local function Build()
         f.sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
         local close = W.Button(head, "×", function() f:Hide() end, { w = 34, h = 34, bg = false, font = F.title, color = C.muted })
         close:SetPoint("RIGHT", -8, 0)
+        local gear = ns.Set and ns.Set:Button(head, { w = 34, h = 34, bg = false, icon = 16, iconColor = C.muted })
+        if gear then gear:SetPoint("RIGHT", close, "LEFT", -2, 0) end
         f.search = W.Search(head, "Rechercher un joueur ou un objet", function(text) UI:SetSearch(text) end,
             function(text) UI:Find(text, true) end)
         f.search:SetWidth(300)
-        f.search:SetPoint("RIGHT", close, "LEFT", -6, 0)
+        f.search:SetPoint("RIGHT", gear or close, "LEFT", -6, 0)
 
         -- navigation et période
         local nav = CreateFrame("Frame", nil, f)
@@ -1921,6 +1930,7 @@ local function Build()
         f.content = content
     end
     for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile" }) do V[key]:Build(f.content) end
+    if ns.Set then ns.Set:Build(f) end            -- les Réglages, par-dessus tout
 
     f:SetScript("OnShow", function()
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
@@ -1932,7 +1942,7 @@ local function Build()
 end
 
 -- Le thème Doré qui ne se construit pas laisse la place au thème Simple jusqu'au prochain
--- chargement (le choix du lanceur ne change pas).
+-- chargement (le choix gardé ne change pas : il est retenté au chargement suivant).
 local function SafeBuild()
     if not T.dore then return Build() end
     local ok, err = pcall(Build)
@@ -1973,6 +1983,7 @@ function UI:Open(view, arg)
         end
     end
     S.view = view
+    if ns.Set then ns.Set:Close() end      -- (changer de vue ferme les Réglages)
     for k, b in pairs(navTabs) do b:SetActive(k == view or (view == "profile" and k == S.back)) end
     for k, v in pairs(V) do if k == view then v.root:Show() else v.root:Hide() end end
     if view == "history" or view == "profile" then frame.csv:Show() else frame.csv:Hide() end
