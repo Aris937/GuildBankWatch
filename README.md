@@ -8,7 +8,7 @@ Versions en ligne : addon 2.14.0, lanceur 1.1.0.
 
 ## L'addon
 
-Il archive le journal de la banque de guilde : qui dépose, qui retire, quoi, combien et quand. Ce que ton addon lit quand tu ouvres la banque est envoyé aux officiers de la guilde, par les messages d'addon du jeu.
+Il archive le journal de la banque de guilde : qui dépose, qui retire, quoi, combien et quand. Ce que ton addon lit quand tu ouvres la banque est envoyé aux rangs de la guilde qui ont accès à l'addon (par défaut le chef et les officiers), par les messages d'addon du jeu.
 
 C'est du Lua, lisible dans `addon/GuildBankWatch`. Il n'utilise que ce que Blizzard permet aux addons. Ce dossier est exactement celui que le lanceur pose dans `Interface\AddOns`.
 
