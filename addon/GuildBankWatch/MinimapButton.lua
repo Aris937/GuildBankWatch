@@ -1,12 +1,16 @@
 -- Guild Bank Watch - le bouton de la minicarte (2.6.1, demandé par la guilde)
 --
 -- Un bouton rond au bord de la minicarte, avec le logo du lanceur : un clic ouvre ou ferme la
--- fenêtre, comme /gbw. Seuls ceux qui voient l'addon (le chef et les officiers : les rangs de
--- confiance) l'ont ; un membre n'a rien. La première fois, il se pose à une place libre du bord,
--- en évitant les boutons du jeu et des autres addons ; on le glisse ensuite tout autour de la carte,
--- et sa place est gardée (pour tous les personnages du compte). /gbw bouton le cache ou le remet.
+-- fenêtre, comme /gbw. Seuls ceux qui voient l'addon (les rangs qui y ont accès) l'ont ; un membre
+-- n'a rien. La première fois, il se pose à une place libre du bord, en évitant les boutons du jeu
+-- et des autres addons ; on le glisse ensuite tout autour de la carte, et sa place est gardée (pour
+-- tous les personnages du compte). /gbw bouton le cache ou le remet.
 -- Une fois montré, il n'est plus touché tant que rien ne change : un addon qui range les boutons de
--- la minicarte peut le prendre.
+-- la minicarte peut le prendre (MinimapButtonButton le reconnaît à son nom).
+--
+-- Les barres de LibDataBroker (2.15.0 : Titan Panel, Bazooka...) : l'addon s'y propose
+-- aussi, à part du bouton, si l'une d'elles est là. Rien n'est embarqué : LibDataBroker ne vient
+-- que d'un autre addon, et sans lui rien ne change.
 
 local ADDON, ns = ...
 local GBW = ns.GBW
@@ -160,6 +164,33 @@ local function Tooltip(self)
     GameTooltip:Show()
 end
 
+-- L'addon dans les barres de LibDataBroker, proposé une fois à qui le voit (caché ou non, son bouton
+-- de la minicarte n'y change rien). Un objet de LibDataBroker ne se retire pas : chez qui perd
+-- l'accès pendant la partie, il reste jusqu'au /reload et son clic n'ouvre plus rien.
+local broker
+local function Broker()
+    if broker ~= nil or type(LibStub) ~= "table" or not LibStub.GetLibrary then return end
+    local ldb = LibStub:GetLibrary("LibDataBroker-1.1", true)
+    if not ldb or not ldb.NewDataObject then return end
+    -- protégé : une bibliothèque d'un autre addon qui planterait ne doit pas empêcher le bouton
+    local ok, obj = pcall(ldb.NewDataObject, ldb, "GuildBankWatch", {
+        type = "launcher",
+        label = "Guild Bank Watch",
+        icon = MEDIA .. "Logo",
+        OnClick = function(_, mouse)
+            -- le clic gauche seul, comme le bouton (le clic droit est souvent le menu de la barre)
+            if mouse and mouse ~= "LeftButton" then return end
+            if GBW.Viewer() and ns.UI and ns.UI.Toggle then ns.UI:Toggle() end
+        end,
+        OnTooltipShow = function(tip)
+            if not tip or not tip.AddLine then return end
+            tip:AddLine("Guild Bank Watch", 1, 1, 1)
+            tip:AddLine(ns.Tr("Clic : ouvrir ou fermer la fenêtre"), GREEN[1], GREEN[2], GREEN[3])
+        end,
+    })
+    broker = ok and obj or false     -- (un objet du même nom déjà là, ou une erreur : on ne redemande pas)
+end
+
 -- enfoncé : le logo se resserre d'un pixel
 local function Press(down)
     local d = down and 1 or 0
@@ -226,6 +257,7 @@ end
 -- (un addon qui range les boutons de la minicarte le garde là où il l'a mis)
 function MB.Update()
     if not ready or not Minimap then return end
+    if GBW.Viewer() then Broker() end
     local m = Settings(false)
     if not GBW.Viewer() or (m and m.hide) then
         if button and shown then button:Hide() end

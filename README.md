@@ -4,7 +4,7 @@ Un addon pour WoW Forever, et le lanceur qui l'installe et le met à jour.
 
 Ce dépôt montre tout le code, pour que chacun puisse vérifier ce que l'addon et le lanceur font sur son PC.
 
-Versions en ligne : addon 2.14.0, lanceur 1.1.0.
+Versions en ligne : addon 2.15.0, lanceur 1.1.1.
 
 ## L'addon
 
@@ -32,10 +32,10 @@ Au premier lancement, Windows affiche « Windows a protégé votre ordinateur »
 
 ## Vérifier que ton exe est le bon
 
-Empreinte SHA-256 du lanceur 1.1.0 :
+Empreinte SHA-256 du lanceur 1.1.1 :
 
 ```
-e62acc594e27718b67e46513815f786e2508108d4a4c6c31d41f34c49e04f018
+28c3adcbb6eb66705932152f48d4fbe0d00ee496681c7895eb8b2e649a008fec
 ```
 
 Pour lire celle de ton fichier, dans PowerShell :

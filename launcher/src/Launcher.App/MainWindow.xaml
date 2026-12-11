@@ -298,7 +298,7 @@
                          HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Border>
           </Grid>
-          <TextBlock Text="Seuls les officiers voient cet onglet et la fenêtre." FontSize="12.5" Foreground="{StaticResource Faint}"
+          <TextBlock Text="Seuls les rangs qui ont accès à l'addon voient cet onglet et la fenêtre." FontSize="12.5" Foreground="{StaticResource Faint}"
                      VerticalAlignment="Center" />
         </DockPanel>
       </Grid>

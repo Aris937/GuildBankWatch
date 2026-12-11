@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.15.0
+
+Guild Bank Watch now also shows up in LibDataBroker bars such as Titan Panel or Bazooka. The minimap button doesn't change. The /gbw help and the jackpot tab now name the ranks with addon access instead of the officers.
+
+Guild Bank Watch apparaît aussi dans les barres LibDataBroker comme Titan Panel ou Bazooka. Le bouton de la minicarte ne change pas. L'aide de /gbw et l'onglet du jackpot parlent maintenant des rangs qui ont accès à l'addon, au lieu des officiers.
+
 ## 2.14.0
 
 New in the settings: choose which guild ranks can see the addon (by default the Guild Master and officers).

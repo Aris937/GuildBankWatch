@@ -10,7 +10,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
     <!-- Version shown in the exe properties; the launcher compares it with the one online to update itself. -->
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <AssemblyTitle>Guild Bank Watch</AssemblyTitle>
     <Description>Guild Bank Watch</Description>
 

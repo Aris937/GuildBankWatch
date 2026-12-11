@@ -1912,7 +1912,7 @@ function L:Build(parent)
     self.seg:SetPoint("LEFT", root, "TOPLEFT", T.dore and (T.TOOL_X + 6) or PAD, line)
     self.who = W.Text(root, F.small, C.faint, "RIGHT")
     self.who:SetPoint("RIGHT", root, "TOPRIGHT", -PAD, line)
-    W.Label(self.who, "Visible par le chef de guilde et les officiers")
+    W.Label(self.who, "Visible par les rangs qui ont accès à l'addon")
 
     self:BuildSetup(root)
     self:BuildLive(root)
@@ -3116,7 +3116,7 @@ ns.AddEN({
     ["Jackpot"] = "Jackpot",
     ["Tirages passés"] = "Past draws",
     ["Tirages passés (%s)"] = "Past draws (%s)",
-    ["Visible par le chef de guilde et les officiers"] = "Visible to the guild master and officers",
+    ["Visible par les rangs qui ont accès à l'addon"] = "Visible to the ranks with addon access",
     ["Arrêter et tirer au sort"] = "Stop and draw",
     ["Annuler"] = "Cancel",
     ["Annuler vraiment ?"] = "Really cancel?",

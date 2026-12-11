@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.14.0"
+local VERSION = "2.15.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -3496,7 +3496,7 @@ local function Command(msg)
             end
             GBW:InfoChanged()
         else
-            Print(Tf("%s Exemple : /gbw trust 2.", TrustText(guild)))
+            Print(Tf("%s À changer dans les Réglages, Accès à l'addon, ou par /gbw trust 2.", TrustText(guild)))
         end
     elseif cmd == "sync" then
         local was = s.sync
@@ -3584,7 +3584,7 @@ local function Command(msg)
         Print(Tr("|cffffff00/gbw who Pseudo|r ouvre la fiche d'un joueur."))
         Print(Tr("|cffffff00/gbw alert 500|r prévient d'un retrait d'or d'au moins 500 po (0 pour couper)."))
         Print(Tr("|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup."))
-        Print(Tr("|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon."))
+        Print(Tr("|cffffff00/gbw trust 2|r donne accès à l'addon aux rangs 0 (chef de guilde) à 2, comme les Réglages, Accès à l'addon."))
         Print(Tr("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."))
         Print(Tr("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."))
         Print(Tr("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."))
@@ -3639,7 +3639,7 @@ ns.AddEN({
         "Sharing is off: this setting goes out once you type /gbw sync on.",
     ["Rangs de confiance sur ton PC seulement : 0 à %s. Pour toute la guilde, c'est le chef ou un rang de confiance (0 à %s) qui le règle."] =
         "Trusted ranks on this PC only: 0 to %s. For the whole guild, the guild master or a trusted rank (0 to %s) sets it.",
-    ["%s Exemple : /gbw trust 2."] = "%s Example: /gbw trust 2.",
+    ["%s À changer dans les Réglages, Accès à l'addon, ou par /gbw trust 2."] = "%s Change it in the settings, Addon access, or with /gbw trust 2.",
     ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
     -- les commandes
     ["Lecture lancée."] = "Reading the bank logs.",
@@ -3688,8 +3688,8 @@ ns.AddEN({
         "|cffffff00/gbw alert 500|r warns you of any gold withdrawal of 500g or more (0 to turn off).",
     ["|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup."] =
         "|cffffff00/gbw alertitems 100|r warns you when 100 or more items are withdrawn at once.",
-    ["|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon."] =
-        "|cffffff00/gbw trust 2|r trusts ranks 0 (guild master) to 2: only they see the addon.",
+    ["|cffffff00/gbw trust 2|r donne accès à l'addon aux rangs 0 (chef de guilde) à 2, comme les Réglages, Accès à l'addon."] =
+        "|cffffff00/gbw trust 2|r gives ranks 0 (Guild Master) to 2 access to the addon, like the settings, Addon access.",
     ["|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."] =
         "|cffffff00/gbw sync on|r or |cffffff00off|r: share what you read with the guild.",
     ["|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."] =
