@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.13.0"
+local VERSION = "2.14.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -1086,6 +1086,7 @@ function GBW:InfoChanged()
         GBW.infoVersion = GBW.infoVersion + 1
         if ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
         if ns.MB then ns.MB.Update() end        -- (le bouton de la minicarte suit les rangs de confiance)
+        if ns.Set and ns.Set:IsShown() then ns.Set:Refresh() end   -- (l'accès réglé par un autre officier)
     end)
 end
 
@@ -2936,6 +2937,56 @@ local function GreetFresh()
     C_Timer.After(2 + math.random() * 8, SayPresent)
 end
 
+-- Le réglage de la guilde (/gbw trust, les Réglages) : annoncé tout de suite, devant la synchro en
+-- attente ; un réglage pas encore parti est remplacé. Son heure toujours après celle du précédent :
+-- deux clics dans la même seconde ne doivent pas faire deux réglages que les autres départagent mal.
+function GBW.SetGuildTrust(r)   -- (pas une locale : le fichier en a presque 200)
+    local guild = GBW:GetGuild()
+    if not guild or not CanSetTrust(Me()) or type(r) ~= "number" or r ~= math.floor(r) or r < 0 or r > MAX_RANK then
+        return false
+    end
+    local now = GetServerTime()
+    local t = math.max(now, (guild.trust and guild.trust.t or 0) + 1)
+    guild.trust, guild.trustLocal = { r = r, t = t, by = Me() }, nil
+    for i = #sendQueue, 1, -1 do          -- (un réglage d'avant pas encore parti ne part plus, partage coupé compris)
+        if sendQueue[i].msg:sub(1, 2) == "T3" then table.remove(sendQueue, i) end
+    end
+    if GuildBankWatchDB.settings.sync then
+        table.insert(sendQueue, 1, { msg = "T3" .. TrustFields(guild.trust), at = now })
+        StartSender()
+    end
+    GBW:InfoChanged()
+    return true
+end
+GBW.CanSetTrust = function() return CanSetTrust(Me()) end
+GBW.MyRank = function() return MyRank() end
+
+-- Les rangs de la guilde, pour les Réglages : { r, nom, membres } du chef (0) au dernier. Les noms
+-- donnés par le jeu, sinon ceux de la liste de guilde ; les membres comptés dans la liste.
+function GBW.RankList()
+    local guild = GBW:GetGuild()
+    local names, counts, top = {}, {}, -1
+    local n = GuildControlGetNumRanks and GuildControlGetNumRanks()
+    if type(n) == "number" and n > 0 then
+        top = math.min(n, MAX_RANK + 1) - 1
+        for i = 1, top + 1 do
+            local nm = GuildControlGetRankName and GuildControlGetRankName(i)
+            if type(nm) == "string" and nm ~= "" then names[i - 1] = nm end
+        end
+    end
+    for _, m in pairs(guild and guild.members or {}) do
+        local r = m.r
+        if not m.left and type(r) == "number" and r >= 0 and r <= MAX_RANK then
+            counts[r] = (counts[r] or 0) + 1
+            if not names[r] and type(m.rn) == "string" and m.rn ~= "" then names[r] = m.rn end
+            if r > top then top = r end
+        end
+    end
+    local out = {}
+    for r = 0, top do out[#out + 1] = { r = r, name = names[r], count = counts[r] or 0 } end
+    return out
+end
+
 local function StartPresence()
     C_Timer.After(20 + math.random() * 40, function()
         SayPresent()
@@ -3434,12 +3485,7 @@ local function Command(msg)
         elseif r and r == math.floor(r) and r >= 0 and r <= MAX_RANK then
             local now = GetServerTime()
             if CanSetTrust(Me()) then
-                -- pour toute la guilde : annoncé tout de suite, devant la synchro en attente
-                guild.trust, guild.trustLocal = { r = r, t = now, by = Me() }, nil
-                if s.sync then
-                    table.insert(sendQueue, 1, { msg = "T3" .. TrustFields(guild.trust), at = now })
-                    StartSender()
-                end
+                GBW.SetGuildTrust(r)
                 Print(Tf("Rangs de confiance pour toute la guilde : 0 à %s (0 = le chef, 1 = le rang juste en dessous...). Eux seuls voient l'addon, et ce qu'ils ont lu et liront compte comme vérifié. Chaque joueur qui a l'addon le prend, une fois pour toutes.", r))
                 local mine = MyRank()
                 if mine and mine > r then Print(Tr("Ton rang n'en fait plus partie : l'addon ne te montre plus rien. Un rang de confiance peut le changer.")) end
@@ -3453,7 +3499,9 @@ local function Command(msg)
             Print(Tf("%s Exemple : /gbw trust 2.", TrustText(guild)))
         end
     elseif cmd == "sync" then
+        local was = s.sync
         if rest == "off" then s.sync = false elseif rest == "on" then s.sync = true end
+        if s.sync and not was then SayPresent() end   -- (2.14.0 : un réglage fait partage coupé part tout de suite)
         Print(Tr(s.sync and "Partage avec la guilde : activé (/gbw sync on ou off)"
             or "Partage avec la guilde : coupé (/gbw sync on ou off)"))
     elseif cmd == "notify" then

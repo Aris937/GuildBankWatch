@@ -4,7 +4,7 @@ Un addon pour WoW Forever, et le lanceur qui l'installe et le met à jour.
 
 Ce dépôt montre tout le code, pour que chacun puisse vérifier ce que l'addon et le lanceur font sur son PC.
 
-Versions en ligne : addon 2.13.0, lanceur 1.1.0.
+Versions en ligne : addon 2.14.0, lanceur 1.1.0.
 
 ## L'addon
 

@@ -1,4 +1,4 @@
--- Guild Bank Watch - Réglages (2.12.0, la langue en 2.13.0)
+-- Guild Bank Watch - Réglages (2.12.0, la langue en 2.13.0, l'accès à l'addon en 2.14.0)
 --
 -- L'engrenage de la barre du titre ouvre ce panneau par-dessus la fenêtre :
 --   Langue : français ou anglais, gardée dans la sauvegarde (settings.lang) ; elle change tout de suite,
@@ -9,6 +9,8 @@
 --   fenêtre revient avec ce panneau, qui le dit. Le chemin du fichier est écrit en mots, « ton
 --   compte » à la place du nom du compte : l'addon ne connaît ni le PC ni les dossiers, et n'écrit
 --   rien d'autre que sa sauvegarde.
+--   Accès à l'addon (2.14.0), en colonne à droite : les rangs de la guilde à cocher, le réglage de
+--   toute la guilde que faisait seul /gbw trust (voir BuildAccess).
 -- Le lanceur écrit encore le choix fait chez lui dans ThemeChoice.lua (livré sans choix depuis la
 -- 2.12.0) : quand ce fichier dit autre chose que la dernière fois, le lanceur vient d'y choisir, et
 -- ce choix l'emporte. Le dernier choix gagne, qu'il soit fait en jeu ou dans le lanceur.
@@ -100,14 +102,18 @@ function Set:Button(parent, opts)
     local b = W.Button(parent, "", function() Set:Toggle() end, opts)
     b.icon = T.Icon(b, "Gear", opts.icon or 14, opts.iconColor or C.muted, "OVERLAY")
     b.icon:SetPoint("CENTER", 0, 0)
-    b.tip = { "Réglages", "La langue, le thème de la fenêtre et les logs." }
+    b.tip = { "Réglages", "La langue, le thème de la fenêtre, les logs et qui voit l'addon." }
     self.button = b
     return b
 end
 
-local BOX_W, X = 600, 20
-local BOX_H = 372        -- (406 avec l'avertissement du jackpot)
+local X = 20
+local LW = 470           -- la colonne de gauche : la langue, le thème, les logs
+local RW = 300           -- la colonne de droite : l'accès à l'addon
+local BOX_W = X + LW + X + 1 + X + RW + X
+local BOX_H = 372        -- (la hauteur de départ ; Refresh la règle sur la plus haute des deux colonnes)
 local DY = 76            -- la langue, au-dessus du thème
+local ROW_H = 24         -- une ligne de la liste des rangs
 
 function Set:Build(f)
     local p = CreateFrame("Frame", nil, f)
@@ -139,6 +145,11 @@ function Set:Build(f)
     local line1 = W.Line(box)
     line1:SetPoint("TOPLEFT", X, -48)
     line1:SetPoint("TOPRIGHT", -X, -48)
+    local outer = box
+    box = CreateFrame("Frame", nil, outer)       -- (la colonne de gauche ; la suite s'y pose comme avant)
+    box:SetPoint("TOPLEFT")
+    box:SetPoint("BOTTOMLEFT")
+    box:SetWidth(X + LW + X)
 
     -- la langue : chaque langue écrite dans la sienne ; elle change tout de suite
     local gl = Label(box, "Langue")
@@ -193,28 +204,181 @@ function Set:Build(f)
     well.bg = W.Rect(well, C.input)
     well.bg:SetAllPoints()
     well.edge = W.Border(well, T.dore and T.WELL_EDGE or C.line)
-    p.path = W.Text(well, F.small, T.dore and T.GOLD or C.accent)
-    p.path:SetPoint("LEFT", 10, 0)
-    p.path:SetPoint("RIGHT", -10, 0)
-    if p.path.SetWordWrap then p.path:SetWordWrap(false) end
+    p.path = Wrap(W.Text(well, F.small, T.dore and T.GOLD or C.accent))
+    p.path:SetPoint("TOPLEFT", 10, -8)          -- (sur deux lignes s'il le faut : la colonne est plus étroite)
+    p.path:SetPoint("TOPRIGHT", -10, -8)
     W.Label(p.path, Set.PATH)
+    p.well = well
     p.logs = W.Button(box, "Créer les logs", function() Set:Logs() end,
         { h = T.dore and 28 or 26, font = T.dore and F.card or F.body, pad = 36 })
-    p.logs:SetPoint("TOPLEFT", X, -250 - DY)
+    p.logs:SetPoint("TOPLEFT", well, "BOTTOMLEFT", 0, -12)
     p.logsNote = W.Text(box, F.small, C.muted)
     p.logsNote:SetPoint("LEFT", p.logs, "RIGHT", 12, 0)
-    p.logsNote:SetWidth(BOX_W - 2 * X - 200)
+    p.logsNote:SetWidth(LW - 140)
     p.logsNote:SetJustifyH("LEFT")
     if p.logsNote.SetWordWrap then p.logsNote:SetWordWrap(false) end
 
     -- ce qu'un rechargement fait à un jackpot lancé ici
     p.warn = Wrap(W.Text(box, F.small, C.orange))
-    p.warn:SetPoint("TOPLEFT", X, -292 - DY)
-    p.warn:SetPoint("TOPRIGHT", -X, -292 - DY)
+    p.warn:SetPoint("TOPLEFT", p.logs, "BOTTOMLEFT", 0, -14)
+    p.warn:SetWidth(LW)
     W.Label(p.warn, "Un jackpot est en cours : recharger l'interface le met en pause jusqu'à ce que tu rouvres la banque.")
 
+    self:BuildAccess(p, outer)
     p:Hide()
     self.panel = p
+end
+
+-- ---------------------------------------------------------------------------
+-- L'accès à l'addon : les rangs de la guilde, à cocher (2.14.0)
+-- ---------------------------------------------------------------------------
+-- Les rangs cochés voient l'addon, et leurs lectures comptent comme vérifiées : du chef jusqu'à un
+-- rang (le réglage de la guilde, GBW.SetGuildTrust), et peuvent le changer. Cocher un rang coche ceux
+-- du dessus, décocher décoche ceux du dessous. Le chef, et le rang de celui qui règle avec ceux du
+-- dessus, ne se décochent pas : personne ne se retire l'accès à lui-même. Les rangs sans nom sont
+-- numérotés comme /gbw trust (le chef au rang 0).
+local function Box(parent)
+    local b = CreateFrame("Frame", nil, parent)
+    b:SetSize(16, 16)
+    b.bg = W.Rect(b, C.input)
+    b.bg:SetAllPoints()
+    b.edge = W.Border(b, T.dore and W.DARK_EDGE or C.btnEdge)
+    b.check = T.Icon(b, "Check", 14, C.accent, "OVERLAY")
+    b.check:SetPoint("CENTER", 0, 0)
+    return b
+end
+
+function Set:BuildAccess(p, box)
+    local x0 = X + LW + X + 1 + X
+    local div = W.Line(box)
+    div:SetWidth(1)
+    div:SetPoint("TOPLEFT", X + LW + X, -64)
+    div:SetPoint("BOTTOMLEFT", X + LW + X, X)
+    local al = Label(box, "Accès à l'addon")
+    al:SetPoint("TOPLEFT", x0, -64)
+    p.accessText = Wrap(W.Text(box, F.small, C.text))
+    p.accessText:SetPoint("TOPLEFT", x0, -84)
+    p.accessText:SetWidth(RW)
+    W.Label(p.accessText, "Les rangs cochés voient la fenêtre de l'addon et tout l'historique, et peuvent changer ce réglage. Le changement vaut pour toute la guilde, tout de suite.")
+    p.accessTip = Wrap(W.Text(box, F.small, T.dore and T.GOLD_DIM or C.accent))
+    p.accessTip:SetPoint("TOPLEFT", p.accessText, "BOTTOMLEFT", 0, -8)
+    p.accessTip:SetWidth(RW)
+    W.Label(p.accessTip, "Conseil : seulement le chef et les officiers. Si tous les membres voient ce que les autres prennent, ça crée vite des histoires.")
+    p.rows = {}
+    p.accessBox, p.accessX = box, x0
+    p.accessBy = Wrap(W.Text(box, F.small, C.muted))
+    p.accessBy:SetWidth(RW)
+end
+
+local function Row(p, i)
+    local row = p.rows[i]
+    if row then return row end
+    row = CreateFrame("Button", nil, p.accessBox)
+    row:SetSize(RW, ROW_H)
+    row.hl = W.Rect(row, C.hover, "BACKGROUND")
+    row.hl:SetAllPoints()
+    row.hl:Hide()
+    row.box = Box(row)
+    row.box:SetPoint("LEFT", 4, 0)
+    row.name = W.Text(row, F.body, C.text)
+    row.name:SetPoint("LEFT", row.box, "RIGHT", 10, 0)
+    row.name:SetJustifyH("LEFT")
+    if row.name.SetWordWrap then row.name:SetWordWrap(false) end
+    row.count = W.Text(row, F.small, C.muted)
+    row.count:SetPoint("RIGHT", -6, 0)
+    row.count:SetJustifyH("RIGHT")
+    row:SetScript("OnEnter", function(self)
+        if self.locked then
+            W.Tip(self, self.locked, "ANCHOR_RIGHT")
+        else
+            self.hl:Show()
+            self.box.edge:SetColor(T.dore and T.FRAME_GOLD or C.btnEdgeHot)
+        end
+    end)
+    row:SetScript("OnLeave", function(self)
+        self.hl:Hide()
+        Set.PaintRow(self)
+        W.Untip(self)
+    end)
+    row:SetScript("OnClick", function(self) if not self.locked then Set:Access(self.r, self.on) end end)
+    p.rows[i] = row
+    return row
+end
+
+function Set.PaintRow(row)
+    local b, on = row.box, row.on
+    if row.locked then
+        W.Paint(b.bg, C.input)
+        b.edge:SetColor(T.dore and W.DARK_EDGE or C.line)
+        b.check:SetVertexColor(C.muted[1], C.muted[2], C.muted[3], 1)
+        if on then b.check:Show() else b.check:Hide() end
+        W.Color(row.name, C.text)
+        return
+    end
+    local a = T.dore and T.GOLD or C.accent
+    W.Paint(b.bg, on and { a[1], a[2], a[3], 0.14 } or C.input)
+    b.edge:SetColor(on and (T.dore and T.FRAME_GOLD or { a[1], a[2], a[3], 0.60 }) or (T.dore and W.DARK_EDGE or C.btnEdge))
+    b.check:SetVertexColor(a[1], a[2], a[3], 1)
+    if on then b.check:Show() else b.check:Hide() end
+    W.Color(row.name, on and C.text or C.muted)
+end
+
+-- un clic sur un rang : coché, il est retiré avec ceux du dessous ; sinon il est ajouté avec ceux du
+-- dessus (d'après la case telle qu'elle était montrée : un réglage arrivé entre-temps ne retourne pas le clic)
+function Set:Access(r, on)
+    local trust, mine = GBW.GuildTrust(GBW:GetGuild()), GBW.MyRank()
+    if on == nil then on = r <= trust end
+    local new = on and r - 1 or r
+    if not mine or new < 0 or new == trust or new < mine then return end
+    GBW.SetGuildTrust(new)
+    self:Refresh()
+end
+
+function Set:RefreshAccess()
+    local p = self.panel
+    local guild = GBW:GetGuild()
+    local trust, mine = GBW.GuildTrust(guild), GBW.MyRank()
+    local can = GBW.CanSetTrust()
+    local list = GBW.RankList()
+    local y = -84 - (p.accessText:GetStringHeight() or 28) - 8 - (p.accessTip:GetStringHeight() or 28) - 12
+    for i, it in ipairs(list) do
+        local row = Row(p, i)
+        row.r, row.on = it.r, it.r <= trust
+        row.locked = nil
+        if it.r == 0 then
+            row.locked = { it.name or Tr("Chef de guilde"), "Le chef de guilde a toujours accès." }
+        elseif not can or not mine then
+            row.locked = { it.name or Tf("Rang %s", it.r), "Seuls les rangs cochés peuvent changer ce réglage." }
+        elseif it.r == mine then
+            row.locked = { it.name or Tf("Rang %s", it.r), "Ton rang : un rang au-dessus du tien peut te retirer l'accès, pas toi." }
+        elseif it.r < mine then
+            row.locked = { it.name or Tf("Rang %s", it.r), "Un rang au-dessus du tien : le décocher retirerait aussi le tien." }
+        end
+        row.name:SetText(it.name or Tf("Rang %s", it.r))
+        row.count:SetText(W.Plural(it.count, "membre", "membres"))
+        row.name:SetWidth(RW - 4 - 16 - 10 - (row.count:GetStringWidth() or 60) - 16)
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", p.accessX, y)
+        row:Show()
+        Set.PaintRow(row)
+        y = y - ROW_H
+    end
+    for i = #list + 1, #p.rows do p.rows[i]:Hide() end
+    p.accessBy:ClearAllPoints()
+    p.accessBy:SetPoint("TOPLEFT", p.accessX, y - 10)
+    local s = guild and guild.trust
+    if not (GuildBankWatchDB.settings and GuildBankWatchDB.settings.sync) then
+        p.accessBy:SetText(Tr("Le partage avec la guilde est coupé : ce réglage ne partira qu'après /gbw sync on."))
+        W.Color(p.accessBy, C.orange)
+    elseif s then
+        local by = s.by == GBW.Me() and Tr("toi") or GBW.Short(s.by or "?")
+        p.accessBy:SetText(Tf("Réglé par %s le %s.", by, W.Date("%d/%m", s.t)))
+        W.Color(p.accessBy, C.muted)
+    else
+        p.accessBy:SetText(Tr("Réglage par défaut : les trois premiers rangs."))
+        W.Color(p.accessBy, C.muted)
+    end
+    return -(y - 10 - (p.accessBy:GetStringHeight() or 14)) + X
 end
 
 function Set:Refresh()
@@ -242,7 +406,11 @@ function Set:Refresh()
     end
     local warn = Set.JackpotRunning()
     if warn then p.warn:Show() else p.warn:Hide() end
-    p.box:SetHeight(warn and BOX_H + 34 or BOX_H)
+    local wellH = math.max(30, math.floor((p.path:GetStringHeight() or 14) + 16.5))
+    p.well:SetHeight(wellH)
+    local left = 208 + DY + wellH + 12 + 26 + (warn and 14 + (p.warn:GetStringHeight() or 14) or 0) + X
+    local right = self:RefreshAccess()
+    p.box:SetHeight(math.max(left, right))
 end
 
 function Set:Open()
@@ -309,7 +477,7 @@ ns.OnLang(function() if Set:IsShown() then Set:Refresh() end end)
 
 ns.AddEN({
     ["Réglages"] = "Settings",
-    ["La langue, le thème de la fenêtre et les logs."] = "Language, window theme and logs.",
+    ["La langue, le thème de la fenêtre, les logs et qui voit l'addon."] = "Language, window theme, logs and who can see the addon.",
     ["Langue"] = "Language",
     -- (chaque langue écrite dans la sienne)
     ["Français"] = "Français",
@@ -332,4 +500,24 @@ ns.AddEN({
     ["Recharge l'interface, comme un /reload."] = "Reloads your UI, like /reload.",
     ["Un jackpot est en cours : recharger l'interface le met en pause jusqu'à ce que tu rouvres la banque."] =
         "A jackpot is running: reloading your UI pauses it until you open the bank again.",
+    ["Accès à l'addon"] = "Addon access",
+    ["Les rangs cochés voient la fenêtre de l'addon et tout l'historique, et peuvent changer ce réglage. Le changement vaut pour toute la guilde, tout de suite."] =
+        "Checked ranks can see the addon window and the whole history, and can change this setting. Changes apply to the whole guild right away.",
+    ["Conseil : seulement le chef et les officiers. Si tous les membres voient ce que les autres prennent, ça crée vite des histoires."] =
+        "Tip: only the Guild Master and officers. If every member can see what the others take, it quickly leads to drama.",
+    ["Chef de guilde"] = "Guild Master",
+    ["Rang %s"] = "Rank %s",
+    ["Le chef de guilde a toujours accès."] = "The Guild Master always has access.",
+    ["Seuls les rangs cochés peuvent changer ce réglage."] = "Only checked ranks can change this setting.",
+    ["Ton rang : un rang au-dessus du tien peut te retirer l'accès, pas toi."] =
+        "Your rank: a rank above yours can remove your access, you can't.",
+    ["Un rang au-dessus du tien : le décocher retirerait aussi le tien."] =
+        "A rank above yours: unchecking it would remove yours too.",
+    ["membre"] = "member",
+    ["membres"] = "members",
+    ["Le partage avec la guilde est coupé : ce réglage ne partira qu'après /gbw sync on."] =
+        "Sharing with the guild is off: this setting will only go out after /gbw sync on.",
+    ["toi"] = "you",
+    ["Réglé par %s le %s."] = "Set by %s on %s.",
+    ["Réglage par défaut : les trois premiers rangs."] = "Default setting: the top three ranks.",
 })

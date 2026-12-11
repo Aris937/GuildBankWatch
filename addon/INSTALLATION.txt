@@ -22,7 +22,8 @@ Garde-le : il sert aussi à désinstaller et à préparer les logs (bouton Logs)
 3. Lance le jeu. Si l'addon est marqué périmé (bouton AddOns), coche
    "Charger les addons périmés".
 
-Pour une mise à jour : remplace le dossier GuildBankWatch, puis tape /reload.
+Pour une mise à jour : ferme le jeu, remplace le dossier GuildBankWatch, puis
+relance le jeu.
 Ne supprime jamais le dossier WTF.
 
 
