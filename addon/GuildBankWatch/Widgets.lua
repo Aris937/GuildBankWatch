@@ -7,6 +7,7 @@
 local ADDON, ns = ...
 local W = {}
 ns.W = W
+local Tr, TrQuiet, Tf = ns.Tr, ns.TrQuiet, ns.Tf
 
 local C = {
     bg     = { 0.051, 0.059, 0.074, 0.97 },
@@ -33,6 +34,10 @@ local C = {
     track  = { 1, 1, 1, 0.03 },           -- la barre de défilement
     thumb  = { 1, 1, 1, 0.16 },
     menuEdge = { 1, 1, 1, 0.12 },
+    -- le thème Simple : un bord fin autour des boutons, des filtres, des cartes et des panneaux (2.13.0)
+    btnEdge = { 1, 1, 1, 0.11 },          -- un bouton, un filtre
+    btnEdgeHot = { 1, 1, 1, 0.26 },       -- au survol
+    cardEdge = { 1, 1, 1, 0.07 },         -- une carte, un panneau
 }
 W.C = C
 
@@ -134,6 +139,50 @@ function W.Upper(s)
 end
 
 -- ---------------------------------------------------------------------------
+-- Les textes fixes, relus quand la langue change (2.13.0)
+-- ---------------------------------------------------------------------------
+-- Un texte posé une fois pour toutes à la construction (un titre, une étiquette) passe par W.Label :
+-- il est traduit, puis retenu. Au changement de langue (ns.SetLang), W.Relabel le remet dans la
+-- nouvelle langue, s'il est encore à l'écran tel qu'il a été posé : un texte que le code a changé
+-- depuis (une valeur, un compte) est remis par le rafraîchissement de sa vue.
+-- Les boutons (W.Button, W.Choice, W.Chip), les onglets (W.NavTab), le texte d'attente de la
+-- recherche et les infobulles (W.Tip) traduisent eux-mêmes ce qu'on leur donne.
+local fixed = {}      -- { objet, clé, contexte, mise en forme, texte montré, sorte }
+-- fn : une mise en forme après la traduction (W.Upper) ; ctx : le contexte de la traduction (ns.Tr)
+function W.Label(fs, key, fn, ctx)
+    local text = Tr(key, ctx)
+    if fn then text = fn(text) end
+    fs:SetText(text)
+    fixed[#fixed + 1] = { fs, key, ctx, fn, text, "text" }
+    return fs
+end
+
+local function Remember(b, key, ctx)
+    fixed[#fixed + 1] = { b, key, ctx, nil, b.label:GetText(), "button" }
+end
+
+function W.Relabel()
+    for _, e in ipairs(fixed) do
+        local obj, kind = e[1], e[6]
+        local text = Tr(e[2], e[3])
+        if e[4] then text = e[4](text) end
+        if kind == "button" then
+            if obj.label:GetText() == e[5] then obj:SetLabel(text); e[5] = obj.label:GetText() end
+        elseif kind == "nav" then
+            obj:SetLabel(obj.key, obj.count)
+        elseif obj:GetText() == e[5] then
+            obj:SetText(text)
+            e[5] = text
+        end
+    end
+end
+
+-- Le nombre décide du singulier : en français 0 et 1 (« 0 objet »), en anglais 1 seulement (« 0 items »).
+function W.One(n) if ns.Lang() == "en" then return n == 1 end return n <= 1 end
+-- « 3 objets » : le nombre groupé, puis le mot dans la langue choisie (deux clés, le singulier et le pluriel)
+function W.Plural(n, one, many) return W.Group(n) .. " " .. Tr(W.One(n) and one or many) end
+
+-- ---------------------------------------------------------------------------
 -- Infobulle
 -- ---------------------------------------------------------------------------
 function W.Tip(owner, lines, anchor)
@@ -142,8 +191,8 @@ function W.Tip(owner, lines, anchor)
     if type(lines) == "function" then
         lines(GameTooltip)
     else
-        GameTooltip:SetText(lines[1], 1, 1, 1)
-        for i = 2, #lines do GameTooltip:AddLine(lines[i], 0.80, 0.82, 0.86, true) end
+        GameTooltip:SetText(TrQuiet(lines[1]), 1, 1, 1)
+        for i = 2, #lines do GameTooltip:AddLine(TrQuiet(lines[i]), 0.80, 0.82, 0.86, true) end
     end
     GameTooltip:Show()
 end
@@ -156,7 +205,8 @@ end
 -- Boutons
 -- ---------------------------------------------------------------------------
 -- opts : w, h, font, color, bg (couleur du fond, false = aucun), pad, tip, red (le bouton rouge du
--- thème Doré), chevron ("down" après le texte, "left" avant lui ; thème Doré)
+-- thème Doré), chevron ("down" après le texte, "left" avant lui ; thème Doré), ctx (le contexte de la
+-- traduction du texte, ns.Tr)
 -- Dans le thème Doré, un bouton avec fond est sombre et bordé, son bord doré au survol.
 function W.Button(parent, label, onClick, opts)
     opts = opts or {}
@@ -175,8 +225,13 @@ function W.Button(parent, label, onClick, opts)
         b.edge = W.Border(b, W.RED_EDGE)
         b.outer = ns.T.Ring(b, { 0, 0, 0, 1 }, 1)
     elseif opts.bg ~= false then
-        b.bg = W.Rect(b, opts.bg or C.btn)
+        local gold = opts.red
+        b.bg = W.Rect(b, opts.bg or (gold and { C.accent[1], C.accent[2], C.accent[3], 0.14 }) or C.btn)
         b.bg:SetAllPoints()
+        b.rest = gold and { C.accent[1], C.accent[2], C.accent[3], 0.55 } or C.btnEdge
+        b.hot = gold and { C.accent[1], C.accent[2], C.accent[3], 0.85 } or C.btnEdgeHot
+        b.edge = W.Border(b, b.rest)
+        if gold and not opts.color then opts.color = C.accent end
     end
     b.hl = W.Rect(b, C.hover, "ARTWORK")
     b.hl:SetAllPoints()
@@ -189,13 +244,13 @@ function W.Button(parent, label, onClick, opts)
     b:SetScript("OnEnter", function(self)
         if self.style == "dark" then self.edge:SetColor(W.DARK_EDGE_HOT)
         elseif self.style == "red" then ns.T.Shade(self.bg, W.RED_HOT_TOP, W.RED_HOT_BOTTOM)
-        else self.hl:Show() end
+        else self.hl:Show(); if self.rest then self.edge:SetColor(self.hot) end end
         if self.tip then W.Tip(self, self.tip, "ANCHOR_BOTTOM") end
     end)
     b:SetScript("OnLeave", function(self)
         if self.style == "dark" then self.edge:SetColor(self.on and ns.T.FRAME_GOLD or W.DARK_EDGE)
         elseif self.style == "red" then ns.T.Shade(self.bg, W.RED_TOP, W.RED_BOTTOM)
-        else self.hl:Hide() end
+        else self.hl:Hide(); if self.rest then self.edge:SetColor(self.rest) end end
         W.Untip(self)
     end)
     b:SetScript("OnClick", function(self, button) if onClick then onClick(self, button) end end)
@@ -203,8 +258,9 @@ function W.Button(parent, label, onClick, opts)
         self.label:SetText(text)
         if not self.fixed then self:SetWidth(math.floor((self.label:GetStringWidth() or 40) + self.pad)) end
     end
-    b:SetLabel(label or "")
+    b:SetLabel(label and Tr(label, opts.ctx) or "")
     if opts.w then b:SetWidth(opts.w) end
+    if label and label ~= "" then Remember(b, label, opts.ctx) end
     return b
 end
 
@@ -218,8 +274,11 @@ function W.Choice(parent, label, onClick, opts)
             self.edge:SetColor(on and ns.T.FRAME_GOLD or W.DARK_EDGE)
             W.Color(self.label, on and W.GOLD or W.DARK_TEXT)
         else
-            W.Paint(self.bg, on and { C.accent[1], C.accent[2], C.accent[3], 0.16 } or C.btn)
+            W.Paint(self.bg, on and { C.accent[1], C.accent[2], C.accent[3], 0.14 } or C.btn)
             W.Color(self.label, on and C.accent or C.text)
+            self.rest = on and { C.accent[1], C.accent[2], C.accent[3], 0.55 } or C.btnEdge
+            self.hot = on and { C.accent[1], C.accent[2], C.accent[3], 0.85 } or C.btnEdgeHot
+            self.edge:SetColor(self.rest)
         end
     end
     b:SetOn(false)
@@ -227,17 +286,22 @@ function W.Choice(parent, label, onClick, opts)
 end
 
 -- pastille de filtre : active = fond doré léger et texte doré
-function W.Chip(parent, label, onClick)
-    local b = W.Button(parent, label, onClick, { h = 22, font = F.small, color = C.muted, pad = 18 })
+-- ctx : le contexte de la traduction du texte (ns.Tr)
+function W.Chip(parent, label, onClick, ctx)
+    local b = W.Button(parent, label, onClick, { h = 22, font = F.small, color = C.muted, pad = 18, ctx = ctx })
     function b:SetActive(on)
         self.active = on
         if on then
-            W.Paint(self.bg, { C.accent[1], C.accent[2], C.accent[3], 0.16 })
+            W.Paint(self.bg, { C.accent[1], C.accent[2], C.accent[3], 0.14 })
             W.Color(self.label, C.accent)
+            self.rest = { C.accent[1], C.accent[2], C.accent[3], 0.55 }
+            self.hot = { C.accent[1], C.accent[2], C.accent[3], 0.85 }
         else
             W.Paint(self.bg, C.btn)
             W.Color(self.label, C.muted)
+            self.rest, self.hot = C.btnEdge, C.btnEdgeHot
         end
+        if self.edge and not self.style then self.edge:SetColor(self.rest) end
     end
     b:SetActive(false)
     return b
@@ -257,8 +321,9 @@ function W.NavTab(parent, label, onClick, red)
     b.line:Hide()
     b.badge = CreateFrame("Frame", nil, b)
     b.badge:SetSize(18, 15)
-    b.badge.bg = W.Rect(b.badge, { C.red[1], C.red[2], C.red[3], 0.22 })
+    b.badge.bg = W.Rect(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 })
     b.badge.bg:SetAllPoints()
+    b.badge.edge = W.Border(b.badge, { C.red[1], C.red[2], C.red[3], 0.45 })
     b.badge.text = W.Text(b.badge, F.tiny, C.red, "CENTER")
     b.badge.text:SetPoint("CENTER", 0, 0)
     b.badge:SetPoint("LEFT", b.label, "RIGHT", 6, 0)
@@ -271,20 +336,25 @@ function W.NavTab(parent, label, onClick, red)
         W.Color(self.label, on and self.ink.on or self.ink.off)
         if on then self.line:Show() else self.line:Hide() end
     end
+    -- text : la clé du nom de l'onglet (traduite ici, et relue au changement de langue)
     function b:SetLabel(text, count)
-        self.label:SetText(text)
+        self.key, self.count = text, count
+        self.label:SetText(Tr(text))
         local w = (self.label:GetStringWidth() or 60) + 28
         if count and count > 0 then
             self.badge.text:SetText(count)
             self.badge:SetWidth(math.max(18, (self.badge.text:GetStringWidth() or 8) + 10))
             self.badge:Show()
             w = w + self.badge:GetWidth() + 6
+            self.label:SetPoint("CENTER", -math.floor((self.badge:GetWidth() + 6) / 2), 0)
         else
             self.badge:Hide()
+            self.label:SetPoint("CENTER", 0, 0)
         end
         self:SetWidth(math.floor(w))
     end
     b:SetLabel(label)
+    fixed[#fixed + 1] = { b, label, nil, nil, nil, "nav" }
     return b
 end
 
@@ -314,7 +384,7 @@ function W.Search(parent, placeholder, onChange, onEnter)
 
     local ph = W.Text(box, F.body, C.faint)
     ph:SetPoint("LEFT", eb, "LEFT", 0, 0)
-    ph:SetText(placeholder or "")
+    W.Label(ph, placeholder or "")
 
     local clear = W.Button(box, "×", function()
         eb:SetText("")
@@ -538,9 +608,13 @@ local GOLD   = "|TInterface\\MoneyFrame\\UI-GoldIcon:0:0:2:0|t"
 local SILVER = "|TInterface\\MoneyFrame\\UI-SilverIcon:0:0:2:0|t"
 local COPPER = "|TInterface\\MoneyFrame\\UI-CopperIcon:0:0:2:0|t"
 
--- 1234567 -> "1 234 567"
+-- 1234567 -> "1 234 567" (en anglais "1,234,567")
 function W.Group(n)
     local s = tostring(math.floor(n))
+    if ns.Lang() == "en" then
+        local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+        return (out:gsub("^,", ""):gsub("^%-,", "-"))
+    end
     local out = s:reverse():gsub("(%d%d%d)", "%1 "):reverse()
     return (out:gsub("^ ", ""))
 end
@@ -566,27 +640,65 @@ function W.Money(c, compact)
     return (neg and "-" or "") .. out
 end
 
+-- Les dates : W.Date prend le même format que date() ; en anglais, les formats de l'addon sont dits à
+-- l'anglaise (« Dec 8 », « Dec 8, 2026 at 10:41 PM »), l'heure sur 24 h si le jeu l'est (son horloge).
+local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+local function Clock(t, hourOnly)
+    local d = date("*t", t)
+    if GetCVarBool and GetCVarBool("timeMgrUseMilitaryTime") then
+        return hourOnly and string.format("%02d:00", d.hour) or string.format("%02d:%02d", d.hour, d.min)
+    end
+    local h = d.hour % 12
+    if h == 0 then h = 12 end
+    local half = (d.hour < 12) and "AM" or "PM"
+    return hourOnly and (h .. " " .. half) or string.format("%d:%02d %s", h, d.min, half)
+end
+-- year : true toujours, "auto" seulement si ce n'est pas l'année en cours
+local function Day(t, year)
+    local d = date("*t", t)
+    local s = MONTHS[d.month] .. " " .. d.day
+    if year == true or (year == "auto" and d.year ~= date("*t", GetServerTime()).year) then s = s .. ", " .. d.year end
+    return s
+end
+local EN_DATE = {
+    ["%d/%m"]              = function(t) return Day(t) end,
+    ["%d/%m/%y"]           = function(t) return Day(t, "auto") end,
+    ["%d/%m/%Y"]           = function(t) return Day(t, true) end,
+    ["%H:%M"]              = function(t) return Clock(t) end,
+    ["%d/%m %H:%M"]        = function(t) return Day(t) .. ", " .. Clock(t) end,
+    ["%d/%m à %H h %M"]    = function(t) return Day(t) .. " at " .. Clock(t) end,
+    ["%d/%m/%Y à %H h %M"] = function(t) return Day(t, true) .. " at " .. Clock(t) end,
+}
+function W.Date(fmt, t)
+    if ns.Lang() == "en" then
+        local f = EN_DATE[fmt]
+        if f then return f(t or GetServerTime()) end
+    end
+    return date(fmt, t)
+end
+
 -- heures du journal : arrondies à l'heure par Blizzard
 function W.Ago(t, now)
     local d = (now or GetServerTime()) - t
-    if d < 3600 then return "moins d'1 h" end
-    if d < 86400 then return "il y a " .. math.floor(d / 3600) .. " h" end
+    if d < 3600 then return Tr("moins d'1 h") end
+    if d < 86400 then return Tf("il y a %d h", math.floor(d / 3600)) end
     local days = math.floor(d / 86400)
-    if days == 1 then return "hier" end
-    if days < 30 then return "il y a " .. days .. " j" end
-    return date("%d/%m/%y", t)
+    if days == 1 then return Tr("hier") end
+    if days < 30 then return Tf("il y a %d j", days) end
+    return W.Date("%d/%m/%y", t)
 end
 
 -- heures exactes (dernière lecture)
 function W.AgoExact(t, now)
     local d = (now or GetServerTime()) - t
-    if d < 60 then return "à l'instant" end
-    if d < 3600 then return "il y a " .. math.floor(d / 60) .. " min" end
-    if d < 86400 then return "il y a " .. math.floor(d / 3600) .. " h" end
-    return "le " .. date("%d/%m", t)
+    if d < 60 then return Tr("à l'instant") end
+    if d < 3600 then return Tf("il y a %d min", math.floor(d / 60)) end
+    if d < 86400 then return Tf("il y a %d h", math.floor(d / 3600)) end
+    return Tf("le %s", W.Date("%d/%m", t))
 end
 
 function W.When(t)
+    if ns.Lang() == "en" then return Day(t, true) .. ", around " .. Clock(t, true) end
     return date("%d/%m/%Y", t) .. " vers " .. date("%H", t) .. " h"
 end
 
@@ -616,3 +728,20 @@ function W.Fold(s)
     foldCache[s] = f
     return f
 end
+
+-- Au changement de langue : le menu ouvert se ferme, l'infobulle se cache, les textes fixes sont relus.
+ns.OnLang(function()
+    W.CloseMenu()
+    if GameTooltip and GameTooltip:IsShown() then GameTooltip:Hide() end
+    W.Relabel()
+end)
+
+ns.AddEN({
+    ["moins d'1 h"] = "under 1h ago",
+    ["il y a %d h"] = "%dh ago",
+    ["hier"] = "yesterday",
+    ["il y a %d j"] = "%dd ago",
+    ["à l'instant"] = "just now",
+    ["il y a %d min"] = "%d min ago",
+    ["le %s"] = "on %s",
+})

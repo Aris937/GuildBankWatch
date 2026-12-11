@@ -15,6 +15,7 @@
 local ADDON, ns = ...
 local GBW, W, T, UI = ns.GBW, ns.W, ns.T, ns.UI
 local C, F = W.C, W.F
+local Tr, Tf = ns.Tr, ns.Tf
 local St = { sel = nil, mode = "classes", sort = "last", desc = false, ver = 0 }
 ns.St = St
 UI.V.stats = St
@@ -24,19 +25,34 @@ St.REFRESH = 30           -- la liste de guilde redemandée toutes les 30 s tant
 St.OPEN_T = 0.7           -- l'ouverture : les chiffres comptent pendant 0,7 s
 St.FADE_T = 0.2           -- la liste qui réapparaît après un changement de filtre
 
--- les cartes de l'activité
+-- les cartes de l'activité. Leurs textes sont des clés, traduites au moment de les montrer ; ses joueurs
+-- se disent en phrases entières (2.13.0) : none, aucun ; one, un seul ; some, plusieurs (leur nombre en %s) ;
+-- all, tous ceux de la carte (« Les 12 joueurs en ligne »)
 St.GROUPS = {
-    { key = "online", title = "En ligne", dot = true,
-        help = "Les membres connectés en ce moment.", line = "en ligne", one = "en ligne" },
-    { key = "h8", title = "Actifs sur 8 h", hours = 8,
-        help = "Les membres en ligne ou connectés ces 8 dernières heures.", line = "connectés ces 8 dernières heures", one = "connecté ces 8 dernières heures" },
-    { key = "h24", title = "Actifs sur 24 h", hours = 24,
-        help = "Les membres en ligne ou connectés ces 24 dernières heures.", line = "connectés ces 24 dernières heures", one = "connecté ces 24 dernières heures" },
-    { key = "d7", title = "Actifs sur 7 jours", hours = 168,
-        help = "Les membres en ligne ou connectés ces 7 derniers jours.", line = "connectés ces 7 derniers jours", one = "connecté ces 7 derniers jours" },
+    { key = "online", title = "En ligne", dot = true, help = "Les membres connectés en ce moment.",
+        none = "aucun joueur en ligne", one = "1 joueur en ligne", some = "%s joueurs en ligne",
+        all = "Les %s joueurs en ligne" },
+    { key = "h8", title = "Actifs sur 8 h", hours = 8, help = "Les membres en ligne ou connectés ces 8 dernières heures.",
+        none = "aucun joueur connecté ces 8 dernières heures", one = "1 joueur connecté ces 8 dernières heures",
+        some = "%s joueurs connectés ces 8 dernières heures", all = "Les %s joueurs connectés ces 8 dernières heures" },
+    { key = "h24", title = "Actifs sur 24 h", hours = 24, help = "Les membres en ligne ou connectés ces 24 dernières heures.",
+        none = "aucun joueur connecté ces 24 dernières heures", one = "1 joueur connecté ces 24 dernières heures",
+        some = "%s joueurs connectés ces 24 dernières heures", all = "Les %s joueurs connectés ces 24 dernières heures" },
+    { key = "d7", title = "Actifs sur 7 jours", hours = 168, help = "Les membres en ligne ou connectés ces 7 derniers jours.",
+        none = "aucun joueur connecté ces 7 derniers jours", one = "1 joueur connecté ces 7 derniers jours",
+        some = "%s joueurs connectés ces 7 derniers jours", all = "Les %s joueurs connectés ces 7 derniers jours" },
     { key = "idle", title = "Inactifs depuis 30 j", idle = true,
-        help = "Les membres qui ne se sont pas connectés depuis 30 jours ou plus.", line = "absents depuis 30 jours ou plus", one = "absent depuis 30 jours ou plus" },
+        help = "Les membres qui ne se sont pas connectés depuis 30 jours ou plus.",
+        none = "aucun joueur absent depuis 30 jours ou plus", one = "1 joueur absent depuis 30 jours ou plus",
+        some = "%s joueurs absents depuis 30 jours ou plus", all = "Les %s joueurs absents depuis 30 jours ou plus" },
 }
+
+-- les joueurs de la carte g (ou de toute la guilde, sans carte), n en nombre : « 12 joueurs en ligne »
+function St.Count(g, n)
+    if n == 0 then return Tr(g and g.none or "aucun joueur") end
+    if n == 1 then return Tr(g and g.one or "1 joueur") end
+    return Tf(g and g.some or "%s joueurs", W.Group(n))
+end
 
 -- (les noms de WoW Forever sont « Prénom Nom » : la colonne des joueurs garde la place ; celle de la
 -- connexion, « il y a moins d'1 h » au plus, a un titre court)
@@ -103,34 +119,41 @@ end
 
 -- « il y a 3 h » ; vide quand le jeu ne la donne pas
 function St.Ago(p)
-    if p.on then return "en ligne" end
+    if p.on then return Tr("en ligne") end
     local h = p.h
     if not h then return "" end
-    if h < 1 then return "il y a moins d'1 h" end
-    if h < 24 then return "il y a " .. math.floor(h) .. " h" end
-    if h < 48 then return "hier" end
+    if h < 1 then return Tr("il y a moins d'1 h") end
+    if h < 24 then return Tf("il y a %d h", math.floor(h)) end
+    if h < 48 then return Tr("hier") end
     local d = math.floor(h / 24)
-    if d < 30 then return "il y a " .. d .. " j" end
+    if d < 30 then return Tf("il y a %d j", d) end
     local m = math.floor(d / 30.44)
-    if m < 12 then return "il y a " .. math.max(1, m) .. " mois" end
+    if m < 12 then return Tf("il y a %d mois", math.max(1, m)) end
     local y = math.floor(m / 12)
-    return "il y a " .. y .. (y > 1 and " ans" or " an")
+    return Tf(y > 1 and "il y a %d ans" or "il y a %d an", y)
 end
 
+-- « 12,5 % » ; en anglais « 12.5% »
 function St.Pct(v)
-    if v <= 0 then return "0 %" end
-    if v >= 99.95 then return "100 %" end
-    return (string.format("%.1f", v):gsub("%.", ",")) .. " %"
+    local s
+    if v <= 0 then s = "0"
+    elseif v >= 99.95 then s = "100"
+    else s = string.format("%.1f", v) end
+    if ns.Lang() == "en" then return s .. "%" end
+    return (s:gsub("%.", ",")) .. " %"
 end
 
--- les tranches de niveaux, du plus haut au plus bas : le niveau max seul, puis par dizaines
+-- les tranches de niveaux, du plus haut au plus bas : le niveau max seul, puis par dizaines (« 50 à 59 »,
+-- en anglais « 50-59 ») ; slot : la tranche, dans toutes les langues
 function St.Levels(max)
     local out = {}
     if max <= 0 then return out end
-    out[1] = { label = tostring(max), lo = max, hi = max }
+    out[1] = { label = tostring(max), lo = max, hi = max, slot = max .. ":" .. max }
     for d = math.floor((max - 1) / 10), 0, -1 do
         local lo, hi = math.max(1, d * 10), math.min(d * 10 + 9, max - 1)
-        if hi >= lo then out[#out + 1] = { label = (lo == hi) and tostring(lo) or (lo .. " à " .. hi), lo = lo, hi = hi } end
+        if hi >= lo then
+            out[#out + 1] = { label = (lo == hi) and tostring(lo) or Tf("%d à %d", lo, hi), lo = lo, hi = hi, slot = lo .. ":" .. hi }
+        end
     end
     return out
 end
@@ -174,7 +197,7 @@ function St.Split(set, mode, max)
         for _, b in ipairs(St.Levels(max)) do
             local n = 0
             for _, p in ipairs(set) do if p.lvl >= b.lo and p.lvl <= b.hi then n = n + 1 end end
-            items[#items + 1] = { label = b.label, n = n, id = b.lo, lo = b.lo, hi = b.hi }
+            items[#items + 1] = { label = b.label, n = n, id = b.lo, lo = b.lo, hi = b.hi, slot = b.slot }
         end
     end
     return items
@@ -192,14 +215,12 @@ end
 function St.Sentence(part, group, n, top, max)
     local who = part.label
     if part.mode == "levels" then
-        who = (part.lo == part.hi) and ("Niveau " .. part.lo) or ("Niveaux " .. part.lo .. " à " .. part.hi)
+        who = (part.lo == part.hi) and Tf("Niveau %d", part.lo) or Tf("Niveaux %d à %d", part.lo, part.hi)
     end
-    local short
-    if n == 0 then short = who .. " : aucun joueur" .. (group and (" " .. group.one) or "")
-    elseif n == 1 then short = who .. " : 1 joueur" .. (group and (" " .. group.one) or "")
-    else short = who .. " : " .. W.Group(n) .. " joueurs" .. (group and (" " .. group.line) or "") end
+    local short = Tf("%s : %s", who, St.Count(group, n))
     if part.mode == "levels" or n == 0 or (max or 0) <= 0 then return short, short end
-    return short .. ", dont " .. (top > 0 and W.Group(top) or "aucun") .. " niveau " .. max, short
+    if top > 0 then return Tf("%s, dont %s niveau %d", short, W.Group(top), max), short end
+    return Tf("%s, dont aucun niveau %d", short, max), short
 end
 
 -- les couleurs de la répartition : la piste d'une barre telle qu'on la voit, la partie d'une barre qui
@@ -285,15 +306,15 @@ function St.Card(parent, i)
     hit:SetScript("OnEnter", function()
         if T.dore then c.edge:SetColor(T.FRAME_GOLD) else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
         W.Tip(hit, function(tt)
-            tt:SetText(g.title, 1, 1, 1)
-            tt:AddLine(g.help, 0.80, 0.82, 0.86, true)
+            tt:SetText(Tr(g.title), 1, 1, 1)
+            tt:AddLine(Tr(g.help), 0.80, 0.82, 0.86, true)
             if St.snap and St.snap.noLast and not g.dot then
-                tt:AddLine("Le jeu ne donne pas la dernière connexion des membres : ce chiffre n'est pas connu.", 1, 0.63, 0.25, true)
+                tt:AddLine(Tr("Le jeu ne donne pas la dernière connexion des membres : ce chiffre n'est pas connu."), 1, 0.63, 0.25, true)
                 return
             end
-            if not g.dot then tt:AddLine("Le jeu donne la dernière connexion à l'heure près.", 0.55, 0.58, 0.64, true) end
+            if not g.dot then tt:AddLine(Tr("Le jeu donne la dernière connexion à l'heure près."), 0.55, 0.58, 0.64, true) end
             tt:AddLine(" ")
-            tt:AddLine(St.sel == g.key and "Clic : revoir tous les membres." or "Clic : ne voir que ces joueurs.", 0.55, 0.58, 0.64)
+            tt:AddLine(Tr(St.sel == g.key and "Clic : revoir tous les membres." or "Clic : ne voir que ces joueurs."), 0.55, 0.58, 0.64)
         end, "ANCHOR_BOTTOM")
     end)
     hit:SetScript("OnLeave", function()
@@ -313,7 +334,7 @@ function St:PaintCard(c)
         W.Color(c.label, on and T.GOLD or T.GOLD_DIM)
     else
         W.Paint(c.bg, C.panel)
-        if on then for i = 1, 4 do c.edge[i]:Show() end else for i = 1, 4 do c.edge[i]:Hide() end end
+        c.edge:SetColor(on and { C.accent[1], C.accent[2], C.accent[3], 0.5 } or C.cardEdge)
         W.Color(c.label, on and C.accent or C.faint)
     end
 end
@@ -331,11 +352,11 @@ function St.Make(row)
         W.Tip(self, function(tt)
             local c = UI.ClassColor(p.file)
             tt:SetText(p.name, c[1], c[2], c[3])
-            tt:AddLine(p.class .. " niveau " .. p.lvl .. ", " .. p.rank, 0.8, 0.82, 0.86)
+            tt:AddLine(Tf("%s niveau %s, %s", p.class, p.lvl, p.rank), 0.8, 0.82, 0.86)
             local ago = St.Ago(p)
-            if ago ~= "" then tt:AddLine(p.on and "En ligne" or ("Dernière connexion " .. ago), 0.8, 0.82, 0.86) end
+            if ago ~= "" then tt:AddLine(p.on and Tr("En ligne") or Tf("Dernière connexion %s", ago), 0.8, 0.82, 0.86) end
             tt:AddLine(" ")
-            tt:AddLine("Clic : ouvrir la fiche.", 0.55, 0.58, 0.64)
+            tt:AddLine(Tr("Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
         end, "ANCHOR_CURSOR")
     end)
     row:SetScript("OnLeave", function(self) self.hl:Hide(); W.Untip(self) end)
@@ -420,15 +441,20 @@ function St.Bar(host)
         W.Tip(self, function(tt)
             local it = self.item
             tt:SetText(it.label, (it.color or C.text)[1], (it.color or C.text)[2], (it.color or C.text)[3])
-            tt:AddLine(W.Group(it.n) .. (it.n <= 1 and " joueur sur " or " joueurs sur ") .. W.Group(St.setN or 0)
-                .. " (" .. St.Pct(St.setN and St.setN > 0 and it.n / St.setN * 100 or 0) .. ")", 0.8, 0.82, 0.86)
+            -- (« 6 joueurs sur 60 » ; en anglais « 6 of 60 players » : le mot s'accorde avec le total)
+            local setN = St.setN or 0
+            local one = W.One(ns.Lang() == "en" and setN or it.n)
+            tt:AddLine(Tf(one and "%s joueur sur %s" or "%s joueurs sur %s", W.Group(it.n), W.Group(setN))
+                .. " (" .. St.Pct(setN > 0 and it.n / setN * 100 or 0) .. ")", 0.8, 0.82, 0.86)
             if self.two and it.n > 0 and St.snap and St.snap.max > 0 then
                 local g = St.Gold()
-                tt:AddLine("dont " .. ((it.top or 0) > 0 and W.Group(it.top) or "aucun") .. " niveau " .. St.snap.max, g[1], g[2], g[3])
+                local line = (it.top or 0) > 0 and Tf("dont %s niveau %d", W.Group(it.top), St.snap.max)
+                    or Tf("dont aucun niveau %d", St.snap.max)
+                tt:AddLine(line, g[1], g[2], g[3])
             end
             if it.n > 0 or self.picked then
                 tt:AddLine(" ")
-                tt:AddLine(self.picked and "Clic : retirer ce filtre." or "Clic : ne voir que ces joueurs.", 0.55, 0.58, 0.64)
+                tt:AddLine(Tr(self.picked and "Clic : retirer ce filtre." or "Clic : ne voir que ces joueurs."), 0.55, 0.58, 0.64)
             end
         end, "ANCHOR_LEFT")
     end)
@@ -469,7 +495,7 @@ function St:Build(parent)
     self.all:SetPoint("LEFT", self.summary, "RIGHT", 12, 0)
     self.hint = W.Text(root, F.small, C.faint)
     self.hint:SetPoint("LEFT", self.summary, "RIGHT", 12, 0)
-    self.hint:SetText("clic sur une case ou sur une barre pour ne voir que ces joueurs")
+    W.Label(self.hint, "clic sur une case ou sur une barre pour ne voir que ces joueurs")
 
     -- la liste des joueurs
     local top = T.dore and -(T.TOOLS_H + cardH + 8) or (line - 17)
@@ -514,6 +540,7 @@ function St:Build(parent)
         panel = CreateFrame("Frame", nil, root)
         panel.bg = W.Rect(panel, C.panel)
         panel.bg:SetAllPoints()
+        panel.edge = W.Border(panel, C.cardEdge)
         panel:SetPoint("TOPRIGHT", -PAD, top)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 8)
     end
@@ -534,7 +561,7 @@ function St:Build(parent)
     self.barsHost:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -12, 8)
     -- les titres des deux colonnes de nombres, au-dessus d'elles
     self.colN = W.Text(panel, F.small, C.muted, "RIGHT")
-    self.colN:SetText("Joueurs")
+    W.Label(self.colN, "Joueurs")
     self.colTop = W.Text(panel, F.small, St.Gold(), "RIGHT")
     self.colTop:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", 0, 6)
     self.panelEmpty = W.Text(panel, F.small, T.EMPTY, "CENTER")
@@ -660,7 +687,7 @@ end
 
 function St:Fresh()
     if not self.snap then return nil end
-    return "Liste de guilde lue " .. W.AgoExact(self.snap.at, UI.now)
+    return Tf("Liste de guilde lue %s", W.AgoExact(self.snap.at, UI.now))
 end
 
 function St:Layout()
@@ -824,7 +851,7 @@ function St:Refresh(guild)
         self.hint:Hide(); self.all:Hide()
         self.colN:Hide(); self.colTop:Hide()
         self.list:SetData({})
-        self.empty:SetText("Tu n'es pas dans une guilde.")
+        self.empty:SetText(Tr("Tu n'es pas dans une guilde."))
         self.empty:Show()
         for _, b in ipairs(self.bars) do b:Hide(); b.item = nil end
         return
@@ -847,20 +874,21 @@ function St:Refresh(guild)
         local c = self.cards[i]
         c:Show()
         if g.key == self.sel then group = g end
-        c.label:SetText(T.dore and g.title or W.Upper(g.title))
+        local title = Tr(g.title)
+        c.label:SetText(T.dore and title or W.Upper(title))
         local unknown = snap.noLast and not g.dot
         local n = 0
         if not unknown then for _, p in ipairs(all) do if St.In(g, p) then n = n + 1 end end end
         c.n = (not unknown and N > 0) and n or nil
         if N == 0 then
             c.value:SetText("?")
-            c.sub:SetText("liste pas encore reçue")
+            c.sub:SetText(Tr("liste pas encore reçue"))
         elseif unknown then
             c.value:SetText("?")
-            c.sub:SetText("pas donné par le jeu")
+            c.sub:SetText(Tr("pas donné par le jeu"))
         else
             if not self.openAt then c.value:SetText(W.Group(n)) end
-            c.sub:SetText((N > 0 and math.floor(n / N * 100 + 0.5) or 0) .. " % des membres")
+            c.sub:SetText(Tf("%d %% des membres", N > 0 and math.floor(n / N * 100 + 0.5) or 0))
         end
         self:PaintCard(c)
     end
@@ -884,13 +912,14 @@ function St:Refresh(guild)
         self.sumLong, self.sumShort = St.Sentence(part, group, #shown, top, snap.max)
         self.all:Show(); self.hint:Hide()
     elseif group then
-        if n == 0 then self.sumLong = "Aucun joueur " .. group.one
-        elseif n == 1 then self.sumLong = "1 joueur " .. group.one
-        else self.sumLong = "Les " .. W.Group(n) .. " joueurs " .. group.line end
+        -- (« Aucun joueur en ligne » : la phrase de la carte, sa première lettre en majuscule)
+        if n == 0 then self.sumLong = (St.Count(group, 0):gsub("^%l", string.upper))
+        elseif n == 1 then self.sumLong = St.Count(group, 1)
+        else self.sumLong = Tf(group.all, W.Group(n)) end
         self.sumShort = self.sumLong
         self.all:Show(); self.hint:Hide()
     else
-        self.sumLong = N > 0 and ("Les " .. W.Group(N) .. " membres de la guilde") or "La liste de guilde n'est pas encore arrivée"
+        self.sumLong = N > 0 and Tf("Les %s membres de la guilde", W.Group(N)) or Tr("La liste de guilde n'est pas encore arrivée")
         self.sumShort = self.sumLong
         self.all:Hide()
         if N > 0 then self.hint:Show() else self.hint:Hide() end
@@ -920,7 +949,7 @@ function St:Refresh(guild)
     self.list:SetData(rows, view == self.listView)
     self.listView = view
     if #rows == 0 then
-        self.empty:SetText(q ~= "" and "Aucun joueur ne correspond à la recherche." or (N > 0 and "Aucun joueur ici." or ""))
+        self.empty:SetText(q ~= "" and Tr("Aucun joueur ne correspond à la recherche.") or (N > 0 and Tr("Aucun joueur ici.") or ""))
         self.empty:Show()
     else
         self.empty:Hide()
@@ -952,7 +981,7 @@ function St:Refresh(guild)
     self.colN:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", -(two and (St.TOP_W + St.COL_GAP) or 0), 6)
     if #items > 0 then self.colN:Show() else self.colN:Hide() end
     if two and #items > 0 then
-        self.colTop:SetText("Niveau " .. snap.max)
+        self.colTop:SetText(Tf("Niveau %d", snap.max))
         self.colTop:Show()
     else
         self.colTop:Hide()
@@ -967,7 +996,8 @@ function St:Refresh(guild)
     -- une barre garde sa place d'avant quand on change de carte : elle y glisse (les valeurs d'avant
     -- copiées d'abord : chaque barre est réutilisée par un autre nom)
     local before = {}
-    for _, b in ipairs(self.bars) do if b.item then before[b.item.label] = { cur = b.cur, y = b.y } end end
+    -- (une tranche de niveaux par ses bornes, pas par son nom : une barre garde sa place quand la langue change)
+    for _, b in ipairs(self.bars) do if b.item then before[b.item.slot or b.item.label] = { cur = b.cur, y = b.y } end end
     for i, it in ipairs(items) do
         local b = self.bars[i]
         b.label:SetWidth(0)
@@ -981,7 +1011,7 @@ function St:Refresh(guild)
     self.grow = false
     for i, it in ipairs(items) do
         local b = self.bars[i]
-        local old = before[it.label]
+        local old = before[it.slot or it.label]
         local cur, y = 0, (i - 1) * self.rowH
         if not grow and old then cur, y = old.cur, old.y end
         b.item = it
@@ -1016,7 +1046,7 @@ function St:Refresh(guild)
     end
     for i = #items + 1, #self.bars do self.bars[i]:Hide(); self.bars[i].item = nil; self.bars[i].picked = false end
     if #items == 0 then
-        self.panelEmpty:SetText(N > 0 and "Personne ici." or "")
+        self.panelEmpty:SetText(N > 0 and Tr("Personne ici.") or "")
         self.panelEmpty:Show()
     else
         self.panelEmpty:Hide()
@@ -1024,3 +1054,98 @@ function St:Refresh(guild)
     self:PlaceBars(false)
     self:Animate()
 end
+
+-- La langue change (2.13.0) : les cartes, la phrase, la liste et la répartition sont refaites au
+-- rafraîchissement qui suit (leurs textes, leurs nombres groupés, les tranches de niveaux) ; la barre
+-- choisie reprend le nom de sa tranche dans la nouvelle langue
+ns.OnLang(function() St.key, St.partVer = nil, nil end)
+
+ns.AddEN({
+    -- les cartes
+    ["En ligne"] = "Online",
+    ["Les membres connectés en ce moment."] = "Members online right now.",
+    ["aucun joueur en ligne"] = "no players online",
+    ["1 joueur en ligne"] = "1 player online",
+    ["%s joueurs en ligne"] = "%s players online",
+    ["Les %s joueurs en ligne"] = "The %s players online",
+    ["Actifs sur 8 h"] = "Active in last 8h",
+    ["Les membres en ligne ou connectés ces 8 dernières heures."] = "Members online now or in the last 8 hours.",
+    ["aucun joueur connecté ces 8 dernières heures"] = "no players active in the last 8 hours",
+    ["1 joueur connecté ces 8 dernières heures"] = "1 player active in the last 8 hours",
+    ["%s joueurs connectés ces 8 dernières heures"] = "%s players active in the last 8 hours",
+    ["Les %s joueurs connectés ces 8 dernières heures"] = "The %s players active in the last 8 hours",
+    ["Actifs sur 24 h"] = "Active in last 24h",
+    ["Les membres en ligne ou connectés ces 24 dernières heures."] = "Members online now or in the last 24 hours.",
+    ["aucun joueur connecté ces 24 dernières heures"] = "no players active in the last 24 hours",
+    ["1 joueur connecté ces 24 dernières heures"] = "1 player active in the last 24 hours",
+    ["%s joueurs connectés ces 24 dernières heures"] = "%s players active in the last 24 hours",
+    ["Les %s joueurs connectés ces 24 dernières heures"] = "The %s players active in the last 24 hours",
+    ["Actifs sur 7 jours"] = "Active in last 7 days",
+    ["Les membres en ligne ou connectés ces 7 derniers jours."] = "Members online now or in the last 7 days.",
+    ["aucun joueur connecté ces 7 derniers jours"] = "no players active in the last 7 days",
+    ["1 joueur connecté ces 7 derniers jours"] = "1 player active in the last 7 days",
+    ["%s joueurs connectés ces 7 derniers jours"] = "%s players active in the last 7 days",
+    ["Les %s joueurs connectés ces 7 derniers jours"] = "The %s players active in the last 7 days",
+    ["Inactifs depuis 30 j"] = "Inactive 30+ days",
+    ["Les membres qui ne se sont pas connectés depuis 30 jours ou plus."] = "Members who haven't logged in for 30 days or more.",
+    ["aucun joueur absent depuis 30 jours ou plus"] = "no players away for 30 days or more",
+    ["1 joueur absent depuis 30 jours ou plus"] = "1 player away for 30 days or more",
+    ["%s joueurs absents depuis 30 jours ou plus"] = "%s players away for 30 days or more",
+    ["Les %s joueurs absents depuis 30 jours ou plus"] = "The %s players away for 30 days or more",
+    ["aucun joueur"] = "no players",
+    ["1 joueur"] = "1 player",
+    ["%s joueurs"] = "%s players",
+    ["Le jeu ne donne pas la dernière connexion des membres : ce chiffre n'est pas connu."] = "The game doesn't give members' last online time, so this number isn't known.",
+    ["Le jeu donne la dernière connexion à l'heure près."] = "The game gives the last online time to the nearest hour.",
+    ["Clic : revoir tous les membres."] = "Click to show all members again.",
+    ["Clic : ne voir que ces joueurs."] = "Click to show only these players.",
+    ["liste pas encore reçue"] = "roster not received yet",
+    ["pas donné par le jeu"] = "not given by the game",
+    ["%d %% des membres"] = "%d%% of members",
+    -- les colonnes de la liste
+    ["Joueur"] = "Player",
+    ["Rang"] = "Rank",
+    ["Niveau"] = "Level",
+    ["Connexion"] = "Last online",
+    ["Dernière connexion"] = "Last online",
+    ["Donnée par le jeu à l'heure près."] = "Given by the game to the nearest hour.",
+    -- la dernière connexion (comme W.Ago)
+    ["en ligne"] = "online",
+    ["il y a moins d'1 h"] = "under 1h ago",
+    ["il y a %d h"] = "%dh ago",
+    ["hier"] = "yesterday",
+    ["il y a %d j"] = "%dd ago",
+    ["il y a %d mois"] = "%dmo ago",
+    ["il y a %d an"] = "%dy ago",
+    ["il y a %d ans"] = "%dy ago",
+    -- les tranches de niveaux et la phrase d'une barre choisie
+    ["%d à %d"] = "%d-%d",
+    ["Niveau %d"] = "Level %d",
+    ["Niveaux %d à %d"] = "Levels %d-%d",
+    ["%s : %s"] = "%s: %s",
+    ["%s, dont %s niveau %d"] = "%s, %s at level %d",
+    ["%s, dont aucun niveau %d"] = "%s, none at level %d",
+    -- les bulles
+    ["%s niveau %s, %s"] = "%s, level %s, %s",
+    ["Dernière connexion %s"] = "Last online %s",
+    ["Clic : ouvrir la fiche."] = "Click to open the profile.",
+    ["%s joueur sur %s"] = "%s of %s player",
+    ["%s joueurs sur %s"] = "%s of %s players",
+    ["dont %s niveau %d"] = "%s at level %d",
+    ["dont aucun niveau %d"] = "none at level %d",
+    ["Clic : retirer ce filtre."] = "Click to remove this filter.",
+    -- l'écran
+    ["Tous les membres"] = "All members",
+    ["clic sur une case ou sur une barre pour ne voir que ces joueurs"] = "click a card or a bar to show only these players",
+    ["Classes"] = "Classes",
+    ["Rangs"] = "Ranks",
+    ["Niveaux"] = "Levels",
+    ["Joueurs"] = "Players",
+    ["Liste de guilde lue %s"] = "Guild roster read %s",
+    ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
+    ["Les %s membres de la guilde"] = "All %s guild members",
+    ["La liste de guilde n'est pas encore arrivée"] = "The guild roster hasn't arrived yet",
+    ["Aucun joueur ne correspond à la recherche."] = "No players match your search.",
+    ["Aucun joueur ici."] = "No players here.",
+    ["Personne ici."] = "Nobody here.",
+})

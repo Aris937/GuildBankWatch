@@ -21,9 +21,76 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.12.0"
+local VERSION = "2.13.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
+
+-- ---------------------------------------------------------------------------
+-- Langues (2.13.0)
+-- ---------------------------------------------------------------------------
+-- Chaque texte est écrit en français dans le code, et ce texte sert de clé : en anglais, Tr le
+-- cherche dans ns.EN, que chaque fichier remplit de ses propres textes, à sa fin (ns.AddEN). En
+-- français, Tr rend sa clé telle quelle : rien ne change. Un texte sans traduction reste en français.
+-- Un même texte qui se dit autrement selon l'endroit porte un contexte : Tr("Tout", "period") cherche
+-- d'abord ns.EN["period\1Tout"], puis ns.EN["Tout"].
+-- La langue est gardée dans la sauvegarde (settings.lang, posée par InitDB) ; la changer (ns.SetLang)
+-- relit aussitôt chaque texte de la fenêtre, sans recharger l'interface.
+-- (ns.OnMiss, ns.Audit et ns.OnClash ne sont posés que par le simulateur : ils relèvent un texte sans
+-- traduction, en anglais comme en français, et deux traductions différentes d'un même texte.)
+-- (dans un bloc : le fichier est à la limite de 200 variables locales de Lua ; ici, ns.Tr)
+do
+    local LANG = "fr"
+    local EN = {}
+    ns.EN = EN
+    local function Tr(s, ctx)
+        if type(s) ~= "string" then return s end
+        if LANG == "fr" then
+            if ns.Audit then ns.Audit(s, ctx) end
+            return s
+        end
+        local t = (ctx and EN[ctx .. "\1" .. s]) or EN[s]
+        if t then return t end
+        if ns.OnMiss then ns.OnMiss(s, ctx) end
+        return s
+    end
+    ns.Tr = Tr
+    -- un texte qui peut être une clé ou déjà un texte à montrer (une infobulle faite de l'un et de l'autre)
+    function ns.TrQuiet(s, ctx)
+        if LANG == "fr" or type(s) ~= "string" then return s end
+        return (ctx and EN[ctx .. "\1" .. s]) or EN[s] or s
+    end
+    -- Tr, puis string.format
+    function ns.Tf(s, ...) return string.format(Tr(s), ...) end
+    function ns.AddEN(t)
+        for k, v in pairs(t) do
+            if EN[k] ~= nil and EN[k] ~= v and ns.OnClash then ns.OnClash(k, EN[k], v) end
+            EN[k] = v
+        end
+    end
+    function ns.Lang() return LANG end
+    -- Ce qui doit être refait quand la langue change (ce qui garde un texte calculé d'avance) ; la fenêtre
+    -- est redessinée après tous, par ns.SetLang.
+    local langHooks = {}
+    function ns.OnLang(fn) langHooks[#langHooks + 1] = fn end
+    function ns.SetLang(lang)
+        if lang ~= "fr" and lang ~= "en" then return end
+        local db = GuildBankWatchDB
+        if db and db.settings then db.settings.lang = lang end
+        if lang == LANG then return end
+        LANG = lang
+        local function guarded(fn, ...)
+            local ok, err = pcall(fn, ...)
+            if not ok then local handler = geterrorhandler and geterrorhandler(); if handler then handler(err) end end
+        end
+        for _, fn in ipairs(langHooks) do guarded(fn, lang) end
+        local UI = ns.UI
+        if UI and UI.IsShown and UI:IsShown() then
+            guarded(function() UI:Layout(); UI:Refresh() end)
+        end
+    end
+    -- la langue de la sauvegarde, posée par InitDB avant que rien ne soit montré
+    function ns.InitLang(lang) LANG = lang end
+end
 
 local PREFIX        = "GBWatch3"
 local HPREFIX       = "GBWatchH"   -- l'historique envoyé à un joueur, en privé (History.lua)
@@ -75,6 +142,8 @@ GBW.TYPE_LABEL = {
     depositSummary = "Dépôt auto",
     gap            = "Trou possible",
 }
+-- le nom d'une action, dans la langue choisie
+function GBW.TypeLabel(t) return ns.Tr(GBW.TYPE_LABEL[t]) end
 
 local talking = false        -- une commande tapée par quelqu'un qui voit l'addon : elle lui répond jusqu'au bout
 local function Print(msg)
@@ -82,6 +151,13 @@ local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cffd9b35cGuild Bank Watch|r " .. tostring(msg))
 end
 GBW.Print = Print
+-- un nombre écrit dans la discussion : tel quel en français (comme avant la 2.13.0), groupé à
+-- l'anglaise en anglais (« 12,345 ») ; ns.W n'existe qu'une fois Widgets.lua chargé
+function GBW.Num(n)
+    local v = tonumber(n)
+    if v and v == math.floor(v) and ns.Lang() == "en" and ns.W then return ns.W.Group(v) end
+    return tostring(n)
+end
 
 -- ---------------------------------------------------------------------------
 -- Utilitaires
@@ -213,6 +289,19 @@ end
 -- démentait chez le membre qui l'avait envoyée.
 local UNKNOWN = "Inconnu"
 GBW.UNKNOWN = UNKNOWN
+-- Ce que l'addon garde en français dans la sauvegarde et dans ses signatures (le joueur que le jeu ne
+-- nommait pas encore, l'onglet sans nom, l'or), montré dans la langue choisie
+function GBW.WhoLabel(who)
+    if who == UNKNOWN then return ns.Tr(UNKNOWN) end
+    return who
+end
+function GBW.TabLabel(name)
+    if name == "Or" then return ns.Tr("Or") end
+    -- (seulement le nom que l'addon donne à un onglet sans nom, « Onglet 3 » : pas « Onglet 07 », choisi par la guilde)
+    local n = type(name) == "string" and name:match("^Onglet ([1-9]%d*)$")
+    if n then return ns.Tf("Onglet %d", tonumber(n)) end
+    return name
+end
 local NOITEM = "|?|"
 local function SameButWho(x, y)
     local a1, a3 = x:match("^([^|]*)|[^|]*|(.*)$")
@@ -532,11 +621,18 @@ end
 -- Base de données
 -- ---------------------------------------------------------------------------
 local function InitDB()
+    local fresh = GuildBankWatchDB == nil
     GuildBankWatchDB = GuildBankWatchDB or {}
     local db = GuildBankWatchDB
     db.guilds = db.guilds or {}
     db.settings = db.settings or {}
     local s = db.settings
+    -- La langue : une sauvegarde d'avant la 2.13.0 est celle de notre guilde, en français ; une
+    -- première installation prend la langue du jeu (le français pour un jeu en français, sinon l'anglais).
+    if s.lang ~= "fr" and s.lang ~= "en" then
+        s.lang = (fresh and not (GetLocale and GetLocale() == "frFR")) and "en" or "fr"
+    end
+    ns.InitLang(s.lang)
     if s.alertGold == nil then s.alertGold = 500 end
     if s.alertItemCount == nil then s.alertItemCount = 0 end
     if s.sync == nil then s.sync = true end
@@ -2527,11 +2623,14 @@ end
 
 -- ce que dit /gbw trust ou /gbw status
 local function TrustText(guild)
-    local text = "Rangs de confiance : 0 à " .. TrustRank(guild)
+    local r = TrustRank(guild)
     local l, s = guild and guild.trustLocal, guild and guild.trust
-    if l and (not s or l.t >= s.t) then return text .. ", sur ton PC seulement." end
-    if s then return text .. ", réglés pour la guilde par " .. GBW.Short(s.by or "?") .. " le " .. date("%d/%m", s.t) .. "." end
-    return text .. " (sans réglage : du chef aux officiers)."
+    if l and (not s or l.t >= s.t) then return ns.Tf("Rangs de confiance : 0 à %s, sur ton PC seulement.", r) end
+    if s then
+        return ns.Tf("Rangs de confiance : 0 à %s, réglés pour la guilde par %s le %s.", r, GBW.Short(s.by or "?"),
+            ns.W.Date("%d/%m", s.t))
+    end
+    return ns.Tf("Rangs de confiance : 0 à %s (sans réglage : du chef aux officiers).", r)
 end
 
 -- ---------------------------------------------------------------------------
@@ -3137,11 +3236,12 @@ function GBW:CheckAlert(e)
     if e.kind == "money" then
         if s.alertGold > 0 and (e.amount or 0) >= s.alertGold * 10000 then
             local amount = (ns.W and ns.W.Money) and ns.W.Money(e.amount) or GetCoinTextureString(e.amount)
-            msg = GBW.Short(GBW.Key(e.who)) .. " a retiré " .. amount
+            msg = ns.Tf("|cffff6666Gros retrait|r %s a retiré %s", GBW.WhoLabel(GBW.Short(GBW.Key(e.who))), amount)
         end
     elseif e.kind == "item" then
         if s.alertItemCount > 0 and (e.n or 0) >= s.alertItemCount then
-            msg = GBW.Short(GBW.Key(e.who)) .. " a retiré " .. (e.link or e.name or "?") .. " x" .. (e.n or 0)
+            msg = ns.Tf("|cffff6666Gros retrait|r %s a retiré %s x%s", GBW.WhoLabel(GBW.Short(GBW.Key(e.who))),
+                e.link or e.name or "?", GBW.Num(e.n or 0))
         end
     end
     if not msg or not Viewer() then return end       -- (un membre n'est prévenu de rien)
@@ -3149,7 +3249,7 @@ function GBW:CheckAlert(e)
     if now > alertReset then alertBudget, alertReset = 5, now + 60 end
     if alertBudget <= 0 then return end
     alertBudget = alertBudget - 1
-    Print("|cffff6666Gros retrait|r " .. msg)
+    Print(msg)
 end
 
 -- ---------------------------------------------------------------------------
@@ -3180,8 +3280,8 @@ local function OnBankClosed()
     if scanPending then GBW.Stray(GBW.strays.pending or GetTime(), QUERY_TIMEOUT, scanPending == "money") end   -- (sa réponse peut encore venir)
     scanPending, scanToken = nil, nil
     if visitAdded > 0 and Viewer() then
-        Print(visitAdded .. (visitAdded > 1 and " nouvelles lignes archivées." or " nouvelle ligne archivée.")
-            .. " Tape |cffffff00/gbw|r pour les voir.")
+        Print(ns.Tf(ns.W.One(visitAdded) and "%s nouvelle ligne archivée. Tape |cffffff00/gbw|r pour les voir."
+            or "%s nouvelles lignes archivées. Tape |cffffff00/gbw|r pour les voir.", GBW.Num(visitAdded)))
         if ns.A and ns.A.NotifyRisks then ns.A.NotifyRisks() end
     end
     visitAdded = 0
@@ -3298,30 +3398,39 @@ local function Command(msg)
     local cmd, rest = msg:match("^(%S*)%s*(.-)$")
     cmd = (cmd or ""):lower()
     local s = GuildBankWatchDB.settings
+    -- (chaque réponse dans la langue choisie ; les mots des commandes en français ou en anglais)
+    local Tr, Tf, Num = ns.Tr, ns.Tf, GBW.Num
+    -- un nombre tapé, groupé à la française ou à l'anglaise (« 1 000 », « 1,000 ») ou non
+    local function Read(text)
+        local n
+        text = text:gsub("\194\160", " ")
+        repeat text, n = text:gsub("(%d)[ ,](%d%d%d)", "%1%2") until n == 0
+        return tonumber(text)
+    end
 
     if cmd == "" or cmd == "show" then
         ns.UI:Toggle()
     elseif cmd == "who" or cmd == "joueur" then
         ns.UI:Show()
         ns.UI:Find(rest)
-    elseif cmd == "stats" or cmd == "membres" then
+    elseif cmd == "stats" or cmd == "membres" or cmd == "members" then
         ns.UI:Show()
         ns.UI:Open("members")
     elseif cmd == "scan" then
-        if bankOpen then GBW:QueryAll(); Print("Lecture lancée.") else Print("Ouvre la banque de guilde d'abord.") end
+        if bankOpen then GBW:QueryAll(); Print(Tr("Lecture lancée.")) else Print(Tr("Ouvre la banque de guilde d'abord.")) end
     elseif cmd == "alert" then
-        local g = tonumber(rest)
-        if g then s.alertGold = g; Print("Alerte sur les retraits d'or d'au moins " .. g .. " po (0 = désactivée).")
-        else Print("Exemple : /gbw alert 500") end
+        local g = Read(rest)
+        if g then s.alertGold = g; Print(Tf("Alerte sur les retraits d'or d'au moins %s po (0 = désactivée).", Num(g)))
+        else Print(Tr("Exemple : /gbw alert 500")) end
     elseif cmd == "alertitems" then
-        local n = tonumber(rest)
-        if n then s.alertItemCount = n; Print("Alerte sur les retraits d'au moins " .. n .. " objets d'un coup (0 = désactivée).")
-        else Print("Exemple : /gbw alertitems 100") end
+        local n = Read(rest)
+        if n then s.alertItemCount = n; Print(Tf("Alerte sur les retraits d'au moins %s objets d'un coup (0 = désactivée).", Num(n)))
+        else Print(Tr("Exemple : /gbw alertitems 100")) end
     elseif cmd == "trust" then
         local guild = GBW:GetGuild()
         local r = tonumber(rest)
         if not guild then
-            Print("Tu n'es pas dans une guilde.")
+            Print(Tr("Tu n'es pas dans une guilde."))
         elseif r and r == math.floor(r) and r >= 0 and r <= MAX_RANK then
             local now = GetServerTime()
             if CanSetTrust(Me()) then
@@ -3331,44 +3440,53 @@ local function Command(msg)
                     table.insert(sendQueue, 1, { msg = "T3" .. TrustFields(guild.trust), at = now })
                     StartSender()
                 end
-                Print("Rangs de confiance pour toute la guilde : 0 à " .. r .. " (0 = le chef, 1 = le rang juste en dessous...). "
-                    .. "Eux seuls voient l'addon, et ce qu'ils ont lu et liront compte comme vérifié. Chaque joueur qui a l'addon le prend, une fois pour toutes.")
+                Print(Tf("Rangs de confiance pour toute la guilde : 0 à %s (0 = le chef, 1 = le rang juste en dessous...). Eux seuls voient l'addon, et ce qu'ils ont lu et liront compte comme vérifié. Chaque joueur qui a l'addon le prend, une fois pour toutes.", r))
                 local mine = MyRank()
-                if mine and mine > r then Print("Ton rang n'en fait plus partie : l'addon ne te montre plus rien. Un rang de confiance peut le changer.") end
-                if not s.sync then Print("Le partage est coupé : il partira quand tu taperas /gbw sync on.") end
+                if mine and mine > r then Print(Tr("Ton rang n'en fait plus partie : l'addon ne te montre plus rien. Un rang de confiance peut le changer.")) end
+                if not s.sync then Print(Tr("Le partage est coupé : il partira quand tu taperas /gbw sync on.")) end
             else
                 guild.trustLocal = { r = r, t = now }
-                Print("Rangs de confiance sur ton PC seulement : 0 à " .. r .. ". Pour toute la guilde, c'est le chef "
-                    .. "ou un rang de confiance (0 à " .. GuildTrust(guild) .. ") qui le règle.")
+                Print(Tf("Rangs de confiance sur ton PC seulement : 0 à %s. Pour toute la guilde, c'est le chef ou un rang de confiance (0 à %s) qui le règle.", r, GuildTrust(guild)))
             end
             GBW:InfoChanged()
         else
-            Print(TrustText(guild) .. " Exemple : /gbw trust 2.")
+            Print(Tf("%s Exemple : /gbw trust 2.", TrustText(guild)))
         end
     elseif cmd == "sync" then
         if rest == "off" then s.sync = false elseif rest == "on" then s.sync = true end
-        Print("Partage avec la guilde : " .. (s.sync and "activé" or "coupé") .. " (/gbw sync on ou off)")
+        Print(Tr(s.sync and "Partage avec la guilde : activé (/gbw sync on ou off)"
+            or "Partage avec la guilde : coupé (/gbw sync on ou off)"))
     elseif cmd == "notify" then
         if rest == "off" then s.notify = false elseif rest == "on" then s.notify = true end
-        Print("Prévenir des gualeux : " .. (s.notify and "oui" or "non") .. " (/gbw notify on ou off)")
+        Print(Tr(s.notify and "Prévenir des gualeux : oui (/gbw notify on ou off)"
+            or "Prévenir des gualeux : non (/gbw notify on ou off)"))
     elseif cmd == "discord" then
         if rest == "off" then s.discord = false elseif rest == "on" then s.discord = true end
-        Print("File pour Discord : " .. (s.discord and "activée" or "désactivée"))
+        Print(Tr(s.discord and "File pour Discord : activée" or "File pour Discord : désactivée"))
     elseif cmd == "status" then
         local guild, key = GBW:GetGuild()
-        Print("Version " .. GBW.VERSION .. ". Guilde : " .. (key or "aucune") .. ". Lignes archivées : " .. GBW:Count(guild)
-            .. ". Messages de synchro en attente : " .. Pending() .. ".")
-        Print("Synchro " .. (s.sync and "activée" or "désactivée") .. ". Alerte or : " .. s.alertGold .. " po.")
+        if key then
+            Print(Tf("Version %s. Guilde : %s. Lignes archivées : %s. Messages de synchro en attente : %s.",
+                GBW.VERSION, key, Num(GBW:Count(guild)), Num(Pending())))
+        else
+            Print(Tf("Version %s. Guilde : aucune. Lignes archivées : %s. Messages de synchro en attente : %s.",
+                GBW.VERSION, Num(GBW:Count(guild)), Num(Pending())))
+        end
+        Print(Tf(s.sync and "Synchro activée. Alerte or : %s po." or "Synchro désactivée. Alerte or : %s po.", Num(s.alertGold)))
         Print(TrustText(guild))
-        if ns.H then Print("Historique : " .. ns.H.Status() .. ".") end
-        Print("Lecture loin de la banque : " .. GBW.RemoteStatus() .. ".")
+        if ns.H then Print(Tf("Historique : %s.", ns.H.Status())) end
+        -- (RemoteStatus garde ses mots français : la phrase entière est la clé)
+        local remoteNow = GBW.RemoteStatus()
+        Print(Tr((remoteNow == "marche" and "Lecture loin de la banque : marche.")
+            or (remoteNow == "pas encore essayée" and "Lecture loin de la banque : pas encore essayée.")
+            or "Lecture loin de la banque : pas de réponse du serveur."))
         if guild then
             local unsure, wrong = 0, 0
             for _, v in ipairs(guild.E.v) do
                 if v == 1 then unsure = unsure + 1 elseif v == -1 then wrong = wrong + 1 end
             end
-            Print("Lignes de témoins non vérifiées : " .. unsure .. ". Lignes démenties : " .. wrong
-                .. ". Lignes en double retirées : " .. (guild.dedup or 0) .. ".")
+            Print(Tf("Lignes de témoins non vérifiées : %s. Lignes démenties : %s. Lignes en double retirées : %s.",
+                Num(unsure), Num(wrong), Num(guild.dedup or 0)))
             -- qui a quelle version, parmi ceux entendus depuis une semaine
             local now, same, older, names = GetServerTime(), 0, 0, {}
             for name, t in pairs(guild.addon) do
@@ -3383,43 +3501,47 @@ local function Command(msg)
             end
             table.sort(names)
             while #names > 12 do names[#names] = nil end
-            Print("Addon en " .. GBW.VERSION .. " chez " .. same .. " autres joueurs, autre version chez " .. older
-                .. (#names > 0 and (". Officiers à mettre à jour : " .. table.concat(names, ", ")) or "") .. ".")
+            if #names > 0 then
+                Print(Tf("Addon en %s chez %s autres joueurs, autre version chez %s. Officiers à mettre à jour : %s.",
+                    GBW.VERSION, Num(same), Num(older), table.concat(names, ", ")))
+            else
+                Print(Tf("Addon en %s chez %s autres joueurs, autre version chez %s.", GBW.VERSION, Num(same), Num(older)))
+            end
         end
     elseif cmd == "bouton" or cmd == "button" then
         local hidden = ns.MB and ns.MB.Toggle()
-        if hidden == nil then Print("Pas de minicarte : pas de bouton.")
-        elseif hidden then Print("Bouton de la minicarte caché. |cffffff00/gbw bouton|r le remet.")
-        else Print("Bouton de la minicarte remis. Il se glisse tout autour de la carte.") end
+        if hidden == nil then Print(Tr("Pas de minicarte : pas de bouton."))
+        elseif hidden then Print(Tr("Bouton de la minicarte caché. |cffffff00/gbw bouton|r le remet."))
+        else Print(Tr("Bouton de la minicarte remis. Il se glisse tout autour de la carte.")) end
     elseif cmd == "save" then
         ReloadUI()
     elseif cmd == "reset" then
         s.ui = nil
         if ns.UI and ns.UI.ResetPosition then ns.UI:ResetPosition() end
-        Print("Fenêtre remise au centre.")
+        Print(Tr("Fenêtre remise au centre."))
     elseif cmd == "purge" then
         if rest == "confirm" then
             local _, key = GBW:GetGuild()
             if key then
                 GuildBankWatchDB.guilds[key] = nil
                 GBW.dataVersion = GBW.dataVersion + 1
-                Print("Historique effacé pour " .. key .. ".")
+                Print(Tf("Historique effacé pour %s.", key))
                 if ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
             end
         else
-            Print("Tape |cffffff00/gbw purge confirm|r pour TOUT effacer.")
+            Print(Tr("Tape |cffffff00/gbw purge confirm|r pour TOUT effacer."))
         end
     else
-        Print("|cffffff00/gbw|r ouvre la fenêtre.")
-        Print("|cffffff00/gbw who Pseudo|r ouvre la fiche d'un joueur.")
-        Print("|cffffff00/gbw alert 500|r prévient d'un retrait d'or d'au moins 500 po (0 pour couper).")
-        Print("|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup.")
-        Print("|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon.")
-        Print("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit.")
-        Print("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux.")
-        Print("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre.")
-        Print("|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte.")
-        Print("|cffffff00/gbw purge confirm|r efface tout l'historique de la guilde.")
+        Print(Tr("|cffffff00/gbw|r ouvre la fenêtre."))
+        Print(Tr("|cffffff00/gbw who Pseudo|r ouvre la fiche d'un joueur."))
+        Print(Tr("|cffffff00/gbw alert 500|r prévient d'un retrait d'or d'au moins 500 po (0 pour couper)."))
+        Print(Tr("|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup."))
+        Print(Tr("|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon."))
+        Print(Tr("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."))
+        Print(Tr("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."))
+        Print(Tr("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."))
+        Print(Tr("|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte."))
+        Print(Tr("|cffffff00/gbw purge confirm|r efface tout l'historique de la guilde."))
     end
 end
 
@@ -3432,3 +3554,102 @@ SlashCmdList.GUILDBANKWATCH = function(msg)
     talking = false
     if not ok then error(err, 0) end
 end
+
+-- ---------------------------------------------------------------------------
+-- L'anglais des textes de ce fichier (voir Langues, en haut)
+-- ---------------------------------------------------------------------------
+ns.AddEN({
+    -- les actions (GBW.TYPE_LABEL), et ce que la sauvegarde garde en français (GBW.WhoLabel, GBW.TabLabel)
+    ["Dépôt"] = "Deposit",
+    ["Retrait"] = "Withdrawal",
+    ["Déplacement"] = "Move",
+    ["Réparation"] = "Repair",
+    ["Achat d'onglet"] = "Tab purchase",
+    ["Dépôt auto"] = "Auto deposit",
+    ["Trou possible"] = "Possible gap",
+    ["Inconnu"] = "Unknown",
+    ["Or"] = "Gold",
+    ["Onglet %d"] = "Tab %d",
+    -- les alertes et la banque refermée
+    ["|cffff6666Gros retrait|r %s a retiré %s"] = "|cffff6666Big withdrawal|r %s withdrew %s",
+    ["|cffff6666Gros retrait|r %s a retiré %s x%s"] = "|cffff6666Big withdrawal|r %s withdrew %s x%s",
+    ["%s nouvelle ligne archivée. Tape |cffffff00/gbw|r pour les voir."] =
+        "%s new entry archived. Type |cffffff00/gbw|r to see it.",
+    ["%s nouvelles lignes archivées. Tape |cffffff00/gbw|r pour les voir."] =
+        "%s new entries archived. Type |cffffff00/gbw|r to see them.",
+    -- les rangs de confiance (/gbw trust, /gbw status)
+    ["Rangs de confiance : 0 à %s, sur ton PC seulement."] = "Trusted ranks: 0 to %s, on this PC only.",
+    ["Rangs de confiance : 0 à %s, réglés pour la guilde par %s le %s."] =
+        "Trusted ranks: 0 to %s, set for the guild by %s on %s.",
+    ["Rangs de confiance : 0 à %s (sans réglage : du chef aux officiers)."] =
+        "Trusted ranks: 0 to %s (default: guild master to officers).",
+    ["Rangs de confiance pour toute la guilde : 0 à %s (0 = le chef, 1 = le rang juste en dessous...). Eux seuls voient l'addon, et ce qu'ils ont lu et liront compte comme vérifié. Chaque joueur qui a l'addon le prend, une fois pour toutes."] =
+        "Trusted ranks for the whole guild: 0 to %s (0 = guild master, 1 = the rank just below, and so on). Only they see the addon, and everything they have read or will read counts as verified. Every player with the addon applies this, once and for all.",
+    ["Ton rang n'en fait plus partie : l'addon ne te montre plus rien. Un rang de confiance peut le changer."] =
+        "Your rank is no longer trusted: the addon won't show you anything now. A trusted rank can change that.",
+    ["Le partage est coupé : il partira quand tu taperas /gbw sync on."] =
+        "Sharing is off: this setting goes out once you type /gbw sync on.",
+    ["Rangs de confiance sur ton PC seulement : 0 à %s. Pour toute la guilde, c'est le chef ou un rang de confiance (0 à %s) qui le règle."] =
+        "Trusted ranks on this PC only: 0 to %s. For the whole guild, the guild master or a trusted rank (0 to %s) sets it.",
+    ["%s Exemple : /gbw trust 2."] = "%s Example: /gbw trust 2.",
+    ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
+    -- les commandes
+    ["Lecture lancée."] = "Reading the bank logs.",
+    ["Ouvre la banque de guilde d'abord."] = "Open the guild bank first.",
+    ["Alerte sur les retraits d'or d'au moins %s po (0 = désactivée)."] =
+        "Alert on gold withdrawals of %sg or more (0 = off).",
+    ["Exemple : /gbw alert 500"] = "Example: /gbw alert 500",
+    ["Alerte sur les retraits d'au moins %s objets d'un coup (0 = désactivée)."] =
+        "Alert when %s or more items are withdrawn at once (0 = off).",
+    ["Exemple : /gbw alertitems 100"] = "Example: /gbw alertitems 100",
+    ["Partage avec la guilde : activé (/gbw sync on ou off)"] = "Sharing with the guild: on (/gbw sync on or off)",
+    ["Partage avec la guilde : coupé (/gbw sync on ou off)"] = "Sharing with the guild: off (/gbw sync on or off)",
+    ["Prévenir des gualeux : oui (/gbw notify on ou off)"] = "Leech warnings: on (/gbw notify on or off)",
+    ["Prévenir des gualeux : non (/gbw notify on ou off)"] = "Leech warnings: off (/gbw notify on or off)",
+    ["File pour Discord : activée"] = "Discord queue: on",
+    ["File pour Discord : désactivée"] = "Discord queue: off",
+    ["Pas de minicarte : pas de bouton."] = "No minimap, so no button.",
+    ["Bouton de la minicarte caché. |cffffff00/gbw bouton|r le remet."] =
+        "Minimap button hidden. |cffffff00/gbw button|r brings it back.",
+    ["Bouton de la minicarte remis. Il se glisse tout autour de la carte."] =
+        "Minimap button is back. Drag it anywhere around the minimap.",
+    ["Fenêtre remise au centre."] = "Window moved back to the center.",
+    ["Historique effacé pour %s."] = "History erased for %s.",
+    ["Tape |cffffff00/gbw purge confirm|r pour TOUT effacer."] = "Type |cffffff00/gbw purge confirm|r to erase EVERYTHING.",
+    -- /gbw status
+    ["Version %s. Guilde : %s. Lignes archivées : %s. Messages de synchro en attente : %s."] =
+        "Version %s. Guild: %s. Archived entries: %s. Sync messages waiting: %s.",
+    ["Version %s. Guilde : aucune. Lignes archivées : %s. Messages de synchro en attente : %s."] =
+        "Version %s. Guild: none. Archived entries: %s. Sync messages waiting: %s.",
+    ["Synchro activée. Alerte or : %s po."] = "Sync on. Gold alert: %sg.",
+    ["Synchro désactivée. Alerte or : %s po."] = "Sync off. Gold alert: %sg.",
+    ["Historique : %s."] = "History: %s.",
+    ["Lecture loin de la banque : marche."] = "Remote bank reading: works.",
+    ["Lecture loin de la banque : pas encore essayée."] = "Remote bank reading: not tried yet.",
+    ["Lecture loin de la banque : pas de réponse du serveur."] = "Remote bank reading: no answer from the server.",
+    ["Lignes de témoins non vérifiées : %s. Lignes démenties : %s. Lignes en double retirées : %s."] =
+        "Unverified entries from other players: %s. Disproved entries: %s. Duplicates removed: %s.",
+    ["Addon en %s chez %s autres joueurs, autre version chez %s."] =
+        "Other players on %s: %s. On another version: %s.",
+    ["Addon en %s chez %s autres joueurs, autre version chez %s. Officiers à mettre à jour : %s."] =
+        "Other players on %s: %s. On another version: %s. Officers to update: %s.",
+    -- l'aide (/gbw help), avec les mots anglais des commandes
+    ["|cffffff00/gbw|r ouvre la fenêtre."] = "|cffffff00/gbw|r opens the window.",
+    ["|cffffff00/gbw who Pseudo|r ouvre la fiche d'un joueur."] = "|cffffff00/gbw who Name|r opens a player's profile.",
+    ["|cffffff00/gbw alert 500|r prévient d'un retrait d'or d'au moins 500 po (0 pour couper)."] =
+        "|cffffff00/gbw alert 500|r warns you of any gold withdrawal of 500g or more (0 to turn off).",
+    ["|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup."] =
+        "|cffffff00/gbw alertitems 100|r warns you when 100 or more items are withdrawn at once.",
+    ["|cffffff00/gbw trust 2|r rangs de confiance, du maître de guilde (0) au rang 2 : eux seuls voient l'addon."] =
+        "|cffffff00/gbw trust 2|r trusts ranks 0 (guild master) to 2: only they see the addon.",
+    ["|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."] =
+        "|cffffff00/gbw sync on|r or |cffffff00off|r: share what you read with the guild.",
+    ["|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."] =
+        "|cffffff00/gbw notify on|r or |cffffff00off|r: warn about leeches.",
+    ["|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."] =
+        "|cffffff00/gbw status|r shows the addon's state. |cffffff00/gbw reset|r centers the window.",
+    ["|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte."] =
+        "|cffffff00/gbw button|r hides or shows the minimap button.",
+    ["|cffffff00/gbw purge confirm|r efface tout l'historique de la guilde."] =
+        "|cffffff00/gbw purge confirm|r erases the guild's whole history.",
+})

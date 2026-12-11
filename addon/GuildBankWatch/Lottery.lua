@@ -17,9 +17,14 @@
 -- du tirage dite comme telle. Un officier resté en 2.10 ne garde pas un tirage d'une autre durée que
 -- 1, 2, 5 ou 10 minutes : tous doivent passer en 2.11.
 
+-- 2.13.0 : en français ou en anglais, changé en jeu. Chaque texte est une clé française (ns.Tr) ;
+-- les annonces partent dans la langue de qui les envoie ; les messages entre officiers n'ont aucun
+-- texte (des codes et des nombres), chacun écrit les phrases dans sa langue.
+
 local ADDON, ns = ...
 local GBW, W, T, UI = ns.GBW, ns.W, ns.T, ns.UI
 local C, F = W.C, W.F
+local Tr, Tf = ns.Tr, ns.Tf
 local L = { mode = "now" }
 ns.L = L
 UI.V.lottery = L
@@ -62,21 +67,26 @@ end
 L.Copy = Copy
 
 -- une somme lisible sans icônes (le chat, les phrases) : « 467 po », « 233 po 50 pa », « 75 pa »
+-- (en anglais « 467g », « 233g 50s », « 75s »)
 function L.Po(c)
     c = math.floor((c or 0) + 0.5)
     local g, s = math.floor(c / 10000), math.floor((c % 10000) / 100)
-    if g > 0 then return W.Group(g) .. " po" .. (s > 0 and (" " .. s .. " pa") or "") end
-    if s > 0 then return s .. " pa" end
-    return (c % 100) .. " pc"
+    if g > 0 then
+        if s > 0 then return Tf("%s po %s pa", W.Group(g), s) end
+        return Tf("%s po", W.Group(g))
+    end
+    if s > 0 then return Tf("%s pa", s) end
+    return Tf("%s pc", c % 100)
 end
 
--- « 1 participant », « 2 participants » (mid : entre le nombre et le mot, une couleur qui finit)
-function L.Count(n, word, mid)
-    return W.Group(n) .. (mid or "") .. " " .. word .. ((n > 1) and "s" or "")
-end
+-- une somme du jackpot en po entières (en anglais « 467g ») : seules les po de chacun comptent, pour ses
+-- tickets comme pour le pot ; ses pa restent dans la banque et ne sont pas montrées
+function L.Gold(c) return Tf("%s po", W.Group(math.floor((c or 0) / 10000))) end
 
+-- « 12,0 % » (en anglais « 12.0% »)
 local function Pct(c)
     local v = math.floor(c * 1000 + 0.5) / 10
+    if ns.Lang() == "en" then return string.format("%.1f%%", v) end
     return (string.format("%.1f", v):gsub("%.", ",")) .. " %"
 end
 L.Pct = Pct
@@ -93,92 +103,119 @@ L.Mine = Mine
 -- ---------------------------------------------------------------------------
 -- Les mots du jackpot
 -- ---------------------------------------------------------------------------
--- (à la minute la plus proche : une durée changée en cours de route peut tomber entre deux)
-local function Minutes(dur)
+-- Tout est écrit au moment de le montrer ou de le dire, dans la langue choisie : une phrase, une clé.
+-- (à la minute la plus proche : une durée changée en cours de route peut tomber entre deux) ; short : en
+-- court, « 1 min », « 30 min », « 1 h 30 »
+local function Minutes(dur, short)
     local m = math.max(1, math.floor((dur or 60) / 60 + 0.5))
-    if m < 60 then return (m == 1) and "1 minute" or (m .. " minutes") end
+    if m < 60 then
+        if short then return Tf("%s min", m) end
+        return W.Plural(m, "minute", "minutes")
+    end
     local h, r = math.floor(m / 60), m % 60
-    return h .. " h" .. ((r > 0) and (" " .. string.format("%02d", r)) or "")
+    if r > 0 then return Tf("%s h %02d", h, r) end
+    return Tf("%s h", h)
 end
 L.Minutes = Minutes
--- en court : « 1 min », « 30 min », « 1 h 30 »
-function L.ShortDur(dur) return (Minutes(dur):gsub("utes?$", "")) end
+function L.ShortDur(dur) return Minutes(dur, true) end
 
 -- un temps ajouté, retiré ou qui reste : en secondes sous la minute, sinon en minutes arrondies
 function L.Span(s)
     s = math.floor((s or 0) + 0.5)
-    if s < 60 then return (s <= 1) and (s .. " seconde") or (s .. " secondes") end
+    if s < 60 then return W.Plural(s, "seconde", "secondes") end
     return Minutes(math.floor(s / 60 + 0.5) * 60)
 end
 
 -- le temps ajouté ou retiré pendant le jackpot, dit à la guilde
 function L.MovedText(moved, left, paused)
-    local more = moved > 0
-    return "Jackpot : " .. L.Span(math.abs(moved)) .. (more and " de plus ! " or " de moins. ")
-        .. (paused and "Il reste " or "Fin dans ") .. L.Span(left) .. "."
+    local key
+    if moved > 0 then key = paused and "Jackpot : %s de plus ! Il reste %s." or "Jackpot : %s de plus ! Fin dans %s."
+    else key = paused and "Jackpot : %s de moins. Il reste %s." or "Jackpot : %s de moins. Fin dans %s." end
+    return Tf(key, L.Span(math.abs(moved)), L.Span(left))
 end
 
 function L.PriceText(price)
     price = price or 1
-    if price == 1 then return "1 ticket par po donné" end
-    return "1 ticket tous les " .. W.Group(price) .. " po donnés"
+    if price == 1 then return Tr("1 ticket par po donné") end
+    return Tf("1 ticket tous les %s po donnés", W.Group(price))
 end
 
-local function LotWords(r) return r.all and "tout le pot" or ((r.part or 100) .. " % du pot") end
-
--- les règles en une phrase (le panneau, les tirages passés)
-function L.JSentence(r)
-    return "Jackpot de " .. Minutes(r.dur) .. ", " .. L.PriceText(r.price) .. ", " .. LotWords(r) .. " au gagnant"
-        .. (r.announce and ", annoncé dans la guilde." or ", sans annonce.")
+-- les règles en une phrase : les tirages passés (Jackpot de 5 minutes, ...) ; panel : le résumé du
+-- panneau de départ (Le jackpot : 5 min, ...). Tout le pot ou une partie, annoncé ou non.
+local SENTENCE = {
+    { "Jackpot de %s, %s, tout le pot au gagnant, annoncé dans la guilde.",
+      "Jackpot de %s, %s, tout le pot au gagnant, sans annonce.",
+      "Jackpot de %s, %s, %s %% du pot au gagnant, annoncé dans la guilde.",
+      "Jackpot de %s, %s, %s %% du pot au gagnant, sans annonce." },
+    { "Le jackpot : %s, %s, tout le pot au gagnant, annoncé dans la guilde.",
+      "Le jackpot : %s, %s, tout le pot au gagnant, sans annonce.",
+      "Le jackpot : %s, %s, %s %% du pot au gagnant, annoncé dans la guilde.",
+      "Le jackpot : %s, %s, %s %% du pot au gagnant, sans annonce." },
+}
+function L.JSentence(r, panel)
+    local key = SENTENCE[panel and 2 or 1][(r.all and 1 or 3) + (r.announce and 0 or 1)]
+    return Tf(key, Minutes(r.dur, panel), L.PriceText(r.price), r.part or 100)
 end
 
 -- ce que lit la guilde, si les annonces sont cochées
 function L.Opening(r)
-    return "Jackpot ouvert pour " .. Minutes(r.dur) .. " ! Donnez de l'or à la banque de guilde : " .. W.Group(r.price or 1)
-        .. " po = 1 ticket. Le gagnant remporte " .. LotWords(r) .. ". Les retraits sont déduits."
+    if r.all then
+        return Tf("Jackpot ouvert pour %s ! Donnez de l'or à la banque de guilde : %s po = 1 ticket. Le gagnant remporte tout le pot. Les retraits sont déduits.",
+            Minutes(r.dur), W.Group(r.price or 1))
+    end
+    return Tf("Jackpot ouvert pour %s ! Donnez de l'or à la banque de guilde : %s po = 1 ticket. Le gagnant remporte %s %% du pot. Les retraits sont déduits.",
+        Minutes(r.dur), W.Group(r.price or 1), r.part or 100)
 end
-function L.LastMinute(pot) return "Jackpot : plus qu'une minute ! Le pot est à " .. L.Po(pot) .. "." end
+function L.LastMinute(pot) return Tf("Jackpot : plus qu'une minute ! Le pot est à %s.", L.Gold(pot)) end
+-- (des clés : chacune est traduite au moment d'être dite ou montrée, Tr(L.TEN))
 L.TEN = "Jackpot : 10 secondes !"
 L.NOBODY = "Jackpot terminé : personne n'a donné."
 L.NO_TICKET = "Jackpot terminé : personne n'a donné assez pour un ticket."
 L.NO_LOT = "Jackpot terminé : le pot est trop petit pour faire un lot."
 L.CANCELLED = "Jackpot annulé."
+-- le gagnant, dit à la guilde : son nom, son lot, ses tickets (tk, rien s'il n'est pas connu) sur tous
+local function EndText(name, prize, tk, total)
+    if not tk or tk <= 0 then return Tf("Jackpot terminé ! %s gagne %s.", name, L.Po(prize)) end
+    return Tf(W.One(tk) and "Jackpot terminé ! %s gagne %s avec %s ticket sur %s."
+        or "Jackpot terminé ! %s gagne %s avec %s tickets sur %s.", name, L.Po(prize), W.Group(tk), W.Group(total))
+end
 function L.Ending(dr)
     local w = dr.winners[1]
     local tk
     for _, p in ipairs(dr.players or {}) do if p.key == w.key then tk = p.tickets end end
-    if not tk or tk <= 0 then return "Jackpot terminé ! " .. GBW.Short(w.key) .. " gagne " .. L.Po(w.prize) .. "." end
-    return "Jackpot terminé ! " .. GBW.Short(w.key) .. " gagne " .. L.Po(w.prize) .. " avec " .. L.Count(tk, "ticket")
-        .. " sur " .. W.Group(dr.tickets) .. "."
+    return EndText(GBW.Short(w.key), w.prize, tk, dr.tickets)
 end
 
 -- ce que le journal a montré des retraits, en phrases ; des faits, jamais un jugement
+local FLAG_TEXT = {
+    g = "Le journal de l'or a pu perdre des lignes pendant le jackpot : un don ou un retrait a pu ne pas compter.",
+    n = "Les retraits des 24 h d'avant n'ont pas été comptés : à l'ouverture, le journal de l'or (ses 25 dernières lignes) ne remontait pas à 24 h.",
+    l = "La banque est restée fermée plus de 10 minutes : des dons faits juste avant, pendant ou juste après n'ont pas compté.",
+    u = "Un don ou un retrait dont le jeu n'a pas donné le nom ne compte pas.",
+    f = "La fin n'a pas pu être lue sûrement : un don ou un retrait des dernières secondes a pu ne pas compter.",
+}
 function L.FlagText(f)
     local name = f.key and GBW.Short(f.key) or ""
     if f.k == "w" then
         local left = math.max(0, f.a - f.b)
-        return name .. " : " .. L.Po(f.a) .. " donnés, " .. L.Po(f.b) .. " retirés depuis le lancement"
-            .. ((left > 0) and (". Seuls les " .. L.Po(left) .. " laissés comptent.") or " : aucun ticket.")
+        if left >= 10000 then
+            return Tf("%s : %s donnés, %s retirés depuis le lancement. Seuls les %s laissés comptent.",
+                name, L.Po(f.a), L.Po(f.b), L.Gold(left))
+        end
+        return Tf("%s : %s donnés, %s retirés depuis le lancement : aucun ticket.", name, L.Po(f.a), L.Po(f.b))
     elseif f.k == "p" then
-        local left = math.max(0, f.b - f.a)
-        return name .. " : " .. L.Po(f.a) .. " retirés de plus que donnés dans les 24 h d'avant"
-            .. ((left > 0) and (". Seuls " .. L.Po(left) .. " comptent sur ses " .. L.Po(f.b) .. ".")
-                or (" : aucun ticket pour ses " .. L.Po(f.b) .. "."))
+        local left = math.max(0, f.b - f.b % 10000 - f.a)
+        if left >= 10000 then
+            return Tf("%s : %s retirés de plus que donnés dans les 24 h d'avant. Seuls %s comptent sur ses %s.",
+                name, L.Po(f.a), L.Gold(left), L.Po(f.b))
+        end
+        return Tf("%s : %s retirés de plus que donnés dans les 24 h d'avant : aucun ticket pour ses %s.",
+            name, L.Po(f.a), L.Po(f.b))
     elseif f.k == "a" then
-        return "Depuis le tirage, " .. name .. " a retiré " .. L.Po(f.a)
-            .. (((f.b or 0) > 0) and (" (le lot était de " .. L.Po(f.b) .. ").") or ".")
-    elseif f.k == "g" then
-        return "Le journal de l'or a pu perdre des lignes pendant le jackpot : un don ou un retrait a pu ne pas compter."
-    elseif f.k == "n" then
-        return "Les retraits des 24 h d'avant n'ont pas été comptés : à l'ouverture, le journal de l'or (ses 25 dernières lignes) ne remontait pas à 24 h."
-    elseif f.k == "l" then
-        return "La banque est restée fermée plus de 10 minutes : des dons faits juste avant, pendant ou juste après n'ont pas compté."
-    elseif f.k == "u" then
-        return "Un don ou un retrait dont le jeu n'a pas donné le nom ne compte pas."
-    elseif f.k == "f" then
-        return "La fin n'a pas pu être lue sûrement : un don ou un retrait des dernières secondes a pu ne pas compter."
+        if (f.b or 0) > 0 then return Tf("Depuis le tirage, %s a retiré %s (le lot était de %s).", name, L.Po(f.a), L.Po(f.b)) end
+        return Tf("Depuis le tirage, %s a retiré %s.", name, L.Po(f.a))
     end
-    return ""
+    return FLAG_TEXT[f.k] and Tr(FLAG_TEXT[f.k]) or ""
 end
 
 -- ---------------------------------------------------------------------------
@@ -233,9 +270,9 @@ function L.Tally(live)
         if p.give > 0 then
             p.net = math.max(0, p.give - p.take)
             p.pre = (live.look24 and live.pre and live.pre[p.key]) or 0
-            p.counted = math.max(0, p.net - p.pre)
+            p.counted = math.max(0, p.net - p.net % 10000 - p.pre)
             p.tickets = math.floor(p.counted / price)
-            pot = pot + p.net
+            pot = pot + p.net - p.net % 10000                -- (ses po entières)
             tickets = tickets + p.tickets
             if p.tickets > 0 then n = n + 1 end
             list[#list + 1] = p
@@ -247,7 +284,7 @@ function L.Tally(live)
         return a.seq < b.seq
     end)
     local each = live.all and pot or math.floor(pot * (live.part or 100) / 100)
-    each = each - each % 100                               -- au pa près
+    each = each - each % 10000                             -- en po entières (une part du pot peut en avoir)
     return { list = list, pot = pot, tickets = tickets, n = n, each = each }
 end
 
@@ -397,8 +434,8 @@ end
 function L.CanStart(guild)
     if L.Live(guild) then return false, nil end
     local other = L.Elsewhere()
-    if other then return false, "Un jackpot est en cours chez " .. GBW.Short(other.by) .. "." end
-    if not GBW.IsBankOpen() then return false, "Ouvre la banque de guilde pour lancer le jackpot." end
+    if other then return false, Tf("Un jackpot est en cours chez %s.", GBW.Short(other.by)) end
+    if not GBW.IsBankOpen() then return false, Tr("Ouvre la banque de guilde pour lancer le jackpot.") end
     return true, nil
 end
 
@@ -409,6 +446,7 @@ function L.Start(guild)
     if not L.CanStart(guild) then return end
     local d = L.Data(guild)
     local r, now, me = d.jrules, GetServerTime(), GBW.Me()
+    for _, x in ipairs(d.draws) do if x.sayAt and x.by == me then L.SayEnd(x, true) end end   -- (le précédent d'abord)
     local live = { id = DrawId(now, me), by = me, start = now, dur = r.dur, price = r.price, all = r.all, part = r.part,
         announce = r.announce, look24 = r.look24, run = 0, ev = {}, seen = now,
         opening = true, after = GBW.moneyAsked or 0, reads = 0, stepAt = GetTime(), clicked = now }
@@ -666,7 +704,7 @@ function L.Tick()
         end
         if not live.said10 and left <= 10 and left > 0 then
             live.said10, live.told10 = true, true
-            Say(L.TEN)
+            Say(Tr(L.TEN))
         end
     end
     if left <= 0 then return L.Stop(guild) end
@@ -680,9 +718,9 @@ end
 function L.CanShift(live)
     if not Mine(live) or live.stop or live.opening then return false, nil end
     if live.pauseAt or not GBW.IsBankOpen() then
-        return false, "Banque fermée : le temps est arrêté. Rouvre-la pour en ajouter ou en retirer."
+        return false, Tr("Banque fermée : le temps est arrêté. Rouvre-la pour en ajouter ou en retirer.")
     end
-    if live.skip or live.halt then return false, "Lecture de la banque après la pause : un instant." end
+    if live.skip or live.halt then return false, Tr("Lecture de la banque après la pause : un instant.") end
     return true, nil
 end
 
@@ -740,25 +778,27 @@ function L.Finish(guild, late)
     if not winner or res.each <= 0 then
         -- rien à tirer : personne n'a donné, personne n'a assez donné pour un ticket, ou le lot est nul
         local text = (#res.list == 0) and L.NOBODY or ((res.tickets == 0) and L.NO_TICKET or L.NO_LOT)
-        if live.announce then Say(text) end
-        L.empty = { t = now, text = text }
+        if live.announce then Say(Tr(text)) end
+        L.empty = { t = now, text = text }     -- (la clé : montrée dans la langue du moment)
         GBW.ScheduleRefresh()
         return
     end
     local players = {}
-    for _, p in ipairs(res.list) do players[#players + 1] = { key = p.key, given = p.net, tickets = p.tickets } end
+    for _, p in ipairs(res.list) do players[#players + 1] = { key = p.key, given = p.net - p.net % 10000, tickets = p.tickets } end
     local dr = { kind = "j", id = live.id, t = now, by = live.by, start = live.start,
         rules = { dur = math.floor(live.dur + 0.5), price = live.price, all = live.all, part = live.part, announce = live.announce, look24 = live.look24 },
         n = res.n, tickets = res.tickets, pot = res.pot, each = res.each, winners = { { key = winner.key, prize = res.each } },
         players = players, flags = L.Flags(res, live), state = "ok", srev = now, done = 0, drev = now, here = true }
     table.insert(d.draws, 1, dr)
     while #d.draws > L.KEEP do table.remove(d.draws) end
-    if live.announce then
-        Say(L.Ending(dr))
-        dr.said = now
+    -- les participants défilent jusqu'au gagnant (s'ils sont au moins deux) ; il n'est dit qu'à la fin
+    if L.Spins(dr) then
+        L.rolls[dr.id] = GetTime()
+        dr.sayAt = now + L.ROLL
+        C_Timer.After(L.ROLL, function() L.SayEnd(dr, true) end)
     else
-        GBW.Print("Jackpot terminé : " .. GBW.Short(winner.key) .. " gagne " .. L.Po(res.each)
-            .. ". Rien n'a été écrit dans la guilde : l'onglet Loterie peut l'annoncer.")
+        dr.sayAt = now
+        L.SayEnd(dr)
     end
     -- Ce que les participants retirent ensuite (30 min au plus), à partir de deux lectures sûres demandées
     -- après le tirage (celles-ci comprises, leurs lignes ont pu le précéder d'un instant). Celui qui a tiré et le
@@ -774,10 +814,56 @@ function L.Finish(guild, late)
         if GBW.QueryMoneySoon then GBW.QueryMoneySoon(0) end
     end
     L.ver = L.ver + 1
-    L.Changed(dr)
+    L.Changed(dr, L.Spins(dr) and L.InTime(guild, dr))
     L.mode, L.shown = "result", dr.id
-    if L.root and L.root:IsVisible() then L.roll = { t0 = GetTime(), id = dr.id } end
+    if L.root and L.root:IsVisible() then C_Timer.After(0, function() UI:Refresh() end) end
     GBW.ScheduleRefresh()
+end
+
+-- Le gagnant dit dans la guilde (ou, sans annonce, seulement dans notre fenêtre de discussion) quand le
+-- défilement s'arrête sur lui : pas avant, le canal de guilde le dévoilerait. sayAt reste dans le tirage
+-- jusque-là, pour un /reload pendant le défilement (L.Pending). late : après le tirage, il faut le redire
+-- aux officiers.
+function L.SayEnd(dr, late)
+    local at = dr.sayAt
+    if not at then return end
+    dr.sayAt = nil
+    if dr.state == "x" or not dr.winners[1] or dr.said then return end
+    if dr.rules.announce and GetServerTime() - at <= 300 then               -- (5 min après : trop tard)
+        Say(L.Ending(dr))
+        dr.said = GetServerTime()
+        if late then L.Changed(dr) end
+    else
+        GBW.Print(Tf("Jackpot terminé : %s gagne %s. Rien n'a été écrit dans la guilde : l'onglet Loterie peut l'annoncer.",
+            GBW.Short(dr.winners[1].key), L.Po(dr.each)))
+    end
+    if late then GBW.ScheduleRefresh() end
+end
+
+-- après un /reload pendant le défilement : l'annonce attendue part à son heure (5 min après, c'est trop
+-- tard : une ligne pour soi, et le bouton « Annoncer à la guilde » reste ; L.SayEnd)
+-- Seulement chez celui qui a tiré : la sauvegarde est commune aux personnages du compte.
+function L.Pending(guild)
+    local now, me = GetServerTime(), GBW.Me()
+    for _, dr in ipairs(L.Data(guild).draws) do
+        if dr.sayAt and dr.by == me then
+            C_Timer.After(math.max(0, dr.sayAt - now), function() L.SayEnd(dr, true) end)
+        end
+    end
+end
+
+-- L'annonce que fera celui qui a tiré : en l'attendant, pas de bouton « Annoncer à la guilde » (il la
+-- dirait deux fois, ou dévoilerait le gagnant pendant le défilement). Rend l'heure où le bouton revient
+-- (5 min après la fin du défilement, s'il ne l'a pas dite), ou nil.
+function L.Awaited(dr)
+    if dr.kind ~= "j" or dr.said or dr.state == "x" or not dr.t then return nil end
+    local til
+    if dr.sayAt then
+        til = dr.sayAt + (dr.rules.announce and 300 or 0)                   -- (la nôtre, après un /reload)
+    elseif dr.by ~= GBW.Me() then
+        til = dr.t + L.ROLL + (dr.rules.announce and 310 or 2)
+    end
+    if til and GetServerTime() < til then return til end
 end
 
 -- après le tirage : un participant qui retire de l'or
@@ -824,7 +910,7 @@ function L.Cancel(guild)
     local live = d.live
     if not live then return end
     d.live, mark = nil, nil
-    if live.announce and Mine(live) and not live.opening then Say(L.CANCELLED) end
+    if live.announce and Mine(live) and not live.opening then Say(Tr(L.CANCELLED)) end
     L.Notice(live, true)
     L.mode, L.key = "now", nil
     GBW.ScheduleRefresh()
@@ -884,23 +970,30 @@ end
 -- (loterie d'avant) ses règles en quelques mots, et en une phrase
 function L.Short(dr)
     local r = dr.rules
-    if dr.kind == "j" then return "Jackpot de " .. L.ShortDur(r.dur) .. ", " .. W.Group(r.price or 1) .. " po le ticket" end
-    local p = (r.period == "7" and "7 jours") or (r.period == "30" and "30 jours") or "depuis le dernier"
-    if r.mode == "equal" then return p .. ", un ticket chacun" end
-    return p .. ", 1 ticket par " .. W.Group(r.step or 1) .. " po"
+    if dr.kind == "j" then return Tf("Jackpot de %s, %s po le ticket", L.ShortDur(r.dur), W.Group(r.price or 1)) end
+    local p = Tr((r.period == "7" and "7 jours") or (r.period == "30" and "30 jours") or "depuis le dernier")
+    if r.mode == "equal" then return Tf("%s, un ticket chacun", p) end
+    return Tf("%s, 1 ticket par %s po", p, W.Group(r.step or 1))
 end
+
+-- (loterie d'avant) la période des dons, sans minimum puis avec
+local OLD_PERIOD = {
+    ["7"] = { "Dons des 7 derniers jours.", "Dons des 7 derniers jours, à partir de %s po." },
+    ["30"] = { "Dons des 30 derniers jours.", "Dons des 30 derniers jours, à partir de %s po." },
+    last = { "Dons depuis le tirage d'avant.", "Dons depuis le tirage d'avant, à partir de %s po." },
+}
 
 function L.OldSentence(r, winners)
     local s = {}
-    s[1] = ((r.period == "7" and "Dons des 7 derniers jours") or (r.period == "30" and "Dons des 30 derniers jours")
-        or "Dons depuis le tirage d'avant") .. (((r.min or 0) > 0) and (", à partir de " .. W.Group(r.min) .. " po.") or ".")
-    if r.mode == "equal" then s[2] = "Un ticket par donateur."
-    else s[2] = "1 ticket tous les " .. W.Group(r.step or 1) .. " po donnés." end
-    local what = (r.prize == "fixed") and (W.Group(r.fixed or 0) .. " po")
-        or ((r.pct or 0) .. " % des dons " .. (r.base == "all" and "de la période" or "des participants"))
-    if winners <= 1 then s[3] = "1 gagnant, qui reçoit " .. what .. "."
-    elseif r.split == "share" then s[3] = winners .. " gagnants, qui se partagent " .. what .. "."
-    else s[3] = winners .. " gagnants, qui reçoivent chacun " .. what .. "." end
+    local per = OLD_PERIOD[r.period] or OLD_PERIOD.last
+    s[1] = ((r.min or 0) > 0) and Tf(per[2], W.Group(r.min)) or Tr(per[1])
+    if r.mode == "equal" then s[2] = Tr("Un ticket par donateur.")
+    else s[2] = Tf("1 ticket tous les %s po donnés.", W.Group(r.step or 1)) end
+    local what = (r.prize == "fixed") and Tf("%s po", W.Group(r.fixed or 0))
+        or Tf(r.base == "all" and "%s %% des dons de la période" or "%s %% des dons des participants", r.pct or 0)
+    if winners <= 1 then s[3] = Tf("1 gagnant, qui reçoit %s.", what)
+    elseif r.split == "share" then s[3] = Tf("%s gagnants, qui se partagent %s.", winners, what)
+    else s[3] = Tf("%s gagnants, qui reçoivent chacun %s.", winners, what) end
     return table.concat(s, " ")
 end
 
@@ -925,9 +1018,9 @@ end
 
 function L.ClashText(dr, o)
     if dr.kind == "j" then
-        return "Un autre jackpot, le " .. date("%d/%m", o.t) .. " (" .. GBW.Short(o.by) .. "), a compté une partie des mêmes dons."
+        return Tf("Un autre jackpot, le %s (%s), a compté une partie des mêmes dons.", W.Date("%d/%m", o.t), GBW.Short(o.by))
     end
-    return "Un autre tirage, le " .. date("%d/%m", o.t) .. " (" .. GBW.Short(o.by) .. "), compte aussi une partie de ces dons."
+    return Tf("Un autre tirage, le %s (%s), compte aussi une partie de ces dons.", W.Date("%d/%m", o.t), GBW.Short(o.by))
 end
 
 -- le lot remis (ou pas) : sa révision, chez tous les officiers
@@ -1026,12 +1119,19 @@ local function Entries(dr, withPlayers)
     local out
     if dr.kind == "j" then
         out = { table.concat({ "J", dr.id, dr.t, Base(dr.by), dr.state, dr.srev or 0, dr.done or 0, dr.drev or 0,
-            EncodeJ(dr.rules), dr.n, dr.tickets, dr.each, dr.start, dr.pot, dr.said or 0 }, "~") }
+            EncodeJ(dr.rules), dr.n, dr.tickets, dr.each, dr.start, dr.pot,
+            dr.said or 0 }, "~") }
     else
         out = { table.concat({ "D", dr.id, dr.t, Base(dr.by), dr.state, dr.srev or 0, dr.done or 0, dr.drev or 0,
             EncodeRules(dr.rules), dr.n, dr.tickets, dr.each, dr.since or "", dr.ack or 0 }, "~") }
     end
     for _, w in ipairs(dr.winners) do out[#out + 1] = "W~" .. dr.id .. "~" .. Base(w.key) .. "~" .. w.prize end
+    -- (les participants tout de suite : un autre officier qui regarde fait défiler le tirage avec eux)
+    if withPlayers and dr.players and #dr.players > 0 then
+        local items = {}
+        for _, p in ipairs(dr.players) do items[#items + 1] = Base(p.key) .. ":" .. p.given .. ":" .. p.tickets end
+        Pack(out, "P", dr.id, items)
+    end
     if dr.sby or dr.dby then
         out[#out + 1] = table.concat({ "B", dr.id, dr.srev or 0, dr.state, dr.sby and Base(dr.sby) or "",
             dr.drev or 0, dr.done or 0, dr.dby and Base(dr.dby) or "" }, "~")
@@ -1042,11 +1142,6 @@ local function Entries(dr, withPlayers)
     local items = {}
     for _, o in ipairs(dr.out or {}) do if type(o) == "table" then items[#items + 1] = Base(o.key) .. ":" .. o.given end end
     Pack(out, "O", dr.id, items)
-    if withPlayers and dr.players and #dr.players > 0 then
-        items = {}
-        for _, p in ipairs(dr.players) do items[#items + 1] = Base(p.key) .. ":" .. p.given .. ":" .. p.tickets end
-        Pack(out, "P", dr.id, items)
-    end
     return out
 end
 
@@ -1093,6 +1188,17 @@ local function Post(entries, to, jackpot)
     return targets
 end
 
+-- Les participants d'un tirage tout juste fait, envoyés avec lui seulement s'ils arrivent avant la fin du
+-- défilement chez chaque officier : un message d'addon par seconde, à chacun tour à tour (au-delà, ils
+-- tiendraient la file plus d'une minute, et ce qui suit, un nouveau jackpot compris, attendrait).
+function L.InTime(guild, dr)
+    local n = 0
+    for _, name in ipairs(GBW.OnlineViewers and GBW.OnlineViewers() or {}) do
+        if L.Speaks(guild, name, true) then n = n + 1 end
+    end
+    return n > 0 and (#L.Messages(Entries(dr, true)) + 1) * n * 1.1 <= L.ROLL - 3
+end
+
 function L.Share(list, to, withPlayers)
     local old, jack = {}, {}
     for _, dr in ipairs(list) do
@@ -1133,9 +1239,9 @@ end
 local stamp, given, sent, heard, logins = 0, {}, {}, {}, {}
 
 -- un changement de chez nous (un tirage, un lot remis, un fait après le tirage), aux officiers connectés
-function L.Changed(dr)
+function L.Changed(dr, withPlayers)
     stamp = stamp + 1
-    for _, name in ipairs(L.Share({ dr }) or {}) do
+    for _, name in ipairs(L.Share({ dr }, nil, withPlayers) or {}) do
         if given[name] == stamp - 1 then given[name] = stamp end
     end
 end
@@ -1225,7 +1331,7 @@ function GBW.TakeDraws(sender, text)
     local d = L.Data(guild)
     local byId = {}
     for _, dr in ipairs(d.draws) do byId[dr.id] = dr end
-    local now, changed, replied, me, fresh = GetServerTime(), false, false, GBW.Me(), {}
+    local now, changed, replied, me, fresh, grown = GetServerTime(), false, false, GBW.Me(), {}, {}
     local from = Base(sender)                     -- (qui envoie)
     for e in (text .. "^"):gmatch("([^%^]*)%^") do
         local f = Split(e, "~")
@@ -1335,6 +1441,7 @@ function GBW.TakeDraws(sender, text)
                         dr.players[#dr.players + 1] = { key = key, given = gv, tickets = tk }
                         have[key] = true
                         changed = true
+                        grown[dr] = true
                     end
                 end
             end
@@ -1353,9 +1460,8 @@ function GBW.TakeDraws(sender, text)
         for _, x in ipairs(d.draws) do
             if x.by == me and y.by ~= me and L.Clash(x, y) and not warned[y.id] then
                 warned[y.id] = true
-                GBW.Print("Loterie : " .. GBW.Short(y.by) .. " a fait un tirage le " .. date("%d/%m à %H h %M", y.t)
-                    .. " qui compte une partie des dons de ton tirage du " .. date("%d/%m", x.t)
-                    .. ". Regarde l'onglet Loterie avant de payer.")
+                GBW.Print(Tf("Loterie : %s a fait un tirage le %s qui compte une partie des dons de ton tirage du %s. Regarde l'onglet Loterie avant de payer.",
+                    GBW.Short(y.by), W.Date("%d/%m à %H h %M", y.t), W.Date("%d/%m", x.t)))
             end
         end
     end
@@ -1363,6 +1469,19 @@ function GBW.TakeDraws(sender, text)
         table.sort(d.draws, function(a, b) if a.t ~= b.t then return a.t > b.t end return a.id > b.id end)
         while #d.draws > L.KEEP do table.remove(d.draws) end
         L.ver = L.ver + 1
+        -- un jackpot qui vient d'être tiré chez un autre officier, quand on regarde le jackpot : le même
+        -- défilement ici, calé sur l'heure du tirage, dès que tous ses participants sont là ; arrivés trop
+        -- tard (les messages d'addon partent un par seconde), le résultat seul, comme avant
+        for _, y in ipairs(fresh) do grown[y] = true end
+        for y in pairs(grown) do
+            local ago = now - (y.t or 0)
+            if y.kind == "j" and ago >= 0 and ago < L.ROLL - 1.5 and not L.rolls[y.id] and L.Spins(y) and L.root
+                and L.root:IsVisible() and L.mode == "now" and not L.Live(guild) then
+                L.rolls[y.id] = GetTime() - ago - 1
+                L.mode, L.shown, L.from, L.key = "result", y.id, nil, nil
+                C_Timer.After(0, function() UI:Refresh() end)
+            end
+        end
         GBW.ScheduleRefresh()
     end
 end
@@ -1376,6 +1495,7 @@ do
         local function look()
             tries = tries + 1
             local guild = GBW:GetGuild()
+            if guild then L.Pending(guild) end
             if guild and L.Live(guild) then L.Arm()
             elseif not guild and tries < 15 then C_Timer.After(2, look) end
         end
@@ -1386,7 +1506,13 @@ end
 -- ---------------------------------------------------------------------------
 -- Petits éléments de la vue
 -- ---------------------------------------------------------------------------
--- un choix entre quelques boutons ; thème Doré : la bande segmentée ; Simple : des pastilles
+-- Ce dont la largeur se prend sur un texte (une pastille, un bouton rond, une case, une ligne) a sa
+-- fonction Fit, relancée au changement de langue (après W.Relabel, qui a remis les textes fixes)
+local fits = {}
+ns.OnLang(function() for _, f in ipairs(fits) do f:Fit() end end)
+
+-- un choix entre quelques boutons ; thème Doré : la bande segmentée ; Simple : des pastilles.
+-- items : { clé, texte français (une clé de ns.Tr), ctx = son contexte }
 function L.Seg(parent, items, onPick)
     local g
     if T.dore then
@@ -1394,16 +1520,28 @@ function L.Seg(parent, items, onPick)
     else
         g = CreateFrame("Frame", nil, parent)
         g:SetHeight(22)
-        g.buttons = {}
-        local x = 0
+        g.buttons, g.order = {}, {}
         for _, it in ipairs(items) do
             local key = it[1]
-            local b = W.Chip(g, it[2], function() onPick(key) end)
-            b:SetPoint("LEFT", g, "LEFT", x, 0)
-            x = x + (b:GetWidth() or 40) + 4
+            local b = W.Chip(g, it[2], function() onPick(key) end, it.ctx)
+            b.segText, b.segCtx = it[2], it.ctx
             g.buttons[key] = b
+            g.order[#g.order + 1] = b
         end
-        g:SetWidth(math.max(1, x - 4))
+        -- chaque pastille à la largeur de son texte, les unes après les autres (un texte changé par la vue,
+        -- un compte, est remis par son rafraîchissement)
+        function g:Fit()
+            local x = 0
+            for _, b in ipairs(self.order) do
+                b:SetLabel(Tr(b.segText, b.segCtx))
+                b:ClearAllPoints()
+                b:SetPoint("LEFT", self, "LEFT", x, 0)
+                x = x + (b:GetWidth() or 40) + 4
+            end
+            self:SetWidth(math.max(1, x - 4))
+        end
+        g:Fit()
+        fits[#fits + 1] = g
     end
     function g:Set(key) for k, b in pairs(self.buttons) do b:SetActive(k == key) end end
     return g
@@ -1421,8 +1559,10 @@ function L.Radio(parent, label, onClick)
     b.dot:SetPoint("CENTER", b.ring, "CENTER", 0, 0)
     b.label = W.Text(b, F.small, C.text)
     b.label:SetPoint("LEFT", b.ring, "RIGHT", 7, 0)
-    b.label:SetText(label)
-    b:SetWidth(math.floor(21 + (b.label:GetStringWidth() or 60) + 4))
+    W.Label(b.label, label)
+    function b:Fit() self:SetWidth(math.floor(21 + (self.label:GetStringWidth() or 60) + 4)) end
+    b:Fit()
+    fits[#fits + 1] = b
     b:SetScript("OnClick", function() onClick() end)
     function b:SetOn(on)
         if on then self.dot:Show() else self.dot:Hide() end
@@ -1433,7 +1573,7 @@ function L.Radio(parent, label, onClick)
     return b
 end
 
--- une case à cocher ; tip : son infobulle
+-- une case à cocher ; tip : son infobulle (des clés, ou une fonction qui traduit ses lignes)
 function L.Check(parent, label, onClick, tip)
     local b = CreateFrame("Button", nil, parent)
     b:SetHeight(18)
@@ -1448,8 +1588,10 @@ function L.Check(parent, label, onClick, tip)
     b.fill:SetPoint("BOTTOMRIGHT", -3, 3)
     b.label = W.Text(b, F.small, C.text)
     b.label:SetPoint("LEFT", b.box, "RIGHT", 7, 0)
-    b.label:SetText(label)
-    b:SetWidth(math.floor(20 + (b.label:GetStringWidth() or 60) + 4))
+    W.Label(b.label, label)
+    function b:Fit() self:SetWidth(math.floor(20 + (self.label:GetStringWidth() or 60) + 4)) end
+    b:Fit()
+    fits[#fits + 1] = b
     b:SetScript("OnClick", function() onClick() end)
     if tip then
         b:SetScript("OnEnter", function(self) W.Tip(self, tip, "ANCHOR_BOTTOM") end)
@@ -1462,6 +1604,10 @@ function L.Check(parent, label, onClick, tip)
     end
     return b
 end
+
+-- un nombre lu (tapé, collé) : « 1 234 » et « 1,234 » valent 1234
+local function Number(text) return tonumber(((text or ""):gsub("[%s,]", ""):gsub("\194\160", ""))) end
+L.Number = Number
 
 -- un nombre à taper ; onChange(n) à chaque chiffre tapé
 function L.Num(parent, w, onChange)
@@ -1479,7 +1625,7 @@ function L.Num(parent, w, onChange)
     e:SetFontObject(F.body)
     e:SetJustifyH("RIGHT")
     e:SetTextColor(C.text[1], C.text[2], C.text[3], 1)
-    e:SetScript("OnTextChanged", function(self, user) if user then onChange(tonumber(self:GetText()) or 0) end end)
+    e:SetScript("OnTextChanged", function(self, user) if user then onChange(Number(self:GetText()) or 0) end end)
     e:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
     e:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
     e:SetScript("OnEditFocusGained", function() box.edge:SetColor(C.focus) end)
@@ -1492,23 +1638,36 @@ function L.Num(parent, w, onChange)
     return box
 end
 
--- un texte avant et après un nombre : « 1 ticket tous les [10] po donnés »
+-- un texte avant et après un nombre : « 1 ticket tous les [10] po donnés » (des clés ; un signe seul,
+-- « % », tel quel)
+local function IsWord(s) return s ~= "" and s:find("[%a\128-\255]") ~= nil end
+local function Word(s) return IsWord(s) and Tr(s) or s end
 function L.Line(parent, before, w, after, onChange)
     local f = CreateFrame("Frame", nil, parent)
     f:SetHeight(24)
-    local x = 0
+    f.w, f.afterKey = w, after or ""
     if before and before ~= "" then
         f.before = W.Text(f, F.small, C.text)
         f.before:SetPoint("LEFT", 0, 0)
-        f.before:SetText(before)
-        x = math.floor((f.before:GetStringWidth() or 40) + 6)
+        W.Label(f.before, before)
     end
     f.num = L.Num(f, w, onChange)
-    f.num:SetPoint("LEFT", f, "LEFT", x, 0)
     f.after = W.Text(f, F.small, C.text)
     f.after:SetPoint("LEFT", f.num, "RIGHT", 6, 0)
-    f.after:SetText(after or "")
-    f:SetWidth(math.floor(x + w + 6 + (f.after:GetStringWidth() or 40)))
+    if IsWord(f.afterKey) then W.Label(f.after, f.afterKey) else f.after:SetText(f.afterKey) end
+    -- (la largeur prise sur le texte d'après tel que posé : la vue peut le changer, « minute »)
+    function f:Fit()
+        local x = 0
+        if self.before then x = math.floor((self.before:GetStringWidth() or 40) + 6) end
+        self.num:ClearAllPoints()
+        self.num:SetPoint("LEFT", self, "LEFT", x, 0)
+        local shown = self.after:GetText()
+        self.after:SetText(Word(self.afterKey))
+        self:SetWidth(math.floor(x + self.w + 6 + (self.after:GetStringWidth() or 40)))
+        self.after:SetText(shown)
+    end
+    f:Fit()
+    fits[#fits + 1] = f
     function f:SetEnabled(on)
         W.Color(self.after, on and C.text or C.muted)
         if self.before then W.Color(self.before, on and C.text or C.muted) end
@@ -1523,7 +1682,7 @@ function L.Box(parent)
     if T.dore then T.CardBox(b) else
         b.bg = W.Rect(b, C.panel)
         b.bg:SetAllPoints()
-        b.edge = W.Border(b, C.line)
+        b.edge = W.Border(b, C.cardEdge)
     end
     return b
 end
@@ -1608,7 +1767,7 @@ function L.Fill(row, p)
     -- un don qui vient d'arriver : « +50 po » après le nom, la ligne un instant éclairée
     local fl = L.flash
     if p.live and fl and fl.key == p.key and GetTime() - fl.at <= 2 then
-        row.plus:SetText("+" .. L.Po(fl.a))
+        row.plus:SetText((fl.a >= 10000) and ("+" .. L.Gold(fl.a)) or "")
         row.plus:ClearAllPoints()
         row.plus:SetPoint("LEFT", row, "LEFT", (row.nameX or 0) + math.min(row.name:GetStringWidth() or 0, (row.nameW or 120) - 50) + 8, 0)
         row.plus:Show()
@@ -1640,9 +1799,20 @@ function L.Fill(row, p)
     end
 end
 
+-- le lot remis : quand, et par qui (undo : le second clic demandé pour le décocher)
+function L.PaidText(dr, undo)
+    local day = W.Date("%d/%m", dr.done)
+    if undo then
+        if dr.dby then return Tf("Lot remis le %s par %s : clique encore sur « Lot remis » pour le décocher.", day, GBW.Short(dr.dby)) end
+        return Tf("Lot remis le %s : clique encore sur « Lot remis » pour le décocher.", day)
+    end
+    if dr.dby then return Tf("Lot remis le %s par %s.", day, GBW.Short(dr.dby)) end
+    return Tf("Lot remis le %s.", day)
+end
+
 -- un tirage passé
 function L.PastFill(row, dr)
-    row.date:SetText(date("%d/%m à %H h %M", dr.t))
+    row.date:SetText(W.Date("%d/%m à %H h %M", dr.t))
     row.by:SetText(GBW.Short(dr.by))
     row.rules:SetText(L.Short(dr))
     row.count:SetText(W.Group(dr.n))
@@ -1651,9 +1821,9 @@ function L.PastFill(row, dr)
     row.winner:SetText(table.concat(names, ", "))
     row.lot:SetText(UI.V.gold.Coin(dr.each * #dr.winners))
     local gone = dr.state == "x"
-    if gone then row.done:SetText("tirage annulé"); W.Color(row.done, C.faint)
-    elseif (dr.done or 0) > 0 then row.done:SetText("le " .. date("%d/%m", dr.done)); W.Color(row.done, C.green)
-    else row.done:SetText("pas encore"); W.Color(row.done, C.orange) end
+    if gone then row.done:SetText(Tr("tirage annulé")); W.Color(row.done, C.faint)
+    elseif (dr.done or 0) > 0 then row.done:SetText(Tr("le %s", "paid"):format(W.Date("%d/%m", dr.done))); W.Color(row.done, C.green)
+    else row.done:SetText(Tr("pas encore")); W.Color(row.done, C.orange) end
     for _, k in ipairs({ "date", "by", "rules", "count", "winner", "lot" }) do W.Color(row[k], gone and C.faint or C.text) end
     if not gone and UI.guild and L.Conflict(UI.guild, dr) then W.Color(row.date, C.orange) end
     if not gone and #dr.winners == 1 then
@@ -1669,18 +1839,17 @@ function L.PastMake(row)
         local dr = self.datum
         if not dr then return end
         W.Tip(self, function(tt)
-            tt:SetText(((dr.kind == "j") and "Jackpot du " or "Tirage du ") .. date("%d/%m/%Y à %H h %M", dr.t), 1, 1, 1)
+            tt:SetText(Tf((dr.kind == "j") and "Jackpot du %s" or "Tirage du %s", W.Date("%d/%m/%Y à %H h %M", dr.t)), 1, 1, 1)
             tt:AddLine((dr.kind == "j") and L.JSentence(dr.rules) or L.OldSentence(dr.rules, #dr.winners), 0.8, 0.82, 0.86, true)
             local o = UI.guild and L.Conflict(UI.guild, dr)
             if o then tt:AddLine(L.ClashText(dr, o), 1, 0.63, 0.25, true) end
             if dr.state == "x" then
-                tt:AddLine("Annulé" .. (dr.sby and (" par " .. GBW.Short(dr.sby)) or "") .. ".", 0.8, 0.82, 0.86)
+                tt:AddLine(dr.sby and Tf("Annulé par %s.", GBW.Short(dr.sby)) or Tr("Annulé."), 0.8, 0.82, 0.86)
             elseif (dr.done or 0) > 0 then
-                tt:AddLine("Lot remis le " .. date("%d/%m", dr.done) .. (dr.dby and (" par " .. GBW.Short(dr.dby)) or "") .. ".",
-                    0.8, 0.82, 0.86)
+                tt:AddLine(L.PaidText(dr), 0.8, 0.82, 0.86)
             end
             tt:AddLine(" ")
-            tt:AddLine("Clic : revoir le gagnant et les participants.", 0.55, 0.58, 0.64)
+            tt:AddLine(Tr("Clic : revoir le gagnant et les participants."), 0.55, 0.58, 0.64)
         end, "ANCHOR_CURSOR")
     end)
     row:SetScript("OnLeave", function(self) self.hl:Hide(); W.Untip(self) end)
@@ -1743,7 +1912,7 @@ function L:Build(parent)
     self.seg:SetPoint("LEFT", root, "TOPLEFT", T.dore and (T.TOOL_X + 6) or PAD, line)
     self.who = W.Text(root, F.small, C.faint, "RIGHT")
     self.who:SetPoint("RIGHT", root, "TOPRIGHT", -PAD, line)
-    self.who:SetText("Visible par le chef de guilde et les officiers")
+    W.Label(self.who, "Visible par le chef de guilde et les officiers")
 
     self:BuildSetup(root)
     self:BuildLive(root)
@@ -1773,7 +1942,7 @@ function L:Build(parent)
     flags:SetScript("OnEnter", function(self)
         if not self.all or #self.all <= #self.lines then return end
         W.Tip(self, function(tt)
-            tt:SetText("Ce que le journal de la banque a montré", 1, 1, 1)
+            tt:SetText(Tr("Ce que le journal de la banque a montré"), 1, 1, 1)
             for _, s in ipairs(self.all) do tt:AddLine(s, 1, 0.63, 0.25, true) end
         end, "ANCHOR_TOP")
     end)
@@ -1787,9 +1956,9 @@ function L:Build(parent)
     act:SetPoint("BOTTOMRIGHT", -PAD, 8)
     self.act = act
     self.stop = W.Button(act, "Arrêter et tirer au sort", function() L.Stop(UI.guild) end,
-        { h = T.dore and 30 or 26, red = true, font = T.dore and F.card or F.head, pad = 36 })
+        { h = T.dore and 30 or 26, red = true, font = T.dore and F.card or F.body, pad = 36 })
     self.stop:SetPoint("RIGHT", -8, 0)
-    self.cancel = W.Button(act, "Annuler", function() L:CancelNow() end, { h = T.dore and 26 or 24, font = F.small })
+    self.cancel = W.Button(act, "Annuler", function() L:CancelNow() end, { h = 26, font = T.dore and F.small or F.body })
     self.cancel:SetPoint("RIGHT", self.stop, "LEFT", -8, 0)
     self.lot = W.Text(act, F.body, C.text)
     self.lot:SetPoint("TOPLEFT", 12, -7)
@@ -1814,7 +1983,7 @@ function L:BuildSetup(root)
     self.setup = sh
     local title = W.Text(sh, T.dore and F.card or F.head, C.accent)
     title:SetPoint("TOPLEFT", 14, -10)
-    title:SetText("Préparer le jackpot")
+    W.Label(title, "Préparer le jackpot")
     self.lastNote = W.Text(sh, F.small, C.muted, "RIGHT")
     self.lastNote:SetPoint("TOPRIGHT", -14, -11)
     self.lastNote:SetPoint("LEFT", title, "RIGHT", 20, 0)
@@ -1841,7 +2010,7 @@ function L:BuildSetup(root)
     local function ask(col, text, y)
         local t = W.Text(cols[col], T.dore and F.label or F.small, C.accent)
         t:SetPoint("TOPLEFT", 0, y)
-        t:SetText(text)
+        W.Label(t, text)
         return t
     end
     local function place(f, col, x, y) f:SetPoint("TOPLEFT", cols[col], "TOPLEFT", x, y) end
@@ -1849,7 +2018,7 @@ function L:BuildSetup(root)
         local t = W.Text(cols[col], F.tiny, C.muted)
         t:SetPoint("TOPLEFT", x, y)
         t:SetPoint("RIGHT", cols[col], "RIGHT", 0, 0)
-        t:SetText(text)
+        W.Label(t, text)
         return t
     end
     -- à gauche : la durée, le ticket, le lot
@@ -1877,20 +2046,20 @@ function L:BuildSetup(root)
     Q.pct.num.fix = function() return UI.guild and L.Data(UI.guild).jrules.part or 50 end
     Q.keep = W.Text(cols[1], F.tiny, C.muted)
     Q.keep:SetPoint("LEFT", Q.pct, "RIGHT", 10, 0)
-    Q.keep:SetText("la guilde garde le reste")
+    W.Label(Q.keep, "la guilde garde le reste")
     -- à droite : les annonces, et contre la triche
     ask(2, "Les annonces dans la guilde", 0)
     Q.announce = L.Check(cols[2], "Les écrire dans le canal de guilde", function()
         if UI.guild then set("announce", not L.Data(UI.guild).jrules.announce) end
     end, function(tt)
         local r = UI.guild and L.Data(UI.guild).jrules or L.JDEFAULT
-        tt:SetText("Ce que la guilde lira", 1, 1, 1)
-        tt:AddLine("Écrit dans le canal de guilde, en ton nom :", 0.8, 0.82, 0.86, true)
+        tt:SetText(Tr("Ce que la guilde lira"), 1, 1, 1)
+        tt:AddLine(Tr("Écrit dans le canal de guilde, en ton nom :"), 0.8, 0.82, 0.86, true)
         local said = { L.Opening(r) }
         if r.dur > 60 then said[#said + 1] = L.LastMinute(11250000) end
-        said[#said + 1] = L.TEN
+        said[#said + 1] = Tr(L.TEN)
         said[#said + 1] = L.MovedText(300, 1200)
-        said[#said + 1] = "Jackpot terminé ! Dain gagne 1 125 po avec 250 tickets sur 1 125."
+        said[#said + 1] = EndText("Dain", 11250000, 250, 1125)
         for _, s in ipairs(said) do tt:AddLine(s, 0.25, 1, 0.25, true) end
     end)
     place(Q.announce, 2, 0, -17)
@@ -1901,7 +2070,7 @@ function L:BuildSetup(root)
     why:SetPoint("RIGHT", cols[2], "RIGHT", 0, 0)
     why:SetJustifyV("TOP")
     if why.SetWordWrap then why:SetWordWrap(true) end
-    why:SetText("Les tickets se comptent sur l'or laissé : les dons moins les retraits pendant le jackpot.")
+    W.Label(why, "Les tickets se comptent sur l'or laissé : les dons moins les retraits pendant le jackpot.")
     Q.look = L.Check(cols[2], "Compter aussi ses retraits des 24 h d'avant", function()
         if UI.guild then set("look24", not L.Data(UI.guild).jrules.look24) end
     end, { "Les retraits des 24 h d'avant",
@@ -1918,18 +2087,18 @@ function L:BuildSetup(root)
     fline:SetPoint("BOTTOMRIGHT", -1, 52)
     fline:SetHeight(1)
     self.launch = W.Button(sh, "Lancer le jackpot", function() L:AskStart() end,
-        { h = T.dore and 32 or 28, red = true, font = T.dore and F.card or F.head, pad = 40 })
+        { h = T.dore and 32 or 28, red = true, font = T.dore and F.card or F.body, pad = 40 })
     self.launch:SetPoint("BOTTOMRIGHT", -12, 10)
     self.bank = Pill(sh)
     self.bank:SetPoint("RIGHT", self.launch, "LEFT", -12, 0)
     self.stay = W.Text(sh, F.body, C.text)
     self.stay:SetPoint("BOTTOMLEFT", 14, 29)
-    self.stay:SetText("Reste à la banque du début à la fin.")
+    W.Label(self.stay, "Reste à la banque du début à la fin.")
     self.stay2 = W.Text(sh, F.tiny, C.muted)
     self.stay2:SetPoint("BOTTOMLEFT", 14, 13)
     self.stay2:SetPoint("RIGHT", self.bank, "LEFT", -12, 0)
     if self.stay2.SetWordWrap then self.stay2:SetWordWrap(false) end
-    self.stay2:SetText("Banque fermée ou /reload : pause. La fenêtre de l'addon, elle, peut se fermer.")
+    W.Label(self.stay2, "Banque fermée ou /reload : pause. La fenêtre de l'addon, elle, peut se fermer.")
     -- la validation : par-dessus le panneau, avant que le jackpot parte
     local ask = CreateFrame("Frame", nil, sh)
     ask:SetAllPoints()
@@ -1952,9 +2121,9 @@ function L:BuildSetup(root)
         if UI.guild and L.Data(UI.guild).jrules.dur ~= ask.dur then return L:AskStart() end
         ask:Hide(); L.Start(UI.guild)
     end,
-        { h = T.dore and 30 or 26, red = true, font = T.dore and F.card or F.head, pad = 44 })
+        { h = T.dore and 30 or 26, red = true, font = T.dore and F.card or F.body, pad = 44 })
     ask.go:SetPoint("BOTTOMRIGHT", -14, 14)
-    ask.back = W.Button(box, "Retour", function() ask:Hide() end, { h = T.dore and 26 or 24, font = F.small })
+    ask.back = W.Button(box, "Retour", function() ask:Hide() end, { h = T.dore and 26 or 26, font = T.dore and F.small or F.body })
     ask.back:SetPoint("RIGHT", ask.go, "LEFT", -8, 0)
     ask:Hide()
     self.ask = ask
@@ -1969,11 +2138,13 @@ function L:AskStart()
     if not guild or not L.CanStart(guild) then self.ask:Hide() return end
     for _, k in ipairs({ "dur", "price", "pct" }) do self.Q[k].num.edit:ClearFocus() end
     self.ask.dur = L.Data(guild).jrules.dur
-    local m = Minutes(self.ask.dur)
-    self.ask.title:SetText("Lancer le jackpot pour " .. m .. " ?")
-    self.ask.text:SetText("Garde la banque de guilde ouverte pendant " .. m .. ". Si elle se ferme, ou après un /reload, "
-        .. "le jackpot se met en pause et le temps s'arrête jusqu'à ce que tu la rouvres.")
+    self:AskText()
     self.ask:Show()
+end
+function L:AskText()
+    local m = Minutes(self.ask.dur)
+    self.ask.title:SetText(Tf("Lancer le jackpot pour %s ?", m))
+    self.ask.text:SetText(Tf("Garde la banque de guilde ouverte pendant %s. Si elle se ferme, ou après un /reload, le jackpot se met en pause et le temps s'arrête jusqu'à ce que tu la rouvres.", m))
 end
 
 -- les choix du panneau, d'après les règles
@@ -1982,7 +2153,7 @@ function L:SyncSetup()
     if not guild then return end
     local r, Q = L.Data(guild).jrules, self.Q
     if not Q.dur.num.edit:HasFocus() then Q.dur.num:Set(math.floor(r.dur / 60)) end
-    Q.dur.after:SetText((r.dur <= 60) and "minute" or "minutes")
+    Q.dur.after:SetText(Tr((r.dur <= 60) and "minute" or "minutes"))
     Q.all:SetOn(r.all)
     Q.part:SetOn(not r.all)
     Q.pct:SetEnabled(not r.all)
@@ -1991,8 +2162,7 @@ function L:SyncSetup()
     Q.look:SetOn(r.look24)
     if not Q.price.num.edit:HasFocus() then Q.price.num:Set(r.price) end
     if not Q.pct.num.edit:HasFocus() then Q.pct.num:Set(r.part) end
-    self.summary:SetText("Le jackpot : " .. L.ShortDur(r.dur) .. ", " .. L.PriceText(r.price) .. ", "
-        .. LotWords(r) .. " au gagnant" .. (r.announce and ", annoncé dans la guilde." or ", sans annonce."))
+    self.summary:SetText(L.JSentence(r, true))
 end
 
 -- le jackpot en cours : cinq cartes, la pause, et (en commun avec un tirage) la liste, les faits, la bande
@@ -2007,7 +2177,7 @@ function L:BuildLive(root)
             c:SetHeight(UI.V.gold.CARD_H)
             c.bg = W.Rect(c, C.panel)
             c.bg:SetAllPoints()
-            c.edge = W.Border(c, { 1, 1, 1, 0 })
+            c.edge = W.Border(c, C.cardEdge)
             c.label = W.Text(c, F.tiny, C.faint)
             c.label:SetPoint("TOPLEFT", 12, -10)
             c.label:SetPoint("TOPRIGHT", -10, -10)
@@ -2018,7 +2188,7 @@ function L:BuildLive(root)
             c.sub:SetPoint("TOPLEFT", 12, -49)
             c.sub:SetPoint("TOPRIGHT", -10, -49)
         end
-        c.label:SetText(T.dore and L.CARDS[i] or W.Upper(L.CARDS[i]))
+        W.Label(c.label, L.CARDS[i], not T.dore and W.Upper or nil)
         if c.sub.SetWordWrap then c.sub:SetWordWrap(false) end
         self.cards[i] = c
     end
@@ -2053,10 +2223,11 @@ function L:BuildLive(root)
     c1.delta:SetPoint("TOPRIGHT", c1.label, "TOPRIGHT", 0, 0)
     -- la banque : un point devant le mot
     local c5 = self.cards[5]
-    c5.dot = T.Disc(c5, 9, C.green, "OVERLAY")
-    c5.dot:SetPoint("LEFT", c5.value, "LEFT", 0, 0)
     c5.word = W.Text(c5, F.num, C.green)
-    c5.word:SetPoint("LEFT", c5.dot, "RIGHT", 8, 0)
+    if T.dore then c5.word:SetPoint("LEFT", c5, "TOPLEFT", 14 + 17, -38)
+    else c5.word:SetPoint("TOPLEFT", c5, "TOPLEFT", 12 + 17, -24) end
+    c5.dot = T.Disc(c5, 9, C.green, "OVERLAY")
+    c5.dot:SetPoint("RIGHT", c5.word, "LEFT", -8, 0)
     c5.value:SetText("")
     -- la banque fermée : le bandeau de la pause
     local pause = CreateFrame("Frame", nil, root)
@@ -2078,10 +2249,10 @@ function L.StepState(live, plus)
     local ok, why = L.CanShift(live)
     if not ok then return false, why end
     if plus and live.run + L.Left(live) >= L.DUR_MAX - 0.5 then
-        return false, "Le jackpot dure déjà le plus longtemps possible : " .. W.Group(math.floor(L.DUR_MAX / 60)) .. " minutes."
+        return false, Tf("Le jackpot dure déjà le plus longtemps possible : %s minutes.", W.Group(math.floor(L.DUR_MAX / 60)))
     end
     if not plus and L.Left(live) <= L.MIN_LEFT then
-        return false, "Il reste 1 minute ou moins : le temps ne descend pas plus bas."
+        return false, Tr("Il reste 1 minute ou moins : le temps ne descend pas plus bas.")
     end
     return true, nil
 end
@@ -2089,14 +2260,14 @@ end
 -- la bulle de - et de +
 function L.StepTip(tt, plus)
     local live = L.Live(UI.guild)
-    tt:SetText(plus and "Ajouter 1 minute" or "Retirer 1 minute", 1, 1, 1)
+    tt:SetText(Tr(plus and "Ajouter 1 minute" or "Retirer 1 minute"), 1, 1, 1)
     local ok, why = L.StepState(live, plus)
     if not ok then
         if why then tt:AddLine(why, 1, 0.63, 0.25, true) end
         return
     end
-    tt:AddLine(plus and "Maj+clic : 5 minutes." or "Maj+clic : 5 minutes. Le temps ne descend pas sous 1 minute.", 0.8, 0.82, 0.86, true)
-    if live.announce then tt:AddLine("Annoncé dans la guilde.", 0.55, 0.58, 0.64) end
+    tt:AddLine(Tr(plus and "Maj+clic : 5 minutes." or "Maj+clic : 5 minutes. Le temps ne descend pas sous 1 minute."), 0.8, 0.82, 0.86, true)
+    if live.announce then tt:AddLine(Tr("Annoncé dans la guilde."), 0.55, 0.58, 0.64) end
 end
 
 -- un petit bouton carré, - ou + dessiné (pas un caractère : toutes les polices ne l'ont pas)
@@ -2147,8 +2318,8 @@ function L:BuildResult(root)
     self.given.tip = { "Lot remis", "À cocher une fois l'or envoyé au gagnant. Les autres officiers le voient." }
     self.announce = W.Button(card, "Annoncer à la guilde", function() L:AnnounceNow() end, { h = bh, font = F.small })
     self.announce.tip = function(tt)
-        tt:SetText("Annoncer à la guilde", 1, 1, 1)
-        tt:AddLine("Écrit dans le canal de guilde, en ton nom :", 0.8, 0.82, 0.86, true)
+        tt:SetText(Tr("Annoncer à la guilde"), 1, 1, 1)
+        tt:AddLine(Tr("Écrit dans le canal de guilde, en ton nom :"), 0.8, 0.82, 0.86, true)
         tt:AddLine(L.shownDraw and L.Announce(L.shownDraw) or "", 0.25, 1, 0.25, true)
     end
     self.said = CreateFrame("Frame", nil, card)
@@ -2157,15 +2328,42 @@ function L:BuildResult(root)
     self.said.dot:SetPoint("LEFT", 4, 0)
     self.said.text = W.Text(self.said, F.small, C.green)
     self.said.text:SetPoint("LEFT", self.said.dot, "RIGHT", 7, 0)
-    self.said.text:SetText("Annoncé dans la guilde")
-    self.said:SetWidth(math.floor(4 + 7 + 7 + (self.said.text:GetStringWidth() or 120) + 6))
+    W.Label(self.said.text, "Annoncé dans la guilde")
+    function self.said:Fit() self:SetWidth(math.floor(4 + 7 + 7 + (self.text:GetStringWidth() or 120) + 6)) end
+    self.said:Fit()
+    fits[#fits + 1] = self.said
     self.again = W.Button(card, "Nouveau jackpot", function()
         L.mode = (L.from == "past") and "past" or "now"
         L.shown, L.from, L.key = nil, nil, nil
         UI:Refresh()
     end, { h = bh, font = F.small })
-    -- (les noms qui défilent avant le gagnant)
-    card:SetScript("OnUpdate", function() if L.roll then L:Roll() end end)
+    -- (les noms qui défilent avant le gagnant : une bande sur la ligne du nom, un cadre au milieu)
+    local reel = CreateFrame("Frame", nil, card)
+    reel:SetPoint("TOP", self.cTitle, "BOTTOM", 0, -8)
+    reel:SetPoint("LEFT", 16, 0)
+    reel:SetPoint("RIGHT", -16, 0)
+    reel:SetHeight(18)
+    reel.box = CreateFrame("Frame", nil, reel)
+    reel.box:SetSize(L.SLOT - 8, 26)
+    reel.box:SetPoint("CENTER")
+    reel.box.fill = W.Rect(reel.box, C.clear or { 0, 0, 0, 0 }, "BACKGROUND")
+    reel.box.fill:SetAllPoints()
+    reel.box.edge = W.Border(reel.box, C.line)
+    reel.meter = W.Text(reel, F.name, C.text)                -- (mesure les pseudos : sans largeur, vide hors mesure)
+    reel.meter:SetPoint("CENTER")
+    reel.over = CreateFrame("Frame", nil, reel)
+    reel.over:SetAllPoints()
+    reel.over:SetFrameLevel(reel.box:GetFrameLevel() + 1)
+    reel.names = {}
+    for i = 1, 7 do
+        local fs = W.Text(reel.over, F.name, C.muted, "CENTER")
+        fs:SetWidth(L.SLOT - 12)
+        fs:SetWordWrap(false)
+        reel.names[i] = fs
+    end
+    reel:Hide()
+    self.reel = reel
+    card:SetScript("OnUpdate", function() local dr = L.shownDraw; if dr and L.rolls[dr.id] then L:Roll() end end)
 end
 
 -- les boutons du gagnant, centrés sous lui
@@ -2182,25 +2380,119 @@ function L:PlaceResultButtons(list)
     end
 end
 
--- les noms des participants défilent, de plus en plus lentement, puis le gagnant (1,3 s)
-L.ROLL = 1.3
-function L.Rolling(dr) return L.roll ~= nil and L.roll.id == dr.id and GetTime() - L.roll.t0 < L.ROLL end
+-- Le défilement : tous les participants qui ont un ticket passent sous le cadre du milieu, de plus en plus
+-- lentement, jusqu'au gagnant, déjà tiré au sort selon les tickets (L.Pick). 8,5 s qui ralentissent, le
+-- gagnant seul jusqu'à 10 s, puis le résultat. L.rolls : l'heure (GetTime) où chaque défilement a commencé.
+L.ROLL, L.SPIN, L.SLOT = 10, 8.5, 150
+L.rolls = {}
+function L.Rolling(dr) local t0 = L.rolls[dr.id]; return t0 ~= nil and GetTime() - t0 < L.ROLL end
+
+-- au moins deux participants avec un ticket (seul, il n'y a rien à faire défiler), tous là (chez un autre
+-- officier, ils arrivent après le tirage, en plusieurs messages), le gagnant parmi eux
+function L.Spins(dr)
+    local n, win = 0, dr.winners[1] and dr.winners[1].key
+    local found = false
+    for _, p in ipairs(dr.players or {}) do
+        if (p.tickets or 0) > 0 then
+            n = n + 1
+            if p.key == win then found = true end
+        end
+    end
+    return dr.kind == "j" and n >= 2 and n >= (dr.n or 0) and found
+end
+
+-- la bande d'un tirage : ses participants mélangés (le même ordre chez tous, tiré de son id), le rang du
+-- gagnant au bout, après au moins 45 noms (et chaque participant passé au moins une fois), et la place de
+-- chaque nom, réglée sur le plus long (meter : un texte à sa police) pour qu'aucun ne soit jamais coupé
+function L.Reel(dr, meter)
+    local keys = {}
+    for _, p in ipairs(dr.players or {}) do if (p.tickets or 0) > 0 then keys[#keys + 1] = p.key end end
+    table.sort(keys)
+    local seed = 7
+    for i = 1, #dr.id do seed = (seed * 31 + dr.id:byte(i)) % 2147483647 end
+    for i = #keys, 2, -1 do
+        seed = (seed * 16807) % 2147483647
+        local j = seed % i + 1
+        keys[i], keys[j] = keys[j], keys[i]
+    end
+    local n, at, names = #keys, 1, {}
+    for i, k in ipairs(keys) do
+        names[i] = GBW.Short(k)
+        if k == dr.winners[1].key then at = i end
+    end
+    local least = math.min(150, math.max(45, n + 6))
+    local wide = 0
+    if meter then
+        for _, name in ipairs(names) do
+            meter:SetText(name)
+            local w = meter.GetUnboundedStringWidth and meter:GetUnboundedStringWidth() or meter:GetStringWidth()
+            wide = math.max(wide, w or 0)
+        end
+        meter:SetText("")
+    end
+    return { names = names, n = n, last = least + (at - least) % n, slot = math.max(L.SLOT, math.ceil(wide) + 40) }
+end
+
 function L:Roll()
-    local r, dr = L.roll, L.shownDraw
-    if not dr or dr.id ~= r.id or not self.card:IsVisible() then L.roll = nil; return end
-    local t = GetTime() - r.t0
+    local dr, reel = L.shownDraw, self.reel
+    local t = GetTime() - L.rolls[dr.id]
     if t >= L.ROLL then
-        L.roll = nil
+        L.rolls[dr.id] = nil
+        if dr.sayAt and dr.by == GBW.Me() then L.SayEnd(dr, true) end    -- (avant le résultat et son bouton)
         L.key = nil
         UI:Refresh()
         return
     end
-    local step = math.floor((t / L.ROLL) ^ 0.5 * 14)
-    if step ~= r.step and dr.players and #dr.players > 0 then
-        r.step = step
-        local p = dr.players[(step * 3) % #dr.players + 1]
-        self.cName:SetText(GBW.Short(p.key))
-        W.Color(self.cName, C.faint)
+    if reel.id ~= dr.id then
+        reel.id, reel.list, reel.landed, reel.edgeA = dr.id, L.Reel(dr, reel.meter), nil, nil
+        reel.box:SetWidth(reel.list.slot - 8)
+        for _, fs in ipairs(reel.names) do fs:SetWidth(reel.list.slot - 12) end
+    end
+    local list, slot = reel.list, reel.list.slot
+    -- la position, en noms : vite au départ, de plus en plus lentement, le gagnant sous le cadre à 8,5 s
+    local u = math.min(1, t / L.SPIN)
+    local pos = (list.last - 1) * (1 - (1 - u) ^ 3)
+    local landed = t >= L.SPIN
+    local fade = landed and math.max(0, 1 - (t - L.SPIN) / 0.6) or 1      -- puis les autres s'effacent
+    if reel.landed ~= landed then                                            -- (arrêté : ce qu'il gagne)
+        reel.landed = landed
+        self.cGain:SetText(landed and self.rollGain or Tr("Tirage au sort en cours"))
+        W.Color(self.cGain, landed and C.text or C.muted)
+    end
+    local half = math.min(400, math.floor((reel:GetWidth() or 800) / 2))
+    local gold = T.dore and T.GOLD or C.accent
+    local mt, tx = C.muted, C.text
+    local base = math.floor(pos)
+    for j, fs in ipairs(reel.names) do
+        local k = base + j - 3
+        local x = (k - 1 - pos) * slot
+        local d = math.abs(x) / half
+        if d >= 1 then fs:Hide()
+        else
+            if fs.k ~= k or fs.id ~= dr.id then fs.k, fs.id = k, dr.id; fs:SetText(list.names[(k - 1) % list.n + 1]) end
+            fs:ClearAllPoints()
+            fs:SetPoint("CENTER", reel, "CENTER", math.floor(x + 0.5), 0)
+            if landed and k == list.last then
+                local m = UI.guild and UI.guild.members[dr.winners[1].key]
+                local c = UI.ClassColor(m and m.c)
+                fs:SetTextColor(c[1], c[2], c[3], 1)
+            else
+                local w = math.max(0, 1 - math.abs(x) / slot)                -- 1 sous le cadre
+                local a = (1 - d) ^ 1.5 * fade
+                fs:SetTextColor(mt[1] + (tx[1] - mt[1]) * w, mt[2] + (tx[2] - mt[2]) * w, mt[3] + (tx[3] - mt[3]) * w, a)
+            end
+            fs:Show()
+        end
+    end
+    -- le cadre : discret pendant le défilement, plein quand il s'arrête, puis il s'efface avec les autres
+    local edge = landed and 0.9 * fade or 0.45
+    if reel.edgeA ~= edge then
+        reel.edgeA = edge
+        local c = reel.edgeC or {}
+        reel.edgeC = c
+        c[1], c[2], c[3], c[4] = gold[1], gold[2], gold[3], edge
+        reel.box.edge:SetColor(c)
+        reel.box.fill:SetColorTexture(gold[1], gold[2], gold[3], (landed and 0.12 or 0.06) * fade)
     end
 end
 
@@ -2227,14 +2519,18 @@ function L.Announce(dr)
     if dr.kind == "j" then return L.Ending(dr) end
     local names = {}
     for _, w in ipairs(dr.winners) do names[#names + 1] = GBW.Short(w.key) end
-    local who = (#names == 1) and (names[1] .. " gagne " .. L.Po(dr.each))
-        or (table.concat(names, ", ") .. " gagnent " .. L.Po(dr.each) .. " chacun")
-    return "Loterie de la guilde : " .. who .. ". " .. L.Count(dr.n, "participant") .. "."
+    local one = W.One(dr.n)
+    if #names == 1 then
+        return Tf(one and "Loterie de la guilde : %s gagne %s. %s participant." or "Loterie de la guilde : %s gagne %s. %s participants.",
+            names[1], L.Po(dr.each), W.Group(dr.n))
+    end
+    return Tf(one and "Loterie de la guilde : %s gagnent %s chacun. %s participant."
+        or "Loterie de la guilde : %s gagnent %s chacun. %s participants.", table.concat(names, ", "), L.Po(dr.each), W.Group(dr.n))
 end
 
 function L:AnnounceNow()
     local dr = L.shownDraw
-    if not dr or dr.state == "x" then return end
+    if not dr or dr.state == "x" or dr.said or L.Awaited(dr) then return end   -- (deux clics : une seule fois)
     Say(L.Announce(dr))
     dr.said = GetServerTime()
     if dr.kind == "j" then L.Changed(dr) end
@@ -2295,7 +2591,7 @@ function L:SetFlags(list, n)
         if on then
             local s = list[i]
             if i == shown and #list > shown then
-                s = "Et " .. (#list - shown + 1) .. " autres faits du journal : survole pour les voir."
+                s = Tf("Et %s autres faits du journal : survole pour les voir.", #list - shown + 1)
             end
             line.text:SetText(s)
         end
@@ -2308,7 +2604,7 @@ end
 -- la liste des joueurs : la recherche, puis les participants (live : le jackpot en cours)
 function L:SetPlayers(list, key, live)
     local q = UI.S.search or ""
-    key = key .. "|" .. q .. "|" .. tostring(L.flash and L.flash.at or 0)
+    key = key .. "|" .. q .. "|" .. tostring(L.flash and L.flash.at or 0) .. "|" .. ns.Lang()
     if L.key == key then self.tbl.list:Update(); return end
     L.peak = 0
     for _, p in ipairs(list) do
@@ -2358,7 +2654,7 @@ function L:Refresh(guild)
     if mode ~= "now" or live then self.ask:Hide() end
     self.seg:Set((mode == "past" or L.from == "past") and "past" or "now")
     local draws = L.Draws(guild)
-    local pastB, label = self.seg.buttons.past, "Tirages passés (" .. #draws .. ")"
+    local pastB, label = self.seg.buttons.past, Tf("Tirages passés (%s)", #draws)
     if not T.dore then pastB:SetLabel(label)
     else
         -- thème Doré : le dernier bouton de la bande grandit avec son texte
@@ -2383,14 +2679,14 @@ function L:Refresh(guild)
     self:SyncSetup()
     local ok = L.CanStart(guild)
     local other = L.Elsewhere()
-    if other then self.bank:Set("Jackpot en cours chez " .. GBW.Short(other.by), C.orange)
-    elseif not GBW.IsBankOpen() then self.bank:Set("Banque fermée", C.red)
-    else self.bank:Set("Banque ouverte", C.green) end
+    if other then self.bank:Set(Tf("Jackpot en cours chez %s", GBW.Short(other.by)), C.orange)
+    elseif not GBW.IsBankOpen() then self.bank:Set(Tr("Banque fermée"), C.red)
+    else self.bank:Set(Tr("Banque ouverte"), C.green) end
     self.launch:SetAlpha(ok and 1 or 0.45)
     self.launch:EnableMouse(ok)
-    if not ok then self.ask:Hide() end
+    if not ok then self.ask:Hide() elseif self.ask:IsShown() then self:AskText() end
     local empty = L.empty and (UI.now or GetServerTime()) - L.empty.t < 600 and L.empty.text
-    self.lastNote:SetText(empty or "")
+    self.lastNote:SetText(empty and Tr(empty) or "")
 end
 
 -- le jackpot en cours
@@ -2426,12 +2722,12 @@ function L:RefreshLive(guild, live)
     self:Layout()
     local list = {}
     for _, p in ipairs(res.list) do
-        list[#list + 1] = Row(guild, p.key, p.net, p.tickets, res.tickets)
+        list[#list + 1] = Row(guild, p.key, p.net - p.net % 10000, p.tickets, res.tickets)
     end
     self:SetPlayers(list, "live|" .. L.ver .. "|" .. #live.ev, true)
-    self.tbl.empty:SetText(#res.list == 0 and (live.opening and "Le jackpot s'ouvre dans un instant : les dons compteront à partir de là."
+    self.tbl.empty:SetText(Tr(#res.list == 0 and (live.opening and "Le jackpot s'ouvre dans un instant : les dons compteront à partir de là."
         or "Personne n'a encore donné. Chaque don à la banque apparaîtra ici.")
-        or ((#self.tbl.list.data == 0) and "Aucun joueur ne correspond à la recherche." or ""))
+        or ((#self.tbl.list.data == 0) and "Aucun joueur ne correspond à la recherche." or "")))
     Show(self.tbl.empty, #self.tbl.list.data == 0)
     self.act:Show()
     self.cancel:Show()
@@ -2448,9 +2744,9 @@ function L:LiveTick(guild, live, res)
     local left = L.Left(live)
     local c = self.cards
     local stopping = live.stop and mine
-    local head = stopping and "Tirage au sort" or (paused and "En pause" or (live.opening and "Ouverture" or "Fin dans"))
+    local head = Tr(stopping and "Tirage au sort" or (paused and "En pause" or (live.opening and "Ouverture" or "Fin dans")))
     c[1].label:SetText(T.dore and head or W.Upper(head))
-    c[1].value:SetText(stopping and "Imminent" or Clock(left))
+    c[1].value:SetText(stopping and Tr("Imminent") or Clock(left))
     W.Color(c[1].value, stopping and (T.dore and T.GOLD or C.accent) or ((paused or live.opening) and C.muted or (T.dore and T.WHITE or C.text)))
     local steps = mine and not live.stop and not live.opening
     Show(c[1].less, steps)
@@ -2464,7 +2760,7 @@ function L:LiveTick(guild, live, res)
     local sh = L.shifted
     if steps and sh and sh.id == live.id and GetTime() - sh.at < L.MOVED_WAIT and math.abs(sh.a) >= 1 then
         local a = math.abs(sh.a)
-        c[1].delta:SetText(((sh.a > 0) and "+" or "-") .. ((a < 59.5) and (math.floor(a + 0.5) .. " s") or L.ShortDur(a)))
+        c[1].delta:SetText(((sh.a > 0) and "+" or "-") .. ((a < 59.5) and Tf("%s s", math.floor(a + 0.5)) or L.ShortDur(a)))
         W.Color(c[1].delta, (sh.a > 0) and C.green or C.orange)
         c[1].delta:Show()
     else
@@ -2472,53 +2768,54 @@ function L:LiveTick(guild, live, res)
     end
     local tw = c[1].track:GetWidth() or 100
     c[1].fill:SetWidth(math.max(1, math.floor(tw * math.min(1, live.run / math.max(1, live.dur)) + 0.5)))
-    c[2].value:SetText(L.Po(res.pot))
-    c[2].sub:SetText(live.all and "tout pour le gagnant" or (live.part .. " % pour le gagnant"))
+    c[2].value:SetText(L.Gold(res.pot))
+    c[2].sub:SetText(live.all and Tr("tout pour le gagnant") or Tf("%s %% pour le gagnant", live.part))
     c[3].value:SetText(W.Group(res.tickets))
     c[3].sub:SetText(L.PriceText(live.price))
     c[4].value:SetText(W.Group(res.n))
     local last
     for i = #live.ev, 1, -1 do if not live.ev[i].w then last = live.ev[i]; break end end
-    c[4].sub:SetText(last and ("dernier : " .. GBW.Short(last.k) .. ", " .. L.Po(last.a)) or "aucun don pour le moment")
+    c[4].sub:SetText(not last and Tr("aucun don pour le moment") or (last.a >= 10000)
+        and Tf("dernier : %s, %s", GBW.Short(last.k), L.Gold(last.a)) or Tf("dernier : %s", GBW.Short(last.k)))
     local open = mine and GBW.IsBankOpen()
     local col = open and C.green or C.red
     c[5].dot:SetVertexColor(col[1], col[2], col[3], 1)
-    c[5].word:SetText(open and "Ouverte" or "Fermée")
+    c[5].word:SetText(Tr(open and "Ouverte" or "Fermée"))
     W.Color(c[5].word, col)
-    c[5].sub:SetText(stopping and "dernière lecture" or (not open and "jackpot en pause")
-        or ((live.opening or live.skip) and "lecture de la banque" or "chaque don est compté"))
+    c[5].sub:SetText(Tr(stopping and "dernière lecture" or (not open and "jackpot en pause")
+        or ((live.opening or live.skip) and "lecture de la banque" or "chaque don est compté")))
     if T.dore then c[5].edge:SetColor(open and T.CARD_EDGE or { C.red[1], C.red[2], C.red[3], 0.55 }) end
     -- la pause : ce qui comptera
     if not mine then
-        self.pause.text:SetText("Ce jackpot a été lancé par " .. GBW.Short(live.by) .. " : il ne reprend que sur son personnage.")
+        self.pause.text:SetText(Tf("Ce jackpot a été lancé par %s : il ne reprend que sur son personnage.", GBW.Short(live.by)))
     elseif paused and live.opening then
-        self.pause.text:SetText("Banque fermée : le jackpot ne s'est pas encore ouvert. Rouvre la banque pour l'ouvrir.")
+        self.pause.text:SetText(Tr("Banque fermée : le jackpot ne s'est pas encore ouvert. Rouvre la banque pour l'ouvrir."))
     elseif paused then
         local long = GetServerTime() - live.pauseAt > L.PAUSE_MAX
-        self.pause.text:SetText(long and "Banque fermée depuis plus de 10 minutes : les dons faits pendant ce temps ne compteront pas."
-            or "Banque fermée : le jackpot est en pause. Rouvre-la dans les 10 minutes : les dons faits entre-temps compteront.")
+        self.pause.text:SetText(Tr(long and "Banque fermée depuis plus de 10 minutes : les dons faits pendant ce temps ne compteront pas."
+            or "Banque fermée : le jackpot est en pause. Rouvre-la dans les 10 minutes : les dons faits entre-temps compteront."))
     end
     -- la bande du bas
     if not mine then
-        self.lot:SetText(W.Hex(C.muted) .. "Seul " .. GBW.Short(live.by) .. " peut le reprendre ; tu peux l'annuler.|r")
+        self.lot:SetText(W.Hex(C.muted) .. Tf("Seul %s peut le reprendre ; tu peux l'annuler.", GBW.Short(live.by)) .. "|r")
         self.lotSub:SetText("")
     elseif live.stop then
-        self.lot:SetText("Lecture des derniers dons, puis le tirage au sort.")
-        self.lotSub:SetText("Quelques secondes : un don fait à la dernière seconde compte aussi.")
+        self.lot:SetText(Tr("Lecture des derniers dons, puis le tirage au sort."))
+        self.lotSub:SetText(Tr("Quelques secondes : un don fait à la dernière seconde compte aussi."))
     elseif live.opening and not paused then
-        self.lot:SetText((GetTime() - (live.stepAt or 0) > 8) and "La banque répond lentement : le jackpot s'ouvre dès une lecture sûre."
-            or "Lecture de la banque : le jackpot s'ouvre dans un instant.")
-        self.lotSub:SetText(live.announce and "L'ouverture sera annoncée dans la guilde." or "Aucune annonce dans la guilde.")
+        self.lot:SetText(Tr((GetTime() - (live.stepAt or 0) > 8) and "La banque répond lentement : le jackpot s'ouvre dès une lecture sûre."
+            or "Lecture de la banque : le jackpot s'ouvre dans un instant."))
+        self.lotSub:SetText(Tr(live.announce and "L'ouverture sera annoncée dans la guilde." or "Aucune annonce dans la guilde."))
     elseif paused then
-        self.lot:SetText(W.Hex(C.red) .. (live.opening and "Rouvre la banque pour ouvrir le jackpot.|r"
-            or "Rouvre la banque pour reprendre ou pour tirer au sort.|r"))
+        self.lot:SetText(W.Hex(C.red) .. Tr(live.opening and "Rouvre la banque pour ouvrir le jackpot."
+            or "Rouvre la banque pour reprendre ou pour tirer au sort.") .. "|r")
         self.lotSub:SetText(L.SaidText(live))
     else
-        self.lot:SetText("Lot : " .. W.Hex(C.text) .. L.Po(res.each) .. "|r pour le gagnant"
-            .. (live.all and "" or (" (" .. live.part .. " % du pot)")))
+        local each = W.Hex(C.text) .. L.Gold(res.each) .. "|r"
+        self.lot:SetText(live.all and Tf("Lot : %s pour le gagnant", each) or Tf("Lot : %s pour le gagnant (%s %% du pot)", each, live.part))
         self.lotSub:SetText(L.SaidText(live))
     end
-    self.cancel:SetLabel((L.confirm and GetTime() - L.confirm < 5) and "Annuler vraiment ?" or "Annuler")
+    self.cancel:SetLabel(Tr((L.confirm and GetTime() - L.confirm < 5) and "Annuler vraiment ?" or "Annuler"))
     W.Color(self.cancel.label, (L.confirm and GetTime() - L.confirm < 5) and C.red or C.text)
     local can = mine and not paused and not live.stop and not live.opening and not live.skip and GBW.IsBankOpen()
     self.stop:SetAlpha(can and 1 or 0.45)
@@ -2528,13 +2825,13 @@ end
 
 -- ce qui a été écrit dans la guilde
 function L.SaidText(live)
-    if not live.announce then return "Aucune annonce dans la guilde." end
+    if not live.announce then return Tr("Aucune annonce dans la guilde.") end
     if live.said10 or live.told10 then
-        return (live.said1 or live.told1) and "Annoncés dans la guilde : l'ouverture, la dernière minute, les 10 dernières secondes."
-            or "Annoncés dans la guilde : l'ouverture et les 10 dernières secondes."
+        return Tr((live.said1 or live.told1) and "Annoncés dans la guilde : l'ouverture, la dernière minute, les 10 dernières secondes."
+            or "Annoncés dans la guilde : l'ouverture et les 10 dernières secondes.")
     end
-    if live.said1 or live.told1 then return "Annoncées dans la guilde : l'ouverture et la dernière minute." end
-    return "Annoncée dans la guilde : l'ouverture."
+    if live.said1 or live.told1 then return Tr("Annoncées dans la guilde : l'ouverture et la dernière minute.") end
+    return Tr("Annoncée dans la guilde : l'ouverture.")
 end
 
 -- un tirage : le gagnant, les participants, les faits
@@ -2544,43 +2841,58 @@ function L:RefreshResult(guild, dr)
     local jack = dr.kind == "j"
     local names = {}
     for _, w in ipairs(dr.winners) do names[#names + 1] = GBW.Short(w.key) end
-    self.cTitle:SetText((jack and ("Jackpot de " .. L.ShortDur(dr.rules.dur) .. ", du ") or "Tirage du ")
-        .. date("%d/%m à %H h %M", dr.t)
-        .. ((dr.by ~= GBW.Me()) and (", par " .. GBW.Short(dr.by)) or ""))
-    local rolling = L.Rolling(dr)
-    if not rolling then
-        local m = guild.members[dr.winners[1].key]
-        self.cName:SetText(#names == 1 and names[1] or (table.concat(names, ", ", 1, #names - 1) .. " et " .. names[#names]))
-        W.Color(self.cName, (#names == 1) and UI.ClassColor(m and m.c) or C.text)
+    local when, other = W.Date("%d/%m à %H h %M", dr.t), (dr.by ~= GBW.Me()) and GBW.Short(dr.by)
+    if jack then
+        self.cTitle:SetText(other and Tf("Jackpot de %s, du %s, par %s", L.ShortDur(dr.rules.dur), when, other)
+            or Tf("Jackpot de %s, du %s", L.ShortDur(dr.rules.dur), when))
+    else
+        self.cTitle:SetText(other and Tf("Tirage du %s, par %s", when, other) or Tf("Tirage du %s", when))
     end
-    self.cGain:SetText(((#names == 1) and "gagne " or "gagnent ") .. L.Po(dr.each) .. ((#names > 1) and " chacun" or ""))
-    local info = L.Count(dr.n, "participant") .. ", " .. L.Count(dr.tickets, "ticket") .. "."
-    if #names == 1 and dr.players then
+    local rolling = L.Rolling(dr)
+    local m = guild.members[dr.winners[1].key]
+    self.cName:SetText(#names == 1 and names[1] or Tf("%s et %s", table.concat(names, ", ", 1, #names - 1), names[#names]))
+    W.Color(self.cName, (#names == 1) and UI.ClassColor(m and m.c) or C.text)
+    -- (pendant le défilement, le nom attend à sa place sans se montrer : la bande passe dessus)
+    if rolling then self.cName:SetTextColor(1, 1, 1, 0) end
+    Show(self.reel, rolling)
+    self.rollGain = Tf((#names == 1) and "gagne %s" or "gagnent %s chacun", L.Po(dr.each))
+    self.cGain:SetText(rolling and Tr("Tirage au sort en cours") or self.rollGain)
+    W.Color(self.cGain, rolling and C.muted or C.text)
+    local people = W.Plural(dr.n, "participant", "participants")
+    local info = people .. ", " .. W.Plural(dr.tickets, "ticket", "tickets") .. "."
+    if #names == 1 and dr.players and not rolling then
         for _, p in ipairs(dr.players) do
             if p.key == dr.winners[1].key and dr.tickets > 0 then
-                info = info .. " " .. names[1] .. " en avait " .. W.Group(p.tickets) .. ", soit " .. Pct(p.tickets / dr.tickets)
-                    .. " de chances."
+                info = info .. " " .. Tf("%s en avait %s, soit %s de chances.", names[1], W.Group(p.tickets), Pct(p.tickets / dr.tickets))
             end
         end
     end
     local clash = dr.state ~= "x" and L.Conflict(guild, dr)
-    if clash then info = W.Hex(C.orange) .. L.ClashText(dr, clash) .. "|r " .. L.Count(dr.n, "participant") .. "." end
-    local by = function(key) return key and (" par " .. GBW.Short(key)) or "" end
-    if dr.state == "x" then info = W.Hex(C.red) .. "Tirage annulé" .. by(dr.sby) .. ".|r " .. info
+    if clash then info = W.Hex(C.orange) .. L.ClashText(dr, clash) .. "|r " .. people .. "." end
+    if dr.state == "x" then
+        info = W.Hex(C.red) .. (dr.sby and Tf("Tirage annulé par %s.", GBW.Short(dr.sby)) or Tr("Tirage annulé.")) .. "|r " .. info
     elseif (dr.done or 0) > 0 and L.undo == dr.id then
-        info = W.Hex(C.orange) .. "Lot remis le " .. date("%d/%m", dr.done) .. by(dr.dby)
-            .. " : clique encore sur « Lot remis » pour le décocher.|r"
-    elseif (dr.done or 0) > 0 then info = W.Hex(C.green) .. "Lot remis le " .. date("%d/%m", dr.done) .. by(dr.dby) .. ".|r " .. info end
+        info = W.Hex(C.orange) .. L.PaidText(dr, true) .. "|r"
+    elseif (dr.done or 0) > 0 then info = W.Hex(C.green) .. L.PaidText(dr) .. "|r " .. info end
     self.cInfo:SetText(info)
-    for _, t in ipairs({ self.cGain, self.cInfo }) do Show(t, not rolling) end
+    for _, t in ipairs({ self.cGain, self.cInfo }) do Show(t, true) end
+    if rolling then self.reel.landed = nil; L:Roll() end
     -- les boutons : lot remis, l'annonce (ou ce qui a été annoncé), et la suite
     self.given:SetOn((dr.done or 0) > 0)
-    self.again:SetLabel((L.from == "past") and "Retour aux tirages passés" or (jack and "Nouveau jackpot" or "Retour"))
+    self.again:SetLabel(Tr((L.from == "past") and "Retour aux tirages passés" or (jack and "Nouveau jackpot" or "Retour")))
     local buttons = {}
     if not rolling then
         if dr.state ~= "x" then
             buttons[#buttons + 1] = self.given
-            buttons[#buttons + 1] = dr.said and self.said or self.announce
+            local til = L.Awaited(dr)
+            if dr.said then buttons[#buttons + 1] = self.said
+            elseif not til then buttons[#buttons + 1] = self.announce
+            elseif L.wake ~= til then                               -- (le bouton revient seul à son heure)
+                L.wake = til
+                C_Timer.After(til - GetServerTime() + 1, function()
+                    if L.wake == til then L.wake = nil; GBW.ScheduleRefresh() end
+                end)
+            end
         end
         buttons[#buttons + 1] = self.again
     end
@@ -2610,14 +2922,14 @@ function L:RefreshResult(guild, dr)
     for x, p in ipairs(players) do
         local row = Row(guild, p.key, p.given, p.tickets, dr.tickets)
         if ch then row.chance = ch[x] or 0 end
-        if won[p.key] and not rolling then row.name, row.won = row.name .. "  (gagnant)", true end
+        if won[p.key] and not rolling then row.name, row.won = row.name .. "  " .. Tr("(gagnant)"), true end
         list[#list + 1] = row
     end
     -- (loterie d'avant : ceux écartés à la main de ce tirage, après les participants)
     for _, o in ipairs(outs) do
         if type(o) == "table" then
             local row = Row(guild, o.key, o.given, 0, 0)
-            row.why = "écarté à la main"
+            row.why = Tr("écarté à la main")
             list[#list + 1] = row
         end
     end
@@ -2629,14 +2941,14 @@ function L:RefreshResult(guild, dr)
     end)
     self:SetPlayers(list, "r|" .. dr.id .. "|" .. #players .. "|" .. #outs .. "|" .. tostring(rolling))
     if #players < dr.n then L.Ask(guild, dr) end
-    self.tbl.empty:SetText((#players == 0) and ("Les participants de ce tirage sont chez " .. GBW.Short(dr.by)
-        .. " : ils arrivent quand il est connecté.") or "")
+    self.tbl.empty:SetText((#players == 0) and Tf("Les participants de ce tirage sont chez %s : ils arrivent quand il est connecté.",
+        GBW.Short(dr.by)) or "")
     Show(self.tbl.empty, #players == 0)
     self.act:Show()
     self.cancel:Hide()
     self.stop:Hide()
-    self.lot:SetText(W.Hex(C.muted) .. "L'or, celui qui tire le remet lui-même, puis coche « Lot remis ».|r")
-    self.lotSub:SetText(jack and "Ce tirage est envoyé aux officiers ; il ne se refait pas." or "Un tirage de la loterie d'avant.")
+    self.lot:SetText(W.Hex(C.muted) .. Tr("L'or, celui qui tire le remet lui-même, puis coche « Lot remis ».") .. "|r")
+    self.lotSub:SetText(Tr(jack and "Ce tirage est envoyé aux officiers ; il ne se refait pas." or "Un tirage de la loterie d'avant."))
 end
 
 function L:RefreshPast(draws)
@@ -2651,11 +2963,269 @@ function L:RefreshPast(draws)
             if (dr.done or 0) == 0 then left = left + lot end
         end
     end
-    self.past.empty:SetText("Aucun tirage pour l'instant.")
+    self.past.empty:SetText(Tr("Aucun tirage pour l'instant."))
     Show(self.past.empty, #draws == 0)
     if #draws == 0 then self.pastSum:SetText(""); return end
-    self.pastSum:SetText(W.Hex(C.text) .. W.Group(ok) .. "|r " .. (ok > 1 and "tirages" or "tirage")
-        .. (gone > 0 and (" et " .. gone .. (gone > 1 and " annulés" or " annulé")) or "") .. ", " .. W.Hex(C.text) .. L.Po(lots)
-        .. "|r de lots" .. (left > 0 and (", dont " .. W.Hex(C.orange) .. L.Po(left) .. "|r pas encore remis") or "")
-        .. "      " .. W.Hex(C.faint) .. "clic sur un tirage pour le revoir|r")
+    local s = Tf(W.One(ok) and "%s tirage" or "%s tirages", W.Hex(C.text) .. W.Group(ok) .. "|r")
+    if gone > 0 then s = Tf(W.One(gone) and "%s et %s annulé" or "%s et %s annulés", s, W.Group(gone)) end
+    local lot = W.Hex(C.text) .. L.Po(lots) .. "|r"
+    if left > 0 then s = Tf("%s, %s de lots, dont %s pas encore remis", s, lot, W.Hex(C.orange) .. L.Po(left) .. "|r")
+    else s = Tf("%s, %s de lots", s, lot) end
+    self.pastSum:SetText(s .. "      " .. W.Hex(C.faint) .. Tr("clic sur un tirage pour le revoir") .. "|r")
 end
+
+-- ---------------------------------------------------------------------------
+-- L'anglais de chaque texte de la loterie (la clé : le texte français)
+-- ---------------------------------------------------------------------------
+ns.AddEN({
+    -- les sommes, les durées
+    ["%s po %s pa"] = "%sg %ss",
+    ["%s po"] = "%sg",
+    ["%s pa"] = "%ss",
+    ["%s pc"] = "%sc",
+    ["%s min"] = "%s min",
+    ["minute"] = "minute",
+    ["minutes"] = "minutes",
+    ["%s h %02d"] = "%sh %02dm",
+    ["%s h"] = "%sh",
+    ["seconde"] = "second",
+    ["secondes"] = "seconds",
+    ["%s s"] = "%ss",
+    ["1 ticket par po donné"] = "1 ticket per gold given",
+    ["1 ticket tous les %s po donnés"] = "1 ticket per %sg given",
+    -- les règles en une phrase
+    ["Jackpot de %s, %s, tout le pot au gagnant, annoncé dans la guilde."] = "Jackpot for %s, %s, the whole pot to the winner, announced in guild chat.",
+    ["Jackpot de %s, %s, tout le pot au gagnant, sans annonce."] = "Jackpot for %s, %s, the whole pot to the winner, not announced.",
+    ["Jackpot de %s, %s, %s %% du pot au gagnant, annoncé dans la guilde."] = "Jackpot for %s, %s, %s%% of the pot to the winner, announced in guild chat.",
+    ["Jackpot de %s, %s, %s %% du pot au gagnant, sans annonce."] = "Jackpot for %s, %s, %s%% of the pot to the winner, not announced.",
+    ["Le jackpot : %s, %s, tout le pot au gagnant, annoncé dans la guilde."] = "The jackpot: %s, %s, the whole pot to the winner, announced in guild chat.",
+    ["Le jackpot : %s, %s, tout le pot au gagnant, sans annonce."] = "The jackpot: %s, %s, the whole pot to the winner, not announced.",
+    ["Le jackpot : %s, %s, %s %% du pot au gagnant, annoncé dans la guilde."] = "The jackpot: %s, %s, %s%% of the pot to the winner, announced in guild chat.",
+    ["Le jackpot : %s, %s, %s %% du pot au gagnant, sans annonce."] = "The jackpot: %s, %s, %s%% of the pot to the winner, not announced.",
+    -- les annonces dans la guilde
+    ["Jackpot ouvert pour %s ! Donnez de l'or à la banque de guilde : %s po = 1 ticket. Le gagnant remporte tout le pot. Les retraits sont déduits."] =
+        "Jackpot open for %s! Deposit gold in the guild bank: %sg = 1 ticket. The winner takes the whole pot. Withdrawals are deducted.",
+    ["Jackpot ouvert pour %s ! Donnez de l'or à la banque de guilde : %s po = 1 ticket. Le gagnant remporte %s %% du pot. Les retraits sont déduits."] =
+        "Jackpot open for %s! Deposit gold in the guild bank: %sg = 1 ticket. The winner takes %s%% of the pot. Withdrawals are deducted.",
+    ["Jackpot : plus qu'une minute ! Le pot est à %s."] = "Jackpot: one minute left! The pot is at %s.",
+    ["Jackpot : 10 secondes !"] = "Jackpot: 10 seconds left!",
+    ["Jackpot : %s de plus ! Il reste %s."] = "Jackpot: %s added! %s left.",
+    ["Jackpot : %s de plus ! Fin dans %s."] = "Jackpot: %s added! Ends in %s.",
+    ["Jackpot : %s de moins. Il reste %s."] = "Jackpot: %s taken off. %s left.",
+    ["Jackpot : %s de moins. Fin dans %s."] = "Jackpot: %s taken off. Ends in %s.",
+    ["Jackpot terminé : personne n'a donné."] = "Jackpot over: nobody deposited any gold.",
+    ["Jackpot terminé : personne n'a donné assez pour un ticket."] = "Jackpot over: nobody deposited enough for a ticket.",
+    ["Jackpot terminé : le pot est trop petit pour faire un lot."] = "Jackpot over: the pot is too small for a prize.",
+    ["Jackpot annulé."] = "Jackpot cancelled.",
+    ["Jackpot terminé ! %s gagne %s."] = "Jackpot over! %s wins %s.",
+    ["Jackpot terminé ! %s gagne %s avec %s ticket sur %s."] = "Jackpot over! %s wins %s with %s ticket out of %s.",
+    ["Jackpot terminé ! %s gagne %s avec %s tickets sur %s."] = "Jackpot over! %s wins %s with %s tickets out of %s.",
+    ["Loterie de la guilde : %s gagne %s. %s participant."] = "Guild lottery: %s wins %s. %s player took part.",
+    ["Loterie de la guilde : %s gagne %s. %s participants."] = "Guild lottery: %s wins %s. %s players took part.",
+    ["Loterie de la guilde : %s gagnent %s chacun. %s participant."] = "Guild lottery: %s win %s each. %s player took part.",
+    ["Loterie de la guilde : %s gagnent %s chacun. %s participants."] = "Guild lottery: %s win %s each. %s players took part.",
+    -- ce que le journal a montré
+    ["%s : %s donnés, %s retirés depuis le lancement. Seuls les %s laissés comptent."] = "%s: deposited %s, withdrew %s since the start. Only the %s left in the bank counts.",
+    ["%s : %s donnés, %s retirés depuis le lancement : aucun ticket."] = "%s: deposited %s, withdrew %s since the start: no tickets.",
+    ["%s : %s retirés de plus que donnés dans les 24 h d'avant. Seuls %s comptent sur ses %s."] = "%s: withdrew %s more than they deposited in the 24h before. Only %s of their %s counts.",
+    ["%s : %s retirés de plus que donnés dans les 24 h d'avant : aucun ticket pour ses %s."] = "%s: withdrew %s more than they deposited in the 24h before: no tickets for their %s.",
+    ["Depuis le tirage, %s a retiré %s (le lot était de %s)."] = "Since the draw, %s has withdrawn %s (the prize was %s).",
+    ["Depuis le tirage, %s a retiré %s."] = "Since the draw, %s has withdrawn %s.",
+    ["Le journal de l'or a pu perdre des lignes pendant le jackpot : un don ou un retrait a pu ne pas compter."] =
+        "The gold log may have lost entries during the jackpot: a deposit or withdrawal may not have counted.",
+    ["Les retraits des 24 h d'avant n'ont pas été comptés : à l'ouverture, le journal de l'or (ses 25 dernières lignes) ne remontait pas à 24 h."] =
+        "Withdrawals from the 24h before were not counted: when it opened, the gold log (its last 25 entries) did not go back 24h.",
+    ["La banque est restée fermée plus de 10 minutes : des dons faits juste avant, pendant ou juste après n'ont pas compté."] =
+        "The bank stayed closed for over 10 minutes: deposits made just before, during or just after did not count.",
+    ["Un don ou un retrait dont le jeu n'a pas donné le nom ne compte pas."] = "A deposit or withdrawal the game gave no name for does not count.",
+    ["La fin n'a pas pu être lue sûrement : un don ou un retrait des dernières secondes a pu ne pas compter."] =
+        "The end could not be read reliably: a deposit or withdrawal in the last seconds may not have counted.",
+    ["Et %s autres faits du journal : survole pour les voir."] = "And %s more from the log: hover to see them all.",
+    ["Ce que le journal de la banque a montré"] = "What the bank log showed",
+    -- lancer, le temps
+    ["Un jackpot est en cours chez %s."] = "A jackpot is already running on %s.",
+    ["Ouvre la banque de guilde pour lancer le jackpot."] = "Open the guild bank to start the jackpot.",
+    ["Banque fermée : le temps est arrêté. Rouvre-la pour en ajouter ou en retirer."] = "Bank closed: the timer is stopped. Reopen it to add or remove time.",
+    ["Lecture de la banque après la pause : un instant."] = "Reading the bank after the pause: one moment.",
+    ["Le jackpot dure déjà le plus longtemps possible : %s minutes."] = "The jackpot is already as long as it can be: %s minutes.",
+    ["Il reste 1 minute ou moins : le temps ne descend pas plus bas."] = "1 minute or less left: the timer can't go lower.",
+    ["Ajouter 1 minute"] = "Add 1 minute",
+    ["Retirer 1 minute"] = "Remove 1 minute",
+    ["Maj+clic : 5 minutes."] = "Shift-click: 5 minutes.",
+    ["Maj+clic : 5 minutes. Le temps ne descend pas sous 1 minute."] = "Shift-click: 5 minutes. The timer never goes below 1 minute.",
+    ["Annoncé dans la guilde."] = "Announced in guild chat.",
+    -- dans la discussion
+    ["Jackpot terminé : %s gagne %s. Rien n'a été écrit dans la guilde : l'onglet Loterie peut l'annoncer."] =
+        "Jackpot over: %s wins %s. Nothing was posted in guild chat: you can announce it from the Lottery tab.",
+    ["Loterie : %s a fait un tirage le %s qui compte une partie des dons de ton tirage du %s. Regarde l'onglet Loterie avant de payer."] =
+        "Lottery: %s ran a draw on %s that counts some of the deposits from your draw on %s. Check the Lottery tab before paying out.",
+    -- la loterie d'avant
+    ["Jackpot de %s, %s po le ticket"] = "%s jackpot, %sg per ticket",
+    ["7 jours"] = "7 days",
+    ["30 jours"] = "30 days",
+    ["depuis le dernier"] = "since the last draw",
+    ["%s, un ticket chacun"] = "%s, one ticket each",
+    ["%s, 1 ticket par %s po"] = "%s, 1 ticket per %sg",
+    ["Dons des 7 derniers jours."] = "Deposits from the last 7 days.",
+    ["Dons des 7 derniers jours, à partir de %s po."] = "Deposits from the last 7 days, %sg or more.",
+    ["Dons des 30 derniers jours."] = "Deposits from the last 30 days.",
+    ["Dons des 30 derniers jours, à partir de %s po."] = "Deposits from the last 30 days, %sg or more.",
+    ["Dons depuis le tirage d'avant."] = "Deposits since the previous draw.",
+    ["Dons depuis le tirage d'avant, à partir de %s po."] = "Deposits since the previous draw, %sg or more.",
+    ["Un ticket par donateur."] = "One ticket per donor.",
+    ["1 ticket tous les %s po donnés."] = "1 ticket per %sg given.",
+    ["%s %% des dons de la période"] = "%s%% of the period's deposits",
+    ["%s %% des dons des participants"] = "%s%% of the players' deposits",
+    ["1 gagnant, qui reçoit %s."] = "1 winner, who gets %s.",
+    ["%s gagnants, qui se partagent %s."] = "%s winners, who split %s.",
+    ["%s gagnants, qui reçoivent chacun %s."] = "%s winners, who each get %s.",
+    ["Un autre jackpot, le %s (%s), a compté une partie des mêmes dons."] = "Another jackpot on %s (%s) counted some of the same deposits.",
+    ["Un autre tirage, le %s (%s), compte aussi une partie de ces dons."] = "Another draw on %s (%s) also counts some of these deposits.",
+    -- les listes
+    ["Joueur"] = "Player",
+    ["Rang"] = "Rank",
+    ["Donné"] = "Given",
+    ["Ce que le joueur a laissé à la banque pendant le jackpot : ses dons moins ses retraits."] = "What the player left in the bank during the jackpot: deposits minus withdrawals.",
+    ["Tickets"] = "Tickets",
+    ["Le nombre de tickets de ce joueur : plus il en a, plus il a de chances."] = "This player's tickets: the more they have, the better their chance.",
+    ["Chances de gagner"] = "Chance to win",
+    ["La chance de ce joueur d'être tiré : ses tickets sur tous les tickets."] = "This player's chance to be drawn: their tickets out of all tickets.",
+    ["Date"] = "Date",
+    ["Tiré par"] = "Drawn by",
+    ["Règles"] = "Rules",
+    ["Participants"] = "Players",
+    ["Gagnant"] = "Winner",
+    ["Lot"] = "Prize",
+    ["Lot remis"] = "Prize paid",
+    ["tirage annulé"] = "draw cancelled",
+    ["paid\1le %s"] = "%s",
+    ["pas encore"] = "not yet",
+    ["Jackpot du %s"] = "Jackpot on %s",
+    ["Tirage du %s"] = "Draw on %s",
+    ["Annulé."] = "Cancelled.",
+    ["Annulé par %s."] = "Cancelled by %s.",
+    ["Lot remis le %s."] = "Prize paid on %s.",
+    ["Lot remis le %s par %s."] = "Prize paid on %s by %s.",
+    ["Lot remis le %s : clique encore sur « Lot remis » pour le décocher."] = "Prize paid on %s: click \"Prize paid\" again to untick it.",
+    ["Lot remis le %s par %s : clique encore sur « Lot remis » pour le décocher."] = "Prize paid on %s by %s: click \"Prize paid\" again to untick it.",
+    ["Clic : revoir le gagnant et les participants."] = "Click to see the winner and players again.",
+    ["Aucun joueur ne correspond à la recherche."] = "No players match your search.",
+    ["(gagnant)"] = "(winner)",
+    ["écarté à la main"] = "removed by hand",
+    -- la vue
+    ["Jackpot"] = "Jackpot",
+    ["Tirages passés"] = "Past draws",
+    ["Tirages passés (%s)"] = "Past draws (%s)",
+    ["Visible par le chef de guilde et les officiers"] = "Visible to the guild master and officers",
+    ["Arrêter et tirer au sort"] = "Stop and draw",
+    ["Annuler"] = "Cancel",
+    ["Annuler vraiment ?"] = "Really cancel?",
+    ["Préparer le jackpot"] = "Set up the jackpot",
+    ["Combien de temps ?"] = "How long?",
+    ["Combien vaut un ticket ?"] = "How much is a ticket?",
+    ["1 ticket tous les"] = "1 ticket per",
+    ["po donnés"] = "gold given",
+    ["Que reçoit le gagnant ?"] = "What does the winner get?",
+    ["Tout le pot"] = "The whole pot",
+    ["Une partie du pot :"] = "Part of the pot:",
+    ["la guilde garde le reste"] = "the guild keeps the rest",
+    ["Les annonces dans la guilde"] = "Guild chat announcements",
+    ["Les écrire dans le canal de guilde"] = "Post them in guild chat",
+    ["Ce que la guilde lira"] = "What the guild will read",
+    ["Écrit dans le canal de guilde, en ton nom :"] = "Posted in guild chat under your name:",
+    ["L'ouverture, la dernière minute, les 10 dernières secondes, le temps changé et le gagnant."] =
+        "The start, the last minute, the last 10 seconds, time changes and the winner.",
+    ["Contre la triche"] = "Against cheating",
+    ["Les tickets se comptent sur l'or laissé : les dons moins les retraits pendant le jackpot."] =
+        "Tickets count the gold left in: deposits minus withdrawals during the jackpot.",
+    ["Compter aussi ses retraits des 24 h d'avant"] = "Also count withdrawals from the 24h before",
+    ["Les retraits des 24 h d'avant"] = "Withdrawals from the 24h before",
+    ["Les retraits d'un joueur dans les 24 heures avant le jackpot, moins ses dons, lui retirent autant de tickets : l'or de la guilde retiré puis redonné ne rapporte rien."] =
+        "A player's withdrawals in the 24 hours before the jackpot, minus their deposits, cost them as many tickets: guild gold taken out and put back earns nothing.",
+    ["L'or retiré juste avant puis redonné ne rapporte rien."] = "Gold taken out just before and put back earns nothing.",
+    ["Lancer le jackpot"] = "Start the jackpot",
+    ["Reste à la banque du début à la fin."] = "Stay at the bank from start to finish.",
+    ["Banque fermée ou /reload : pause. La fenêtre de l'addon, elle, peut se fermer."] = "Bank closed or /reload: paused. You can close the addon window.",
+    ["Lancer"] = "Start",
+    ["Retour"] = "Back",
+    ["Lancer le jackpot pour %s ?"] = "Start the jackpot for %s?",
+    ["Garde la banque de guilde ouverte pendant %s. Si elle se ferme, ou après un /reload, le jackpot se met en pause et le temps s'arrête jusqu'à ce que tu la rouvres."] =
+        "Keep the guild bank open for %s. If it closes, or after a /reload, the jackpot pauses and the timer stops until you reopen it.",
+    ["Jackpot en cours chez %s"] = "Jackpot running on %s",
+    ["Banque fermée"] = "Bank closed",
+    ["Banque ouverte"] = "Bank open",
+    -- le jackpot en cours
+    ["Fin dans"] = "Ends in",
+    ["Pot"] = "Pot",
+    ["Banque"] = "Bank",
+    ["Tirage au sort"] = "Drawing",
+    ["En pause"] = "Paused",
+    ["Ouverture"] = "Opening",
+    ["Imminent"] = "Any second",
+    ["Tirage au sort en cours"] = "Drawing the winner",
+    ["tout pour le gagnant"] = "all to the winner",
+    ["%s %% pour le gagnant"] = "%s%% to the winner",
+    ["dernier : %s, %s"] = "last: %s, %s",
+    ["dernier : %s"] = "last: %s",
+    ["aucun don pour le moment"] = "no deposits yet",
+    ["Ouverte"] = "Open",
+    ["Fermée"] = "Closed",
+    ["dernière lecture"] = "final read",
+    ["jackpot en pause"] = "jackpot paused",
+    ["lecture de la banque"] = "reading the bank",
+    ["chaque don est compté"] = "every deposit counts",
+    ["Le jackpot s'ouvre dans un instant : les dons compteront à partir de là."] = "The jackpot opens in a moment: deposits count from then on.",
+    ["Personne n'a encore donné. Chaque don à la banque apparaîtra ici."] = "Nobody has deposited yet. Each deposit will show up here.",
+    ["Ce jackpot a été lancé par %s : il ne reprend que sur son personnage."] = "%s started this jackpot: it only resumes on that character.",
+    ["Banque fermée : le jackpot ne s'est pas encore ouvert. Rouvre la banque pour l'ouvrir."] = "Bank closed: the jackpot hasn't opened yet. Reopen the bank to open it.",
+    ["Banque fermée depuis plus de 10 minutes : les dons faits pendant ce temps ne compteront pas."] = "Bank closed for over 10 minutes: deposits made in the meantime won't count.",
+    ["Banque fermée : le jackpot est en pause. Rouvre-la dans les 10 minutes : les dons faits entre-temps compteront."] =
+        "Bank closed: the jackpot is paused. Reopen it within 10 minutes: deposits made in the meantime will count.",
+    ["Seul %s peut le reprendre ; tu peux l'annuler."] = "Only %s can resume it; you can cancel it.",
+    ["Lecture des derniers dons, puis le tirage au sort."] = "Reading the last deposits, then the draw.",
+    ["Quelques secondes : un don fait à la dernière seconde compte aussi."] = "A few seconds: a deposit made in the last second still counts.",
+    ["La banque répond lentement : le jackpot s'ouvre dès une lecture sûre."] = "The bank is slow to answer: the jackpot opens as soon as a read is reliable.",
+    ["Lecture de la banque : le jackpot s'ouvre dans un instant."] = "Reading the bank: the jackpot opens in a moment.",
+    ["L'ouverture sera annoncée dans la guilde."] = "The start will be announced in guild chat.",
+    ["Aucune annonce dans la guilde."] = "Not announced in guild chat.",
+    ["Rouvre la banque pour ouvrir le jackpot."] = "Reopen the bank to open the jackpot.",
+    ["Rouvre la banque pour reprendre ou pour tirer au sort."] = "Reopen the bank to resume or to draw.",
+    ["Lot : %s pour le gagnant"] = "Prize: %s to the winner",
+    ["Lot : %s pour le gagnant (%s %% du pot)"] = "Prize: %s to the winner (%s%% of the pot)",
+    ["Annoncés dans la guilde : l'ouverture, la dernière minute, les 10 dernières secondes."] = "Announced in guild chat: the start, the last minute, the last 10 seconds.",
+    ["Annoncés dans la guilde : l'ouverture et les 10 dernières secondes."] = "Announced in guild chat: the start and the last 10 seconds.",
+    ["Annoncées dans la guilde : l'ouverture et la dernière minute."] = "Announced in guild chat: the start and the last minute.",
+    ["Annoncée dans la guilde : l'ouverture."] = "Announced in guild chat: the start.",
+    -- un tirage
+    ["Jackpot de %s, du %s"] = "%s jackpot on %s",
+    ["Jackpot de %s, du %s, par %s"] = "%s jackpot on %s, by %s",
+    ["Tirage du %s, par %s"] = "Draw on %s, by %s",
+    ["%s et %s"] = "%s and %s",
+    ["gagne %s"] = "wins %s",
+    ["gagnent %s chacun"] = "win %s each",
+    ["participant"] = "player",
+    ["participants"] = "players",
+    ["ticket"] = "ticket",
+    ["tickets"] = "tickets",
+    ["%s en avait %s, soit %s de chances."] = "%s had %s, a %s chance.",
+    ["Tirage annulé."] = "Draw cancelled.",
+    ["Tirage annulé par %s."] = "Draw cancelled by %s.",
+    ["À cocher une fois l'or envoyé au gagnant. Les autres officiers le voient."] = "Tick it once the gold is sent to the winner. Other officers see it.",
+    ["Annoncer à la guilde"] = "Announce to guild",
+    ["Annoncé dans la guilde"] = "Announced in guild chat",
+    ["Nouveau jackpot"] = "New jackpot",
+    ["Retour aux tirages passés"] = "Back to past draws",
+    ["Les participants de ce tirage sont chez %s : ils arrivent quand il est connecté."] = "%s has this draw's player list: it shows up once they're online.",
+    ["L'or, celui qui tire le remet lui-même, puis coche « Lot remis »."] = "Whoever runs the draw sends the gold, then ticks \"Prize paid\".",
+    ["Ce tirage est envoyé aux officiers ; il ne se refait pas."] = "This draw is sent to the officers; it can't be redone.",
+    ["Un tirage de la loterie d'avant."] = "A draw from the old lottery.",
+    -- les tirages passés
+    ["Aucun tirage pour l'instant."] = "No draws yet.",
+    ["%s tirage"] = "%s draw",
+    ["%s tirages"] = "%s draws",
+    ["%s et %s annulé"] = "%s and %s cancelled",
+    ["%s et %s annulés"] = "%s and %s cancelled",
+    ["%s, %s de lots"] = "%s, %s in prizes",
+    ["%s, %s de lots, dont %s pas encore remis"] = "%s, %s in prizes, %s not paid yet",
+    ["clic sur un tirage pour le revoir"] = "click a draw to see it again",
+})

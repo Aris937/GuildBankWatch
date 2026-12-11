@@ -783,7 +783,7 @@ function H.OnEnd(status, lastT, tie)
         guild.hist.synced = s.start - 120
         guild.hist.series = nil              -- la série est finie : ses mémoires aussi
         if got >= 20 then
-            GBW.Print(got .. " lignes d'historique reçues de " .. GBW.Short(from) .. ". Tape |cffffff00/gbw|r pour les voir.")
+            GBW.Print(ns.Tf("%s lignes d'historique reçues de %s. Tape |cffffff00/gbw|r pour les voir.", GBW.Num(got), GBW.Short(from)))
         end
         CheckStart()                         -- puis la vérification, s'il y a de quoi
     elseif s.recheck then
@@ -1052,10 +1052,24 @@ function H.OnMessage(text, channel, sender)
     end
 end
 
+-- l'état de l'historique, dans la langue choisie (/gbw status : « Historique : ... »)
 function H.Status()
-    if req and req.from then return "historique en cours de réception de " .. GBW.Short(req.from) end
-    if serving then return "envoi de l'historique à " .. GBW.Short(serving.to) end
+    if req and req.from then return ns.Tf("historique en cours de réception de %s", GBW.Short(req.from)) end
+    if serving then return ns.Tf("envoi de l'historique à %s", GBW.Short(serving.to)) end
     local guild = GBW:GetGuild()
-    if guild and guild.hist.synced then return "historique à jour depuis le " .. date("%d/%m %H:%M", guild.hist.synced) end
-    return "historique pas encore reçu"
+    if guild and guild.hist.synced then return ns.Tf("historique à jour depuis le %s", ns.W.Date("%d/%m %H:%M", guild.hist.synced)) end
+    return ns.Tr("historique pas encore reçu")
 end
+
+-- ---------------------------------------------------------------------------
+-- L'anglais des textes de ce fichier
+-- ---------------------------------------------------------------------------
+ns.AddEN({
+    ["%s lignes d'historique reçues de %s. Tape |cffffff00/gbw|r pour les voir."] =
+        "%s history entries received from %s. Type |cffffff00/gbw|r to see them.",
+    -- H.Status, après « Historique : »
+    ["historique en cours de réception de %s"] = "receiving from %s",
+    ["envoi de l'historique à %s"] = "sending to %s",
+    ["historique à jour depuis le %s"] = "up to date since %s",
+    ["historique pas encore reçu"] = "not received yet",
+})

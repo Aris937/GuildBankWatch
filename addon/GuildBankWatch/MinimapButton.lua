@@ -154,9 +154,9 @@ local function Tooltip(self)
     end
     GameTooltip:SetOwner(self, right and "ANCHOR_RIGHT" or "ANCHOR_LEFT")
     GameTooltip:AddLine("Guild Bank Watch", 1, 1, 1)
-    GameTooltip:AddLine("Clic : ouvrir ou fermer la fenêtre", GREEN[1], GREEN[2], GREEN[3])
-    GameTooltip:AddLine("Glisser : déplacer le bouton autour de la carte", GREEN[1], GREEN[2], GREEN[3])
-    GameTooltip:AddLine("/gbw bouton : le cacher", 0.62, 0.62, 0.62)
+    GameTooltip:AddLine(ns.Tr("Clic : ouvrir ou fermer la fenêtre"), GREEN[1], GREEN[2], GREEN[3])
+    GameTooltip:AddLine(ns.Tr("Glisser : déplacer le bouton autour de la carte"), GREEN[1], GREEN[2], GREEN[3])
+    GameTooltip:AddLine(ns.Tr("/gbw bouton : le cacher"), 0.62, 0.62, 0.62)
     GameTooltip:Show()
 end
 
@@ -264,3 +264,9 @@ events:SetScript("OnEvent", function(_, event)
         if event == "PLAYER_GUILD_UPDATE" and ns.UI and ns.UI.Refresh then ns.UI:Refresh() end
     end
 end)
+
+ns.AddEN({
+    ["Clic : ouvrir ou fermer la fenêtre"] = "Click: open or close the window",
+    ["Glisser : déplacer le bouton autour de la carte"] = "Drag: move the button around the minimap",
+    ["/gbw bouton : le cacher"] = "/gbw button: hide it",
+})

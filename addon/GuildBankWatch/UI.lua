@@ -12,6 +12,10 @@
 local ADDON, ns = ...
 local GBW, A, W, T = ns.GBW, ns.A, ns.W, ns.T        -- T : le thème de la fenêtre (Themes.lua)
 local C, F = W.C, W.F
+-- Les textes (2.13.0) : écrits en français, traduits au moment de les montrer (ns.Tr, Core.lua) ; les
+-- textes fixes par W.Label et les boutons, qui les remettent au changement de langue. Les caches des
+-- vues comptent la langue dans leur clé : ils se refont dans la nouvelle langue.
+local Tr, Tf = ns.Tr, ns.Tf
 local UI = {}
 ns.UI = UI
 
@@ -88,19 +92,24 @@ local function NameAt(E, i)
     return E.name[i] or nil
 end
 
+-- le nom d'un onglet dans la langue choisie (« Onglet 3 », gardé en français, devient « Tab 3 »)
 local function TabName(guild, tab)
     if not tab then return "?" end
-    return guild.tabNames[tab] or ("Onglet " .. tab)
+    return GBW.TabLabel(guild.tabNames[tab] or ("Onglet " .. tab))
 end
 
+-- le nom d'un joueur tel qu'il est montré (celui que le jeu ne nommait pas encore : dans la langue choisie)
+local function Who(key) return GBW.WhoLabel(GBW.Short(key)) end
+
+-- { nom de l'action, couleur, titre de l'infobulle d'une ligne d'or } (des clés : traduits à l'affichage)
 local ACTION = {
-    deposit        = { "Dépôt", C.green },
-    withdraw       = { "Retrait", C.red },
+    deposit        = { "Dépôt", C.green, "Dépôt d'or" },
+    withdraw       = { "Retrait", C.red, "Retrait d'or" },
     move           = { "Déplacement", C.muted },
-    repair         = { "Réparation", C.repair },
-    withdrawForTab = { "Achat d'onglet", C.tabBuy },
-    buyTab         = { "Achat d'onglet", C.tabBuy },
-    depositSummary = { "Dépôt auto", C.green },
+    repair         = { "Réparation", C.repair, "Réparation d'or" },
+    withdrawForTab = { "Achat d'onglet", C.tabBuy, "Achat d'onglet d'or" },
+    buyTab         = { "Achat d'onglet", C.tabBuy, "Achat d'onglet d'or" },
+    depositSummary = { "Dépôt auto", C.green, "Dépôt auto d'or" },
 }
 
 local DEFAULT_W, DEFAULT_H = 900, 560
@@ -109,9 +118,12 @@ local DEFAULT_W, DEFAULT_H = 900, 560
 local MIN_W = 900
 local MIN_H = 460      -- thème Doré : 560, les trois rangées de cartes des Onglets tiennent (posé par Build)
 
-local function Plural(n, one, many)
-    return W.Group(n) .. " " .. ((n > 1) and many or one)
-end
+-- « 3 objets » dans la langue choisie (Widgets.lua)
+local Plural = W.Plural
+-- une phrase qui commence par un nombre : sa clé au singulier ou au pluriel, le nombre groupé dedans
+local function Count(n, one, many) return Tf(W.One(n) and one or many, W.Group(n)) end
+-- « 3 fois » (en anglais « 3 times », « once »)
+local function Times(n) return string.format(Tr("%s fois", W.One(n) and "one" or nil), W.Group(n)) end
 
 -- colonnes : { field, label, w = largeur fixe ou flex = part du reste, min, justify }
 local function ColumnPos(spec, width)
@@ -148,6 +160,8 @@ end
 
 -- en-tête de colonnes ; onSort(field) rend les colonnes cliquables
 -- Thème Doré : une bande foncée, les titres dorés en police du jeu, une flèche sur la colonne triée.
+-- Les titres (label) et les lignes de leur infobulle (tip) sont des clés, traduites ici (W.Label, W.Tip) ;
+-- aussi pour les vues des autres fichiers (Loterie, Statistiques, Coûts).
 local function Header(parent, spec, onSort)
     local h = CreateFrame("Frame", nil, parent)
     local hh = T.dore and 26 or 24
@@ -165,7 +179,7 @@ local function Header(parent, spec, onSort)
         b:SetHeight(hh)
         b.label = W.Text(b, T.dore and F.head or F.tiny, T.HEAD_OFF, c.justify or "LEFT")
         b.label:SetAllPoints()
-        b.label:SetText(T.dore and c.label or W.Upper(c.label))
+        W.Label(b.label, c.label, not T.dore and W.Upper or nil)
         b.field = c.sort
         if T.dore and onSort and c.sort then T.HeadArrow(b, c.justify) end
         if onSort and c.sort then
@@ -208,6 +222,7 @@ local function Pill(parent, big)
     else
         p.bg = W.Rect(p, C.btn)
         p.bg:SetAllPoints()
+        p.edge = W.Border(p, C.btnEdge)
     end
     p.text = W.Text(p, (T.dore and big) and F.small or F.tiny, C.text, "CENTER")
     p.text:SetPoint("CENTER", 0, 0)
@@ -222,7 +237,8 @@ local function Pill(parent, big)
         elseif level == "mid" then key, label = "mid", long and "Gualeux potentiel" or "Potentiel"
         elseif long then key, label = "low", "Rien à signaler" end
         if key then
-            self.text:SetText(label)
+            -- (contexte « pill » : un état, « Gualeux » y dit un joueur et non l'onglet)
+            self.text:SetText(Tr(label, "pill"))
             T.PillColors(self, key)
             self:Show()
         else
@@ -236,21 +252,25 @@ end
 -- ---------------------------------------------------------------------------
 -- Les choix des officiers sur un joueur, les mêmes chez tous les officiers
 -- ---------------------------------------------------------------------------
--- { clé, bouton, bouton allumé, titre de l'infobulle, ce qu'il fait }
+-- { clé, bouton, bouton allumé, titre de l'infobulle, ce qu'il fait, le choix fait (son auteur dans %s) }
+-- (des clés de traduction : traduites au moment de les montrer)
 local CHOICES = {
     { "ok", "Valider", "Validé", "Valider : vu, c'est normal",
-        "Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions d'après la validation." },
+        "Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions d'après la validation.",
+        "Validé %s. Clic : annuler." },
     { "watch", "Surveiller", "Surveillé", "Surveillance accrue",
-        "Toujours en tête de la liste des gualeux, même sans rien de suspect." },
+        "Toujours en tête de la liste des gualeux, même sans rien de suspect.",
+        "Surveillé %s. Clic : annuler." },
     { "white", "Liste blanche", "Liste blanche", "Liste blanche",
-        "Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en gualeux ; son historique reste visible." },
+        "Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en gualeux ; son historique reste visible.",
+        "Liste blanche %s. Clic : annuler." },
 }
 
--- qui a fait le choix et quand : « par Aldric le 18/11 »
+-- qui a fait le choix et quand : « par Aldric le 18/11 », glissé dans la phrase qui dit le choix
 local function Said(v)
-    local by = "par " .. GBW.Short(v.by or "?")
-    if (v.t or 0) <= 0 then return by end
-    return by .. " le " .. date("%d/%m", v.t)
+    local by = GBW.Short(v.by or "?")
+    if (v.t or 0) <= 0 then return Tf("par %s", by) end
+    return Tf("par %s le %s", by, W.Date("%d/%m", v.t))
 end
 
 -- l'état d'un joueur du bilan : son choix, sauf un validé qui a recommencé (sa note revient)
@@ -271,13 +291,13 @@ local function ChoiceButtons(parent, h, font, keyOf, x, y)
         local c = CHOICES[i]
         local b = W.Choice(parent, c[2], function() UI:Decide(keyOf(), c[1]) end, { h = h, font = font, pad = T.dore and 16 or 14 })
         b.tip = function(tt)
-            tt:SetText(c[4], 1, 1, 1)
-            tt:AddLine(c[5], 0.80, 0.82, 0.86, true)
-            tt:AddLine("Pour tous les officiers.", 0.55, 0.58, 0.64)
+            tt:SetText(Tr(c[4]), 1, 1, 1)
+            tt:AddLine(Tr(c[5]), 0.80, 0.82, 0.86, true)
+            tt:AddLine(Tr("Pour tous les officiers."), 0.55, 0.58, 0.64)
             local v = set.v
             if v and v.s == c[1] then
                 tt:AddLine(" ")
-                tt:AddLine(c[3] .. " " .. Said(v) .. ". Clic : annuler.", C.accent[1], C.accent[2], C.accent[3], true)
+                tt:AddLine(Tf(c[6], Said(v)), C.accent[1], C.accent[2], C.accent[3], true)
             end
         end
         if prev then b:SetPoint("RIGHT", prev, "LEFT", -6, 0) else b:SetPoint("TOPRIGHT", parent, "TOPRIGHT", x, y) end
@@ -294,7 +314,7 @@ local function MarkChoice(set, v)
     for _, c in ipairs(CHOICES) do
         local on = v ~= nil and v.s == c[1]
         local b = set[c[1]]
-        b:SetLabel(on and c[3] or c[2])
+        b:SetLabel(Tr(on and c[3] or c[2]))
         b:SetOn(on)
     end
 end
@@ -330,6 +350,8 @@ local function Matcher(guild, member)
     local KT, WHO, NM, TAB, ID, V = E.kt, E.who, E.name, E.tab, E.id, E.v
     local KTI, Key, Fold = GBW.KT, GBW.Key, W.Fold
     local kindF, tabF, q = S.kind, S.tab, S.search
+    -- le joueur que le jeu ne nommait pas encore se cherche sous le nom montré, dans la langue choisie
+    local unknown, unknownShown = GBW.UNKNOWN, Fold(GBW.WhoLabel(GBW.UNKNOWN))
     return function(i)
         if V[i] == -1 then return false end           -- une ligne démentie n'est plus montrée
         local info = KTI[KT[i]]
@@ -352,7 +374,7 @@ local function Matcher(guild, member)
         end
         if q ~= "" then
             local w = WHO[i]
-            local lw = lowWho[w]
+            local lw = (w == unknown) and unknownShown or lowWho[w]
             if not lw then lw = Fold(w); lowWho[w] = lw end
             if not lw:find(q, 1, true) then
                 local nm = (ID[i] and NameAt(E, i)) or NM[i]
@@ -369,7 +391,8 @@ end
 -- remplit la liste d'une vue avec les lignes qui passent le filtre (les plus récentes d'abord)
 local function FillHistory(view, guild, member)
     local base = table.concat({ tostring(guild), S.period, S.kind, tostring(S.tab), S.search, member or "" }, "|")
-    local key = base .. "|" .. GBW.dataVersion
+    -- (la langue : la liste se refait, ses textes aussi, sans revenir en haut)
+    local key = base .. "|" .. GBW.dataVersion .. "|" .. ns.Lang()
     if view.key == key then view.list:Update(); return end
     if view.job then A.Cancel(view.job); view.job = nil end
     local keep = (view.base == base)
@@ -428,37 +451,38 @@ local function HistEnter(row)
     GameTooltip:SetOwner(row, "ANCHOR_NONE")
     GameTooltip:ClearAllPoints()
     GameTooltip:SetPoint("BOTTOMLEFT", row.icon, "TOPLEFT", 0, 4)
+    local a = ACTION[info.type]
     if info.kind == "item" then
         local _, _, ls = GBW.DecodeEx(E.ex[i])
-        if E.id[i] then GameTooltip:SetHyperlink(ItemString(E.id[i], ls)) else GameTooltip:SetText(E.name[i] or "Objet inconnu") end
+        if E.id[i] then GameTooltip:SetHyperlink(ItemString(E.id[i], ls)) else GameTooltip:SetText(E.name[i] or Tr("Objet inconnu")) end
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine((ACTION[info.type] or { info.type })[1] .. " de " .. (E.n[i] or 0) .. " par " .. GBW.Short(key)
-            .. ", le " .. W.When(E.t[i]), 0.8, 0.82, 0.86, true)
-        GameTooltip:AddLine("Clic : fiche du joueur. Maj + clic : lien dans la discussion.", 0.55, 0.58, 0.64, true)
+        GameTooltip:AddLine(Tf("%s de %s par %s, le %s", a and Tr(a[1]) or info.type, E.n[i] or 0, Who(key), W.When(E.t[i])),
+            0.8, 0.82, 0.86, true)
+        GameTooltip:AddLine(Tr("Clic : fiche du joueur. Maj + clic : lien dans la discussion."), 0.55, 0.58, 0.64, true)
     else
-        GameTooltip:SetText((ACTION[info.type] or { info.type })[1] .. " d'or", 1, 1, 1)
-        GameTooltip:AddLine(W.Money(E.n[i]) .. " par " .. GBW.Short(key) .. ", le " .. W.When(E.t[i]), 0.8, 0.82, 0.86, true)
-        GameTooltip:AddLine("Clic : fiche du joueur.", 0.55, 0.58, 0.64, true)
+        GameTooltip:SetText(a and (a[3] and Tr(a[3]) or (a[1] .. " d'or")) or (info.type .. " d'or"), 1, 1, 1)
+        GameTooltip:AddLine(Tf("%s par %s, le %s", W.Money(E.n[i]), Who(key), W.When(E.t[i])), 0.8, 0.82, 0.86, true)
+        GameTooltip:AddLine(Tr("Clic : fiche du joueur."), 0.55, 0.58, 0.64, true)
     end
     if E.v[i] == 1 and GBW.TrustCounts(guild, i) then
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Vue par " .. GBW.Short(E.rd[i]) .. ", dans les rangs de confiance : elle compte.",
+        GameTooltip:AddLine(Tf("Vue par %s, dans les rangs de confiance : elle compte.", GBW.Short(E.rd[i])),
             0.8, 0.82, 0.86, true)
     elseif E.v[i] == 1 then
         local rd = E.rd[i] or "?"
         local text
         if rd:sub(1, 1) == "*" then
-            text = "Non vérifiée : reçue dans l'historique de " .. GBW.Short(rd:sub(2))
-                .. ". Elle sera vérifiée dès qu'un officier la verra, et ne compte pas dans les bilans d'ici là."
+            text = Tf("Non vérifiée : reçue dans l'historique de %s. Elle sera vérifiée dès qu'un officier la verra, et ne compte pas dans les bilans d'ici là.",
+                GBW.Short(rd:sub(2)))
         else
-            text = "Non vérifiée : vue seulement par " .. GBW.Short(rd)
-                .. ". Elle sera vérifiée dès qu'un officier ou un autre joueur la verra, et ne compte pas dans les bilans d'ici là."
+            text = Tf("Non vérifiée : vue seulement par %s. Elle sera vérifiée dès qu'un officier ou un autre joueur la verra, et ne compte pas dans les bilans d'ici là.",
+                GBW.Short(rd))
         end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine(text, C.orange[1], C.orange[2], C.orange[3], true)
     elseif E.cf[i] then
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Vue par deux joueurs : " .. GBW.Short(E.rd[i] or "?") .. " et " .. GBW.Short(E.cf[i]) .. ".",
+        GameTooltip:AddLine(Tf("Vue par deux joueurs : %s et %s.", GBW.Short(E.rd[i] or "?"), GBW.Short(E.cf[i])),
             0.55, 0.58, 0.64, true)
     end
     GameTooltip:Show()
@@ -507,27 +531,27 @@ local function HistFill(row, i)
     row.when:SetText(W.Ago(E.t[i], UI.now))
     local key = GBW.Key(E.who[i])
     local m = guild.members[key]
-    row.who:SetText(GBW.Short(key))
+    row.who:SetText(Who(key))
     W.Color(row.who, ClassColor(m and m.c))
-    local a = ACTION[info.type] or { info.type, C.text }
-    row.act:SetText(a[1])
-    W.Color(row.act, a[2])
+    local a = ACTION[info.type]
+    row.act:SetText(a and Tr(a[1]) or info.type)
+    W.Color(row.act, a and a[2] or C.text)
     if info.kind == "money" then
         row.icon:SetTexture(GOLD_ICON)
         row.item:SetText(W.Money(E.n[i]))
         W.Color(row.item, C.text)
         row.qty:SetText("")
-        row.tab:SetText("Or")
+        row.tab:SetText(Tr("Or"))
     else
         local id = E.id[i]
         row.icon:SetTexture(ItemIcon(id))
         -- (sans numéro : une action lue sans son objet par un client qui ne le connaissait pas)
-        local name = NameAt(E, i) or (id and ("Objet " .. id)) or "Objet inconnu"
+        local name = NameAt(E, i) or (id and Tf("Objet %s", id)) or Tr("Objet inconnu")
         row.qty:SetText("x" .. (E.n[i] or 0))
         if info.type == "move" then
             local t1, t2 = GBW.DecodeEx(E.ex[i])
             row.tab:SetText(TabName(guild, t1))
-            name = name .. W.Hex(C.muted) .. ", vers " .. TabName(guild, t2) .. "|r"
+            name = Tf("%s, vers %s", name .. W.Hex(C.muted), TabName(guild, t2)) .. "|r"
         else
             row.tab:SetText(TabName(guild, E.tab[i]))
         end
@@ -537,7 +561,7 @@ local function HistFill(row, i)
     -- une ligne qu'un seul témoin a vue : dite à la place de l'onglet (l'onglet reste dans l'infobulle) ;
     -- pas si ce témoin est dans les rangs de confiance
     if E.v[i] == 1 and not GBW.TrustCounts(guild, i) then
-        row.tab:SetText("non vérifiée")
+        row.tab:SetText(Tr("non vérifiée"))
         W.Color(row.tab, C.orange)
     else
         W.Color(row.tab, C.muted)
@@ -581,7 +605,8 @@ function H:Build(parent)
     bar:SetPoint("TOPLEFT", T.dore and T.TOOL_X or PAD, T.dore and -7 or -10)
     bar:SetPoint("TOPRIGHT", -PAD, T.dore and -7 or -10)
     bar:SetHeight(T.dore and 26 or 24)
-    local kinds = { { "all", "Tout" }, { "withdraw", "Retraits" }, { "deposit", "Dépôts" }, { "money", "Or" } }
+    -- (« Tout » dit ici « toutes les lignes », pas « toute la période » : son propre contexte)
+    local kinds = { { "all", "Tout", ctx = "kind" }, { "withdraw", "Retraits" }, { "deposit", "Dépôts" }, { "money", "Or" } }
     local function pick(key) S.kind = key; UI:Refresh() end
     local prev
     if T.dore then
@@ -592,7 +617,7 @@ function H:Build(parent)
         self.kinds = {}
         for _, k in ipairs(kinds) do
             local key = k[1]
-            local c = W.Chip(bar, k[2], function() pick(key) end)
+            local c = W.Chip(bar, k[2], function() pick(key) end, k.ctx)
             if prev then c:SetPoint("LEFT", prev, "RIGHT", 4, 0) else c:SetPoint("LEFT", 0, 0) end
             self.kinds[key] = c
             prev = c
@@ -619,19 +644,19 @@ end
 function H:TabMenu(anchor)
     local guild = UI.guild
     if not guild then return end
-    local items = { { text = "Tous les onglets", value = "all", active = S.tab == "all" } }
+    local items = { { text = Tr("Tous les onglets"), value = "all", active = S.tab == "all" } }
     local idx = {}
     for n in pairs(guild.tabNames) do idx[#idx + 1] = n end
     table.sort(idx)
-    for _, n in ipairs(idx) do items[#items + 1] = { text = guild.tabNames[n], value = n, active = S.tab == n } end
-    items[#items + 1] = { text = "Or", value = "money", active = S.tab == "money" }
+    for _, n in ipairs(idx) do items[#items + 1] = { text = TabName(guild, n), value = n, active = S.tab == n } end
+    items[#items + 1] = { text = Tr("Or"), value = "money", active = S.tab == "money" }
     W.Menu(anchor, items, function(v) S.tab = v; UI:Refresh() end)
 end
 
 function H:Layout() LayoutHistory(self) end
 
 function H:Busy()
-    self.count:SetText("Recherche...")
+    self.count:SetText(Tr("Recherche..."))
 end
 
 function H:AfterFill(out)
@@ -639,9 +664,9 @@ function H:AfterFill(out)
     if #out > 0 then
         self.empty:Hide()
     else
-        self.empty:SetText((GBW:Count(UI.guild) == 0)
+        self.empty:SetText(Tr((GBW:Count(UI.guild) == 0)
             and "Rien d'archivé pour l'instant. Ouvre la banque de guilde : l'addon lit les journaux de tous les onglets tout seul."
-            or "Aucune ligne ne correspond à ces filtres sur cette période.")
+            or "Aucune ligne ne correspond à ces filtres sur cette période."))
         self.empty:Show()
     end
 end
@@ -651,12 +676,12 @@ function H:Refresh(guild)
     if not guild then
         self.list:SetData({})
         self.count:SetText("")
-        self.empty:SetText("Tu n'es pas dans une guilde.")
+        self.empty:SetText(Tr("Tu n'es pas dans une guilde."))
         self.empty:Show()
         return
     end
-    local label = (S.tab == "all" and "tous") or (S.tab == "money" and "Or") or TabName(guild, S.tab)
-    self.tabBtn:SetLabel("Onglet : " .. label)
+    if S.tab == "all" then self.tabBtn:SetLabel(Tr("Onglet : tous"))
+    else self.tabBtn:SetLabel(Tf("Onglet : %s", (S.tab == "money" and Tr("Or")) or TabName(guild, S.tab))) end
     FillHistory(self, guild, nil)
 end
 
@@ -680,7 +705,7 @@ local MEM_COLS = {
 T.Widths(MEM_COLS, { 120, 80, 88, 88, 78, 78, 84 })
 
 local SORTERS = {
-    name    = function(a, b) return a.name:lower() < b.name:lower() end,
+    name    = function(a, b) return GBW.WhoLabel(a.name):lower() < GBW.WhoLabel(b.name):lower() end,
     rank    = function(a, b) return (a.rankIndex or 99) < (b.rankIndex or 99) end,
     inV     = function(a, b) return a.inV < b.inV end,
     outV    = function(a, b) return a.outV < b.outV end,
@@ -710,28 +735,30 @@ local function MemberEnter(row)
     if not m then return end
     W.Tip(row, function(tt)
         local c = ClassColor(m.class)
-        tt:SetText(m.name, c[1], c[2], c[3])
+        tt:SetText(GBW.WhoLabel(m.name), c[1], c[2], c[3])
         if m.rank then tt:AddLine(m.rank, 0.6, 0.62, 0.68) end
         local v = m.verdict
         if v then
-            local word = (v.s == "white" and "En liste blanche, ") or (v.s == "watch" and "Surveillé ") or "Validé "
-            tt:AddLine(word .. Said(v) .. (m.relapse and ", a recommencé depuis" or ""), C.accent[1], C.accent[2], C.accent[3])
+            -- (seul un validé peut avoir recommencé)
+            local said = (v.s == "white" and "En liste blanche, %s") or (v.s == "watch" and "Surveillé %s")
+                or (m.relapse and "Validé %s, a recommencé depuis") or "Validé %s"
+            tt:AddLine(Tf(said, Said(v)), C.accent[1], C.accent[2], C.accent[3])
         end
-        if GBW.HasAddon(UI.guild, m.key) then tt:AddLine("A l'addon", 0.35, 0.8, 0.45)
-        else tt:AddLine("Pas d'addon vu (ou pas encore connecté avec)", 0.55, 0.58, 0.64) end
+        if GBW.HasAddon(UI.guild, m.key) then tt:AddLine(Tr("A l'addon"), 0.35, 0.8, 0.45)
+        else tt:AddLine(Tr("Pas d'addon vu (ou pas encore connecté avec)"), 0.55, 0.58, 0.64) end
         tt:AddLine(" ")
-        tt:AddDoubleLine("Objets déposés", Plural(m.inItems, "objet", "objets") .. ", valeur " .. W.Money(m.inObj, true), 0.8, 0.82, 0.86, 1, 1, 1)
-        tt:AddDoubleLine("Objets retirés", Plural(m.outItems, "objet", "objets") .. ", valeur " .. W.Money(m.outObj, true), 0.8, 0.82, 0.86, 1, 1, 1)
-        tt:AddDoubleLine("Or déposé", W.Money(m.inGold), 0.8, 0.82, 0.86, 1, 1, 1)
-        tt:AddDoubleLine("Or retiré", W.Money(m.outGold), 0.8, 0.82, 0.86, 1, 1, 1)
-        if m.last > 0 then tt:AddDoubleLine("Dernière action", W.Ago(m.last, UI.now), 0.8, 0.82, 0.86, 1, 1, 1) end
-        if m.repair > 0 then tt:AddDoubleLine("Réparations payées par la banque", W.Money(m.repair, true), 0.8, 0.82, 0.86, 1, 1, 1) end
+        tt:AddDoubleLine(Tr("Objets déposés"), Tf("%s, valeur %s", Plural(m.inItems, "objet", "objets"), W.Money(m.inObj, true)), 0.8, 0.82, 0.86, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Objets retirés"), Tf("%s, valeur %s", Plural(m.outItems, "objet", "objets"), W.Money(m.outObj, true)), 0.8, 0.82, 0.86, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Or déposé"), W.Money(m.inGold), 0.8, 0.82, 0.86, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Or retiré"), W.Money(m.outGold), 0.8, 0.82, 0.86, 1, 1, 1)
+        if m.last > 0 then tt:AddDoubleLine(Tr("Dernière action"), W.Ago(m.last, UI.now), 0.8, 0.82, 0.86, 1, 1, 1) end
+        if m.repair > 0 then tt:AddDoubleLine(Tr("Réparations payées par la banque"), W.Money(m.repair, true), 0.8, 0.82, 0.86, 1, 1, 1) end
         if #m.shownReasons > 0 and not m.ignored and not m.validated then
             tt:AddLine(" ")
-            for _, r in ipairs(m.shownReasons) do tt:AddLine(r, C.orange[1], C.orange[2], C.orange[3], true) end
+            for _, r in ipairs(m.shownReasons) do tt:AddLine(A.ReasonText(r), C.orange[1], C.orange[2], C.orange[3], true) end
         end
         tt:AddLine(" ")
-        tt:AddLine("Clic : ouvrir la fiche.", 0.55, 0.58, 0.64)
+        tt:AddLine(Tr("Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
     end, "ANCHOR_CURSOR")
 end
 
@@ -753,10 +780,10 @@ local function MemberMake(row)
 end
 
 local function MemberFill(row, m)
-    row.name:SetText(Marked(m.name, m.key))
+    row.name:SetText(Marked(GBW.WhoLabel(m.name), m.key))
     W.Color(row.name, ClassColor(m.class))
     if m.left then
-        row.rank:SetText("Parti le " .. date("%d/%m", m.left))
+        row.rank:SetText(Tf("Parti le %s", W.Date("%d/%m", m.left)))
         W.Color(row.rank, C.red)
     else
         row.rank:SetText(m.rank or "")
@@ -816,17 +843,18 @@ function M:Refresh(guild, r)
     self.header:Mark(S.sort, S.desc)
     if not r then
         self.list:SetData({})
-        self.summary:SetText(guild and "Calcul en cours..." or "")
-        self.empty:SetText(guild and "" or "Tu n'es pas dans une guilde.")
+        self.summary:SetText(guild and Tr("Calcul en cours...") or "")
+        self.empty:SetText(guild and "" or Tr("Tu n'es pas dans une guilde."))
         return
     end
-    local key = tostring(r) .. "|" .. S.search .. "|" .. S.sort .. "|" .. tostring(S.desc)
+    -- (la langue : la recherche compare au nom montré)
+    local key = tostring(r) .. "|" .. S.search .. "|" .. S.sort .. "|" .. tostring(S.desc) .. "|" .. ns.Lang()
     if self.key ~= key then
         local q, list = S.search, {}
         for _, m in ipairs(r.list) do
             local info = guild.members[m.key]
             m.rankIndex = info and info.r
-            if q == "" or W.Fold(m.name):find(q, 1, true) or W.Fold(m.key):find(q, 1, true) then list[#list + 1] = m end
+            if q == "" or W.Fold(GBW.WhoLabel(m.name)):find(q, 1, true) or W.Fold(m.key):find(q, 1, true) then list[#list + 1] = m end
         end
         local less, desc = SORTERS[S.sort] or SORTERS.risk, S.desc
         table.sort(list, function(a, b)
@@ -840,11 +868,11 @@ function M:Refresh(guild, r)
         self.list:Update()
     end
     -- thème Doré : la flèche des colonnes dit le tri, les titres des colonnes disent les valeurs estimées
-    self.summary:SetText(Plural(#r.list, "membre actif", "membres actifs") .. " sur la période"
-        .. "      Entré " .. W.Money(r.totalIn, true) .. "      Sorti " .. W.Money(r.totalOut, true)
-        .. (T.dore and "" or ("      " .. W.Hex(C.faint) .. "valeurs estimées, clic sur une colonne pour trier|r")))
+    self.summary:SetText(Count(#r.list, "%s membre actif sur la période", "%s membres actifs sur la période")
+        .. "      " .. Tf("Entré %s", W.Money(r.totalIn, true)) .. "      " .. Tf("Sorti %s", W.Money(r.totalOut, true))
+        .. (T.dore and "" or ("      " .. W.Hex(C.faint) .. Tr("valeurs estimées, clic sur une colonne pour trier") .. "|r")))
     if self.count == 0 then
-        self.empty:SetText(#r.list == 0 and "Personne n'a déposé ni retiré sur cette période." or "Aucun membre ne correspond à la recherche.")
+        self.empty:SetText(Tr(#r.list == 0 and "Personne n'a déposé ni retiré sur cette période." or "Aucun membre ne correspond à la recherche."))
         self.empty:Show()
     else
         self.empty:Hide()
@@ -887,19 +915,21 @@ local function WatchMake(row)
 end
 
 local function WatchFill(row, m)
-    row.name:SetText(Marked(m.name, m.key))
+    row.name:SetText(Marked(GBW.WhoLabel(m.name), m.key))
     W.Color(row.name, ClassColor(m.class))
     local meta = m.rank or ""
-    if m.left then meta = W.Hex(C.red) .. "parti le " .. date("%d/%m", m.left) .. "|r" end
+    if m.left then meta = W.Hex(C.red) .. Tf("parti le %s", W.Date("%d/%m", m.left)) .. "|r" end
     -- surveillé, ou validé qui a recommencé : dit à côté du nom
-    if m.watched then meta = meta .. "      " .. W.Hex(C.accent) .. "Surveillé " .. Said(m.verdict) .. "|r"
-    elseif m.relapse then meta = meta .. "      " .. W.Hex(C.orange) .. "Validé " .. Said(m.verdict) .. ", a recommencé depuis|r" end
+    if m.watched then meta = meta .. "      " .. W.Hex(C.accent) .. Tf("Surveillé %s", Said(m.verdict)) .. "|r"
+    elseif m.relapse then meta = meta .. "      " .. W.Hex(C.orange) .. Tf("Validé %s, a recommencé depuis", Said(m.verdict)) .. "|r" end
     row.meta:SetText(meta)
-    row.why:SetText(#m.shownReasons > 0 and (table.concat(m.shownReasons, ".  ") .. ".") or "Rien de suspect sur la période.")
+    local why = {}
+    for i, r in ipairs(m.shownReasons) do why[i] = A.ReasonText(r) end
+    row.why:SetText(#why > 0 and (table.concat(why, ".  ") .. ".") or Tr("Rien de suspect sur la période."))
     row.pill:Set(m.shownLevel, nil, true)
     row.score:SetText(m.shownScore .. " / 100")
     MarkChoice(row.choices, m.verdict)
-    row.bal:SetText("Valeur retirée " .. W.Money(m.outV, true) .. "    déposée " .. W.Money(m.inV, true))
+    row.bal:SetText(Tf("Valeur retirée %s    déposée %s", W.Money(m.outV, true), W.Money(m.inV, true)))
 end
 
 function Wv:Build(parent)
@@ -918,9 +948,7 @@ function Wv:Build(parent)
         self.intro:SetPoint("TOPRIGHT", -PAD, -14)
     end
     self.intro:SetWordWrap(true)
-    self.intro:SetText("Ceux qui prennent beaucoup plus qu'ils ne rendent, retirent par rafales, reprennent ce que "
-        .. "d'autres viennent de déposer, ou partent après avoir retiré. Ce sont des indices, pas des preuves : "
-        .. "ouvre la fiche pour voir le détail avant d'agir.")
+    W.Label(self.intro, "Ceux qui prennent beaucoup plus qu'ils ne rendent, retirent par rafales, reprennent ce que d'autres viennent de déposer, ou partent après avoir retiré. Ce sont des indices, pas des preuves : ouvre la fiche pour voir le détail avant d'agir.")
     if T.dore then
         self.well = T.Well(root)
         self.well:SetPoint("TOPLEFT", self.intro, "BOTTOMLEFT", 0, -8)
@@ -942,18 +970,18 @@ function Wv:Layout() end
 function Wv:Refresh(guild, r)
     if not r then
         self.list:SetData({})
-        self.empty:SetText(guild and "Calcul en cours..." or "Tu n'es pas dans une guilde.")
+        self.empty:SetText(Tr(guild and "Calcul en cours..." or "Tu n'es pas dans une guilde."))
         self.empty:Show()
         return
     end
     local q, list = S.search, {}
     for _, m in ipairs(r.watch) do
-        if q == "" or W.Fold(m.name):find(q, 1, true) then list[#list + 1] = m end
+        if q == "" or W.Fold(GBW.WhoLabel(m.name)):find(q, 1, true) then list[#list + 1] = m end
     end
-    local key = tostring(r) .. "|" .. q
+    local key = tostring(r) .. "|" .. q .. "|" .. ns.Lang()
     if self.key ~= key then self.list:SetData(list, self.key ~= nil); self.key = key else self.list:Update() end
     if #list == 0 then
-        self.empty:SetText((#r.watch == 0) and "Aucun gualeux sur cette période." or "Personne ne correspond à la recherche.")
+        self.empty:SetText(Tr((#r.watch == 0) and "Aucun gualeux sur cette période." or "Personne ne correspond à la recherche."))
         self.empty:Show()
     else
         self.empty:Hide()
@@ -1048,17 +1076,17 @@ function Tv:Place(n)
 end
 
 local function Takers(top)
-    if not top or #top == 0 then return "Personne n'y a retiré sur la période." end
+    if not top or #top == 0 then return Tr("Personne n'y a retiré sur la période.") end
     local names = {}
-    for i, t in ipairs(top) do names[i] = GBW.Short(t.key) end
-    return "Retirent le plus : " .. table.concat(names, ", ")
+    for i, t in ipairs(top) do names[i] = Who(t.key) end
+    return Tf("Retirent le plus : %s", table.concat(names, ", "))
 end
 
 -- repairN : le nombre de réparations, pour la carte de l'or
 local function FillCard(c, title, s, readAt, money, repairN)
+    local read = readAt and Tf("Lu %s", W.AgoExact(readAt)) or Tr("Pas encore lu")
     if T.dore then
-        return T.FillTabCard(c, title, s, readAt and ("Lu " .. W.AgoExact(readAt)) or "Pas encore lu",
-            Takers(s and s.top), money and repairN)
+        return T.FillTabCard(c, title, s, read, Takers(s and s.top), money and repairN)
     end
     c.title:SetText(title)
     local inN, outN = s and s.inN or 0, s and s.outN or 0
@@ -1073,18 +1101,17 @@ local function FillCard(c, title, s, readAt, money, repairN)
     else
         c.barIn:Hide(); c.barOut:Hide()
     end
-    local v = "Entré " .. W.Money(inV, true) .. "      Sorti " .. W.Money(outV, true)
-    if money and s and s.repair > 0 then v = v .. "      Réparations " .. W.Money(s.repair, true) end
+    local v = Tf("Entré %s", W.Money(inV, true)) .. "      " .. Tf("Sorti %s", W.Money(outV, true))
+    if money and s and s.repair > 0 then v = v .. "      " .. Tf("Réparations %s", W.Money(s.repair, true)) end
     c.values:SetText(v)
     c.top:SetText(Takers(s and s.top))
-    local read = readAt and ("Lu " .. W.AgoExact(readAt)) or "Pas encore lu"
     c.read:SetText(read)
 end
 
 function Tv:Refresh(guild, r)
     if not guild or not r then
         for _, c in ipairs(self.cards) do c:Hide() end
-        self.empty:SetText(guild and "Calcul en cours..." or "Tu n'es pas dans une guilde.")
+        self.empty:SetText(Tr(guild and "Calcul en cours..." or "Tu n'es pas dans une guilde."))
         self.empty:Show()
         return
     end
@@ -1096,7 +1123,7 @@ function Tv:Refresh(guild, r)
     table.sort(keys)
     if #keys == 0 and not r.tabs.money then
         for _, c in ipairs(self.cards) do c:Hide() end
-        self.empty:SetText("Aucun onglet lu pour l'instant. Ouvre la banque de guilde une fois.")
+        self.empty:SetText(Tr("Aucun onglet lu pour l'instant. Ouvre la banque de guilde une fois."))
         self.empty:Show()
         return
     end
@@ -1108,7 +1135,7 @@ function Tv:Refresh(guild, r)
         local c = self.cards[i]
         c.key = k
         if k == "money" then
-            FillCard(c, "Or", r.tabs.money, guild.readAt.money, true, r.gold and r.gold.repairN)
+            FillCard(c, Tr("Or"), r.tabs.money, guild.readAt.money, true, r.gold and r.gold.repairN)
         else
             FillCard(c, TabName(guild, k), r.tabs[k], guild.readAt["tab" .. k], false)
         end
@@ -1129,6 +1156,7 @@ local function StatCard(parent)
     c:SetHeight(58)
     c.bg = W.Rect(c, C.panel)
     c.bg:SetAllPoints()
+    c.edge = W.Border(c, C.cardEdge)
     c.label = W.Text(c, F.tiny, C.faint)
     c.label:SetPoint("TOPLEFT", 12, -10)
     c.value = W.Text(c, F.num, C.text)
@@ -1193,7 +1221,7 @@ function P:Build(parent)
     self.itemsRow:SetPoint("RIGHT", root, "RIGHT", -PAD, 0)
     self.itemsLabel = W.Text(self.itemsRow, T.dore and F.label or F.tiny, T.dore and T.GOLD_DIM or C.faint)
     self.itemsLabel:SetPoint("LEFT", 0, 0)
-    self.itemsLabel:SetText(T.dore and "Retire le plus" or W.Upper("Retire le plus"))
+    W.Label(self.itemsLabel, "Retire le plus", not T.dore and W.Upper or nil)
     if T.dore then self.itemsLabel:SetWidth(104) end
     self.items = {}
     for i = 1, 7 do
@@ -1214,7 +1242,7 @@ function P:Build(parent)
             GameTooltip:SetOwner(self, "ANCHOR_TOP")
             GameTooltip:SetHyperlink(ItemString(self.id))
             GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Retiré " .. self.n .. " fois sur la période (en nombre d'objets)", 0.8, 0.82, 0.86, true)
+            GameTooltip:AddLine(Tf("Retiré %s fois sur la période (en nombre d'objets)", self.n), 0.8, 0.82, 0.86, true)
             GameTooltip:Show()
         end)
         b:SetScript("OnLeave", function(self) if self.hot then self.hot:Hide() end; W.Untip(self) end)
@@ -1242,14 +1270,16 @@ end
 
 function P:AfterFill(out)
     if #out == 0 then
-        self.empty:SetText("Aucune ligne pour ce joueur sur cette période.")
+        self.empty:SetText(Tr("Aucune ligne pour ce joueur sur cette période."))
         self.empty:Show()
     else
         self.empty:Hide()
     end
 end
 
+-- label : une clé ; value et sub : déjà dans la langue choisie
 local function SetStat(c, label, value, sub)
+    label = Tr(label)
     c.label:SetText(T.dore and label or W.Upper(label))
     c.value:SetText(value)
     c.sub:SetText(sub or "")
@@ -1261,11 +1291,11 @@ function P:Refresh(guild, r)
     local info = guild.members[key]
     local m = r and r.members[key]
     local col = ClassColor(info and info.c)
-    self.name:SetText(Marked(GBW.Short(key), key))
+    self.name:SetText(Marked(Who(key), key))
     W.Color(self.name, col)
     local meta = info and info.rn or ""
-    if info and info.left then meta = W.Hex(C.red) .. "N'est plus dans la guilde depuis le " .. date("%d/%m", info.left) .. "|r"
-    elseif not info then meta = W.Hex(C.faint) .. "pas vu dans le roster|r" end
+    if info and info.left then meta = W.Hex(C.red) .. Tf("N'est plus dans la guilde depuis le %s", W.Date("%d/%m", info.left)) .. "|r"
+    elseif not info then meta = W.Hex(C.faint) .. Tr("pas vu dans le roster") .. "|r" end
     self.meta:SetText(meta)
     local v = GBW.Verdict(guild, key)
     MarkChoice(self.choices, v)
@@ -1276,17 +1306,17 @@ function P:Refresh(guild, r)
     if m then
         SetStat(self.stats[1], "Valeur déposée", W.Money(m.inV, true), Plural(m.inN, "dépôt", "dépôts"))
         SetStat(self.stats[2], "Valeur retirée", W.Money(m.outV, true), Plural(m.outN, "retrait", "retraits"))
-        SetStat(self.stats[3], "Solde", Signed(m.balance), "valeur estimée")
+        SetStat(self.stats[3], "Solde", Signed(m.balance), Tr("valeur estimée"))
         -- le même solde que dans l'onglet Or : dépôts, moins retraits, réparations et achats d'onglet
         SetStat(self.stats[4], "Or", V.gold.Signed(m.goldNet),
-            m.repair > 0 and ("dont réparations " .. W.Money(m.repair, true)) or "dépôts moins retraits")
-        SetStat(self.stats[5], "Dernière action", W.Ago(m.last, UI.now), m.shownScore > 0 and ("risque " .. m.shownScore .. " / 100") or "")
+            m.repair > 0 and Tf("dont réparations %s", W.Money(m.repair, true)) or Tr("dépôts moins retraits"))
+        SetStat(self.stats[5], "Dernière action", W.Ago(m.last, UI.now), m.shownScore > 0 and Tf("risque %s / 100", m.shownScore) or "")
     else
         SetStat(self.stats[1], "Valeur déposée", W.Money(0, true), "")
         SetStat(self.stats[2], "Valeur retirée", W.Money(0, true), "")
         SetStat(self.stats[3], "Solde", Signed(0), "")
         SetStat(self.stats[4], "Or", Signed(0), "")
-        SetStat(self.stats[5], "Dernière action", r and "aucune" or "...", "sur la période")
+        SetStat(self.stats[5], "Dernière action", r and Tr("aucune") or "...", Tr("sur la période"))
     end
 
     -- le choix des officiers d'abord, puis les raisons qui comptent encore
@@ -1294,28 +1324,29 @@ function P:Refresh(guild, r)
     local white = v and v.s == "white"
     local quiet = m and m.validated
     if v and v.s == "white" then
-        lines[1] = "En liste blanche, " .. Said(v) .. " : ne sort plus en gualeux, son historique reste visible."
+        lines[1] = Tf("En liste blanche, %s : ne sort plus en gualeux, son historique reste visible.", Said(v))
     elseif v and v.s == "watch" then
-        lines[1] = "Surveillé " .. Said(v) .. " : toujours en tête de la liste des gualeux."
+        lines[1] = Tf("Surveillé %s : toujours en tête de la liste des gualeux.", Said(v))
     elseif v and v.s == "ok" then
-        lines[1] = (m and m.relapse) and ("Validé " .. Said(v) .. ", mais a recommencé depuis :")
-            or ("Validé " .. Said(v) .. " : revient dans les gualeux en cas de récidive.")
+        lines[1] = Tf((m and m.relapse) and "Validé %s, mais a recommencé depuis :"
+            or "Validé %s : revient dans les gualeux en cas de récidive.", Said(v))
     end
     if not r then
-        lines[#lines + 1] = "Calcul en cours..."
+        lines[#lines + 1] = Tr("Calcul en cours...")
     elseif not m then
-        lines[#lines + 1] = "Aucun dépôt ni retrait sur la période choisie."
+        lines[#lines + 1] = Tr("Aucun dépôt ni retrait sur la période choisie.")
     elseif not white and not quiet then
         if #m.shownReasons == 0 then
-            lines[#lines + 1] = (v and v.s == "watch") and "Rien de suspect sur la période."
-                or "Rien d'inhabituel : ses retraits restent dans la moyenne de la guilde ou sont compensés par ses dépôts."
+            lines[#lines + 1] = Tr((v and v.s == "watch") and "Rien de suspect sur la période."
+                or "Rien d'inhabituel : ses retraits restent dans la moyenne de la guilde ou sont compensés par ses dépôts.")
         else
-            for _, reason in ipairs(m.shownReasons) do lines[#lines + 1] = reason end
+            for _, reason in ipairs(m.shownReasons) do lines[#lines + 1] = A.ReasonText(reason) end
         end
     end
     if m and m.sharedN > 0 and not white and not quiet then
-        lines[#lines + 1] = W.Hex(C.faint) .. Plural(m.sharedN, "retrait", "retraits")
-            .. " dans un stock partagé (que beaucoup retirent et que peu déposent), compté" .. (m.sharedN > 1 and "s" or "") .. " au quart.|r"
+        lines[#lines + 1] = W.Hex(C.faint) .. Count(m.sharedN,
+            "%s retrait dans un stock partagé (que beaucoup retirent et que peu déposent), compté au quart.",
+            "%s retraits dans un stock partagé (que beaucoup retirent et que peu déposent), comptés au quart.") .. "|r"
     end
     local alert = m and #m.shownReasons > 0 and not white and not quiet
     if T.dore then
@@ -1378,7 +1409,7 @@ G.COLS = {
 T.Widths(G.COLS, { 128, 84, 92, 92, 92, 96 })
 
 G.SORT = {
-    name     = function(a, b) return a.name:lower() < b.name:lower() end,
+    name     = function(a, b) return GBW.WhoLabel(a.name):lower() < GBW.WhoLabel(b.name):lower() end,
     rank     = function(a, b) return (a.rankIndex or 99) < (b.rankIndex or 99) end,
     inGold   = function(a, b) return a.inGold < b.inGold end,
     outGold  = function(a, b) return a.outGold < b.outGold end,
@@ -1387,7 +1418,7 @@ G.SORT = {
     goldLast = function(a, b) return a.goldLast < b.goldLast end,
 }
 
--- les cartes du haut : leur titre, et ce que dit leur infobulle sous le montant exact
+-- les cartes du haut : leur titre, et ce que dit leur infobulle sous le montant exact (des clés)
 G.CARDS = {
     { "Or déposé", "L'or que les joueurs ont mis dans la banque sur la période." },
     { "Or retiré", "L'or que les joueurs ont sorti de la banque sur la période. Les réparations sont comptées à part." },
@@ -1422,6 +1453,7 @@ function G.Card(parent)
         c:SetHeight(G.CARD_H)
         c.bg = W.Rect(c, C.panel)
         c.bg:SetAllPoints()
+        c.edge = W.Border(c, C.cardEdge)
         -- trois lignes l'une sous l'autre, chacune sur toute la largeur : rien ne se touche à cinq cartes
         c.label = W.Text(c, F.tiny, C.faint)
         c.label:SetPoint("TOPLEFT", 12, -10)
@@ -1444,16 +1476,17 @@ function G.CardEnter(card)
     if T.dore then card.edge:SetColor(T.FRAME_GOLD) end
     if not card.title then return end
     W.Tip(card, function(tt)
-        tt:SetText(card.title, 1, 1, 1)
+        tt:SetText(Tr(card.title), 1, 1, 1)
         if card.exact then tt:AddLine(card.exact, 1, 1, 1) end
-        tt:AddLine(card.help, 0.80, 0.82, 0.86, true)
+        tt:AddLine(Tr(card.help), 0.80, 0.82, 0.86, true)
     end, "ANCHOR_BOTTOM")
 end
 
--- la carte i : son montant, sa petite ligne, et le montant exact pour l'infobulle
+-- la carte i : son montant, sa petite ligne, et le montant exact pour l'infobulle (déjà dans la langue choisie)
 function G.Set(card, i, value, sub, exact)
     local def = G.CARDS[i]
-    card.label:SetText(T.dore and def[1] or W.Upper(def[1]))
+    local label = Tr(def[1])
+    card.label:SetText(T.dore and label or W.Upper(label))
     card.value:SetText(value or "")
     card.sub:SetText(sub or "")
     card.title, card.help, card.exact = def[1], def[2], exact
@@ -1465,26 +1498,26 @@ function G.Enter(row)
     if not m then return end
     W.Tip(row, function(tt)
         local c = ClassColor(m.class)
-        tt:SetText(m.name, c[1], c[2], c[3])
+        tt:SetText(GBW.WhoLabel(m.name), c[1], c[2], c[3])
         if m.rank then tt:AddLine(m.rank, 0.6, 0.62, 0.68) end
         tt:AddLine(" ")
         -- ici les montants au cuivre près
         if m.inGold > 0 then
-            tt:AddDoubleLine("Or déposé", W.Money(m.inGold) .. "  (" .. Plural(m.goldInN, "dépôt", "dépôts") .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
+            tt:AddDoubleLine(Tr("Or déposé"), W.Money(m.inGold) .. "  (" .. Plural(m.goldInN, "dépôt", "dépôts") .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
         end
         if m.outGold > 0 then
-            tt:AddDoubleLine("Or retiré", W.Money(m.outGold) .. "  (" .. Plural(m.goldOutN, "retrait", "retraits") .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
+            tt:AddDoubleLine(Tr("Or retiré"), W.Money(m.outGold) .. "  (" .. Plural(m.goldOutN, "retrait", "retraits") .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
             if m.goldOutN > 1 then
-                tt:AddDoubleLine("Plus gros retrait", W.Money(m.goldMax) .. "  (" .. W.Ago(m.goldMaxT, UI.now) .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
+                tt:AddDoubleLine(Tr("Plus gros retrait"), W.Money(m.goldMax) .. "  (" .. W.Ago(m.goldMaxT, UI.now) .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
             end
         end
         if m.repair > 0 then
-            tt:AddDoubleLine("Réparations", W.Money(m.repair) .. "  (" .. W.Group(m.repairN) .. " fois)", 0.8, 0.82, 0.86, 1, 1, 1)
+            tt:AddDoubleLine(Tr("Réparations"), W.Money(m.repair) .. "  (" .. Times(m.repairN) .. ")", 0.8, 0.82, 0.86, 1, 1, 1)
         end
-        if m.tabBuy > 0 then tt:AddDoubleLine("Achat d'onglet", W.Money(m.tabBuy), 0.8, 0.82, 0.86, 1, 1, 1) end
-        tt:AddDoubleLine("Solde", G.Signed(m.goldNet, true), 0.8, 0.82, 0.86, 1, 1, 1)
+        if m.tabBuy > 0 then tt:AddDoubleLine(Tr("Achat d'onglet"), W.Money(m.tabBuy), 0.8, 0.82, 0.86, 1, 1, 1) end
+        tt:AddDoubleLine(Tr("Solde"), G.Signed(m.goldNet, true), 0.8, 0.82, 0.86, 1, 1, 1)
         tt:AddLine(" ")
-        tt:AddLine("Clic : ouvrir la fiche.", 0.55, 0.58, 0.64)
+        tt:AddLine(Tr("Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
     end, "ANCHOR_CURSOR")
 end
 
@@ -1503,10 +1536,10 @@ function G.Make(row)
 end
 
 function G.Fill(row, m)
-    row.name:SetText(Marked(m.name, m.key))
+    row.name:SetText(Marked(GBW.WhoLabel(m.name), m.key))
     W.Color(row.name, ClassColor(m.class))
     if m.left then
-        row.rank:SetText("Parti le " .. date("%d/%m", m.left))
+        row.rank:SetText(Tf("Parti le %s", W.Date("%d/%m", m.left)))
         W.Color(row.rank, C.red)
     else
         row.rank:SetText(m.rank or "")
@@ -1596,18 +1629,19 @@ function G:Refresh(guild, r)
         self.shown = n
         self:Layout()
     end
-    if bank then G.Set(self.cards[5], 5, G.Coin(bank.v), "vu " .. W.AgoExact(bank.t, UI.now), W.Money(bank.v)) end
+    if bank then G.Set(self.cards[5], 5, G.Coin(bank.v), Tf("vu %s", W.AgoExact(bank.t, UI.now)), W.Money(bank.v)) end
     if not r then
         for i = 1, 4 do G.Set(self.cards[i], i) end
         self.list:SetData({})
         self.key = nil
-        self.summary:SetText(guild and "Calcul en cours..." or "")
-        self.empty:SetText(guild and "" or "Tu n'es pas dans une guilde.")
+        self.summary:SetText(guild and Tr("Calcul en cours...") or "")
+        self.empty:SetText(guild and "" or Tr("Tu n'es pas dans une guilde."))
         self.empty:Show()
         return
     end
 
-    local key = tostring(r) .. "|" .. S.search .. "|" .. S.goldSort .. "|" .. tostring(S.goldDesc)
+    -- (la langue : la recherche compare au nom montré)
+    local key = tostring(r) .. "|" .. S.search .. "|" .. S.goldSort .. "|" .. tostring(S.goldDesc) .. "|" .. ns.Lang()
     if self.key ~= key then
         local q, list = S.search, {}
         local dep, ret, rep, all = 0, 0, 0, 0
@@ -1619,7 +1653,7 @@ function G:Refresh(guild, r)
                 if m.repair > 0 then rep = rep + 1 end
                 local info = guild.members[m.key]
                 m.rankIndex = info and info.r
-                if q == "" or W.Fold(m.name):find(q, 1, true) or W.Fold(m.key):find(q, 1, true) then list[#list + 1] = m end
+                if q == "" or W.Fold(GBW.WhoLabel(m.name)):find(q, 1, true) or W.Fold(m.key):find(q, 1, true) then list[#list + 1] = m end
             end
         end
         -- à égalité, toujours le même ordre (par nom complet)
@@ -1638,24 +1672,24 @@ function G:Refresh(guild, r)
 
     local g = r.gold
     G.Set(self.cards[1], 1, G.Coin(g.inV), g.inN > 0
-        and (Plural(g.inN, "dépôt", "dépôts") .. ", " .. Plural(self.dep_n, "joueur", "joueurs")) or "aucun dépôt", W.Money(g.inV))
+        and (Plural(g.inN, "dépôt", "dépôts") .. ", " .. Plural(self.dep_n, "joueur", "joueurs")) or Tr("aucun dépôt"), W.Money(g.inV))
     G.Set(self.cards[2], 2, G.Coin(g.outV), g.outN > 0
-        and (Plural(g.outN, "retrait", "retraits") .. ", " .. Plural(self.ret_n, "joueur", "joueurs")) or "aucun retrait", W.Money(g.outV))
+        and (Plural(g.outN, "retrait", "retraits") .. ", " .. Plural(self.ret_n, "joueur", "joueurs")) or Tr("aucun retrait"), W.Money(g.outV))
     G.Set(self.cards[3], 3, G.Coin(g.repair), g.repairN > 0
-        and (W.Group(g.repairN) .. " fois, " .. Plural(self.rep_n, "joueur", "joueurs")) or "aucune", W.Money(g.repair))
+        and (Times(g.repairN) .. ", " .. Plural(self.rep_n, "joueur", "joueurs")) or Tr("aucune"), W.Money(g.repair))
     local net = g.inV - g.outV - g.repair - g.tabBuy
-    G.Set(self.cards[4], 4, G.Signed(net), g.tabBuy > 0 and ("dont onglets " .. G.Coin(g.tabBuy)) or "entrées moins sorties",
+    G.Set(self.cards[4], 4, G.Signed(net), g.tabBuy > 0 and Tf("dont onglets %s", G.Coin(g.tabBuy)) or Tr("entrées moins sorties"),
         G.Signed(net, true))
 
     if self.all_n == 0 then
         self.summary:SetText("")
-        self.empty:SetText("Aucun mouvement d'or sur cette période.")
+        self.empty:SetText(Tr("Aucun mouvement d'or sur cette période."))
         self.empty:Show()
     else
-        self.summary:SetText(Plural(self.all_n, "joueur a", "joueurs ont") .. " des mouvements d'or sur la période"
-            .. (T.dore and "" or ("      " .. W.Hex(C.faint) .. "clic sur une colonne pour trier|r")))
+        self.summary:SetText(Count(self.all_n, "%s joueur a des mouvements d'or sur la période", "%s joueurs ont des mouvements d'or sur la période")
+            .. (T.dore and "" or ("      " .. W.Hex(C.faint) .. Tr("clic sur une colonne pour trier") .. "|r")))
         if self.count == 0 then
-            self.empty:SetText("Aucun joueur ne correspond à la recherche.")
+            self.empty:SetText(Tr("Aucun joueur ne correspond à la recherche."))
             self.empty:Show()
         else
             self.empty:Hide()
@@ -1726,7 +1760,9 @@ function UI:Export()
     end
     local data = view.data
     local n = math.min(#data, EXPORT_MAX)
-    local lines = { "date,joueur,action,objet,id_objet,quantite,or_po,onglet" }
+    -- les titres des colonnes et les onglets dans la langue choisie ; la date (ISO) et le code de l'action
+    -- (deposit, withdraw...) tels quels, les mêmes dans les deux langues pour un tableur
+    local lines = { Tr("date,joueur,action,objet,id_objet,quantite,or_po,onglet") }
     local E = guild.E
     for j = n, 1, -1 do                -- du plus ancien au plus récent
         local i = data[j]
@@ -1734,16 +1770,20 @@ function UI:Export()
         local when = date("%Y-%m-%d %H:%M", E.t[i])
         local cols
         if info.kind == "money" then
-            cols = { when, GBW.Short(GBW.Key(E.who[i])), info.type, "", "", "", string.format("%.4f", (E.n[i] or 0) / 10000), "Or" }
+            cols = { when, Who(GBW.Key(E.who[i])), info.type, "", "", "", string.format("%.4f", (E.n[i] or 0) / 10000), Tr("Or") }
         else
-            cols = { when, GBW.Short(GBW.Key(E.who[i])), info.type, NameAt(E, i) or "", E.id[i] or "", E.n[i] or 0, "", TabName(guild, E.tab[i]) }
+            cols = { when, Who(GBW.Key(E.who[i])), info.type, NameAt(E, i) or "", E.id[i] or "", E.n[i] or 0, "", TabName(guild, E.tab[i]) }
         end
         for x = 1, #cols do cols[x] = Csv(cols[x]) end
         lines[#lines + 1] = table.concat(cols, ",")
     end
-    exportFrame.title:SetText("Export CSV : " .. Plural(n, "ligne", "lignes"))
-    exportFrame.hint:SetText(((#data > EXPORT_MAX) and ("Seules les " .. W.Group(EXPORT_MAX) .. " plus récentes sont exportées : réduis la période pour le reste. ") or "")
-        .. "Le texte est sélectionné : Ctrl+C pour copier, puis colle dans Excel ou Google Sheets.")
+    exportFrame.lang = ns.Lang()          -- (refait par UI:Refresh si la langue change pendant qu'il est ouvert)
+    exportFrame.title:SetText(Tf("Export CSV : %s", Plural(n, "ligne", "lignes")))
+    local hint = Tr("Le texte est sélectionné : Ctrl+C pour copier, puis colle dans Excel ou Google Sheets.")
+    if #data > EXPORT_MAX then
+        hint = Tf("Seules les %s plus récentes sont exportées : réduis la période pour le reste.", W.Group(EXPORT_MAX)) .. " " .. hint
+    end
+    exportFrame.hint:SetText(hint)
     exportFrame:Show()
     exportFrame.edit:SetWidth(math.max(200, (exportFrame:GetWidth() or 800) - 2 * PAD - 20))
     exportFrame.edit:SetText(table.concat(lines, "\n"))
@@ -1767,14 +1807,11 @@ local function SavePos()
     s.ui.w, s.ui.h = frame:GetWidth(), frame:GetHeight()
 end
 
+-- (des clés, comme les noms des vues : W.Tip et les onglets les traduisent au moment de les montrer)
 local STATUS_TIP = { "D'où viennent ces lignes",
-    "L'addon lit le journal de chaque onglet quand tu ouvres la banque, puis toutes les 20 secondes tant qu'elle reste ouverte. "
-    .. "Les autres joueurs qui ont l'addon lisent aussi la banque quand ils l'ouvrent et envoient ce qu'ils lisent "
-    .. "aux officiers connectés ; eux ne voient ni la fenêtre ni aucun message.",
-    "Une ligne vue par un seul joueur hors des officiers reste non vérifiée, et ne compte pas dans les bilans, "
-    .. "jusqu'à ce qu'un officier ou un autre joueur la voie. Une ligne qu'un officier ne trouve pas dans le journal est démentie.",
-    "Blizzard ne garde que les 25 dernières actions par onglet, et donne l'heure à l'heure près. "
-    .. "Plus il y a de joueurs avec l'addon, plus rien ne passe entre deux lectures." }
+    "L'addon lit le journal de chaque onglet quand tu ouvres la banque, puis toutes les 20 secondes tant qu'elle reste ouverte. Les autres joueurs qui ont l'addon lisent aussi la banque quand ils l'ouvrent et envoient ce qu'ils lisent aux officiers connectés ; eux ne voient ni la fenêtre ni aucun message.",
+    "Une ligne vue par un seul joueur hors des officiers reste non vérifiée, et ne compte pas dans les bilans, jusqu'à ce qu'un officier ou un autre joueur la voie. Une ligne qu'un officier ne trouve pas dans le journal est démentie.",
+    "Blizzard ne garde que les 25 dernières actions par onglet, et donne l'heure à l'heure près. Plus il y a de joueurs avec l'addon, plus rien ne passe entre deux lectures." }
 
 -- les vues, dans l'ordre des onglets
 -- l'onglet des gualeux s'écrit en rouge (Widgets.NavTab, Themes.Tab : red)
@@ -1811,8 +1848,9 @@ local function Build()
     tinsert(UISpecialFrames, "GuildBankWatchFrame")
     if T.dore then
         -- le cadre doré, le titre, l'en-tête, la bande des outils, le pied et les onglets du bas
+        -- (« Tout » y dit « toute la période » : son contexte, comme pour les boutons du thème Simple)
         local periods = {}
-        for _, p in ipairs(A.PERIODS) do periods[#periods + 1] = { p.key, p.label } end
+        for _, p in ipairs(A.PERIODS) do periods[#periods + 1] = { p.key, p.label, ctx = "period" } end
         local ch = T.Chrome(f, {
             close = function() f:Hide() end,
             dragStart = function() f:StartMoving() end,
@@ -1854,7 +1892,7 @@ local function Build()
         mark:SetPoint("LEFT", 16, 0)
         local title = W.Text(head, F.title, C.text)
         title:SetPoint("TOPLEFT", mark, "TOPRIGHT", 11, 1)
-        title:SetText("Banque de guilde")
+        W.Label(title, "Banque de guilde")
         f.sub = W.Text(head, F.small, C.muted)
         f.sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
         local close = W.Button(head, "×", function() f:Hide() end, { w = 34, h = 34, bg = false, font = F.title, color = C.muted })
@@ -1886,14 +1924,14 @@ local function Build()
         prev = nil
         for i = #A.PERIODS, 1, -1 do
             local p = A.PERIODS[i]
-            local c = W.Chip(nav, p.label, function() UI:SetPeriod(p.key) end)
+            local c = W.Chip(nav, p.label, function() UI:SetPeriod(p.key) end, "period")
             if prev then c:SetPoint("RIGHT", prev, "LEFT", -4, 0) else c:SetPoint("RIGHT", -PAD, 0) end
             periodChips[p.key] = c
             prev = c
         end
         local plabel = W.Text(nav, F.tiny, C.faint, "RIGHT")
         plabel:SetPoint("RIGHT", prev, "LEFT", -10, 0)
-        plabel:SetText(W.Upper("Période"))
+        W.Label(plabel, "Période", W.Upper)
         f.periodBox = { plabel }
         for _, c in pairs(periodChips) do f.periodBox[#f.periodBox + 1] = c end
 
@@ -1905,7 +1943,7 @@ local function Build()
         foot.bg = W.Rect(foot, C.bar)
         foot.bg:SetAllPoints()
         f.status = W.Text(foot, F.small, C.muted)
-        f.status:SetPoint("LEFT", 16, 0)
+        f.status:SetPoint("LEFT", 22, 0)
         local hit = CreateFrame("Frame", nil, foot)
         hit:SetPoint("TOPLEFT", foot, "TOPLEFT", 10, 0)
         hit:SetPoint("BOTTOMRIGHT", foot, "BOTTOMRIGHT", -200, 0)
@@ -1951,7 +1989,7 @@ local function SafeBuild()
     frame, exportFrame = nil, nil
     T.Apply("simple")
     navTabs, periodChips = {}, {}
-    GBW.Print("Le thème Doré n'a pas pu s'ouvrir, la fenêtre reprend le thème Simple : " .. tostring(err))
+    GBW.Print(Tf("Le thème Doré n'a pas pu s'ouvrir, la fenêtre reprend le thème Simple : %s", tostring(err)))
     Build()
 end
 
@@ -2020,7 +2058,7 @@ function UI:Find(text, fromEnter)
     local q = W.Fold(text)
     local exact, prefix = nil, {}
     local function consider(key)
-        local short, full = W.Fold(GBW.Short(key)), W.Fold(key)
+        local short, full = W.Fold(Who(key)), W.Fold(key)
         if short == q or full == q then exact = key
         elseif short:sub(1, #q) == q then prefix[key] = true end
     end
@@ -2063,19 +2101,19 @@ function UI:Refresh()
     if gname then
         local total, with = UI:AddonCount(guild)
         if total > 0 then
-            parts[1] = Plural(total, "membre", "membres") .. " : " .. W.Group(with) .. " avec l'addon, "
-                .. W.Group(total - with) .. " sans"
+            parts[1] = string.format(Tr(W.One(total) and "%s membre : %s avec l'addon, %s sans" or "%s membres : %s avec l'addon, %s sans"),
+                W.Group(total), W.Group(with), W.Group(total - with))
         end
-        if not GuildBankWatchDB.settings.sync then parts[#parts + 1] = W.Hex(C.orange) .. "partage coupé|r" end
+        if not GuildBankWatchDB.settings.sync then parts[#parts + 1] = W.Hex(C.orange) .. Tr("partage coupé") .. "|r" end
     end
     if frame.chrome then
-        frame.chrome.guild:SetText(gname or "Pas de guilde")
+        frame.chrome.guild:SetText(gname or Tr("Pas de guilde"))
         frame.sub:SetText(table.concat(parts, "      "))
     elseif gname then
         table.insert(parts, 1, gname)
         frame.sub:SetText(table.concat(parts, "      "))
     else
-        frame.sub:SetText("Pas de guilde")
+        frame.sub:SetText(Tr("Pas de guilde"))
     end
     for k, c in pairs(periodChips) do c:SetActive(k == S.period) end
     local r = guild and A.Get(S.period, function() UI:Refresh() end) or nil
@@ -2089,8 +2127,8 @@ function UI:Refresh()
     end
     if guild then
         local parts = { Plural(GBW:Count(guild), "ligne archivée", "lignes archivées") }
-        parts[2] = guild.lastScan and ("Dernière lecture de la banque " .. W.AgoExact(guild.lastScan, UI.now))
-            or "Banque jamais lue : ouvre-la une fois pour commencer"
+        parts[2] = guild.lastScan and Tf("Dernière lecture de la banque %s", W.AgoExact(guild.lastScan, UI.now))
+            or Tr("Banque jamais lue : ouvre-la une fois pour commencer")
         if r and r.unverified > 0 then
             parts[#parts + 1] = W.Hex(C.orange) .. Plural(r.unverified, "ligne non vérifiée", "lignes non vérifiées") .. "|r"
         end
@@ -2104,6 +2142,8 @@ function UI:Refresh()
     end
     local v = V[S.view]
     if v then v:Refresh(guild, r) end
+    -- l'export ouvert pendant un changement de langue : refait dans la nouvelle
+    if exportFrame and exportFrame:IsShown() and exportFrame.lang ~= ns.Lang() then UI:Export() end
 end
 
 -- un objet vient d'être connu du jeu : on redessine les lignes visibles (nom, couleur, icône)
@@ -2138,3 +2178,240 @@ function UI:ResetPosition()
 end
 
 function UI:SetFilter(text) UI:Find(text) end
+
+-- ---------------------------------------------------------------------------
+-- L'anglais de ce fichier (2.13.0). Les clés de Themes.lua (Période, Entré, Réparations, dépôt(s),
+-- retrait(s), %s fois, Exporter en CSV...) n'y sont pas répétées.
+-- ---------------------------------------------------------------------------
+ns.AddEN({
+    -- les actions (les mêmes clés que GBW.TYPE_LABEL de Core.lua : le même anglais)
+    ["Dépôt"] = "Deposit",
+    ["Retrait"] = "Withdrawal",
+    ["Déplacement"] = "Move",
+    ["Réparation"] = "Repair",
+    ["Achat d'onglet"] = "Tab purchase",
+    ["Dépôt auto"] = "Auto deposit",
+    ["Dépôt d'or"] = "Gold deposit",
+    ["Retrait d'or"] = "Gold withdrawal",
+    ["Réparation d'or"] = "Guild repair",
+    ["Achat d'onglet d'or"] = "Tab purchase",
+    ["Dépôt auto d'or"] = "Gold auto deposit",
+
+    -- les colonnes
+    ["Quand"] = "When",
+    ["Joueur"] = "Player",
+    ["Action"] = "Action",
+    ["Onglet"] = "Tab",
+    ["Qté"] = "Qty",
+    ["Objet"] = "Item",
+    ["Rang"] = "Rank",
+    ["Obj. déposés"] = "Items in",
+    ["Obj. retirés"] = "Items out",
+    ["Or déposé"] = "Gold in",
+    ["Or retiré"] = "Gold out",
+    ["Solde"] = "Balance",
+    ["Risque"] = "Risk",
+    ["Dernier mouvement"] = "Last activity",
+    ["Valeur estimée des objets"] = "Estimated item value",
+    ["Ce que valent les objets déposés ou retirés : au prix de l'hôtel des ventes si Auctionator ou TSM est installé, sinon au prix chez le marchand. Ce n'est pas de l'or sorti de la banque."] =
+        "What the deposited or withdrawn items are worth: at auction house prices if Auctionator or TSM is installed, otherwise at vendor price. This is not gold taken from the bank.",
+    ["L'or vraiment déposé ou retiré à la banque. Les réparations payées par la banque n'y sont pas comptées."] =
+        "Gold actually deposited in or withdrawn from the bank. Repairs paid by the bank are not counted.",
+    ["Valeur estimée"] = "Estimated value",
+    ["Les objets sont comptés au prix de l'hôtel des ventes si Auctionator ou TSM est installé, sinon au prix chez le marchand. L'or compte pour sa valeur."] =
+        "Items count at auction house prices if Auctionator or TSM is installed, otherwise at vendor price. Gold counts at face value.",
+    ["L'or de la banque que ce joueur a utilisé pour réparer son équipement."] = "Guild bank gold this player used to repair their gear.",
+    ["Solde en or"] = "Gold balance",
+    ["L'or déposé, moins l'or retiré, les réparations et les achats d'onglet payés par la banque."] =
+        "Gold deposited, minus gold withdrawn, repairs and tab purchases paid by the bank.",
+
+    -- les états et les choix des officiers
+    ["Liste blanche"] = "Whitelist",
+    ["pill\1Liste blanche"] = "Whitelisted",
+    ["Surveillé"] = "Watched",
+    ["Validé"] = "Approved",
+    ["Gualeux confirmé"] = "Confirmed leech",
+    ["pill\1Gualeux"] = "Leech",
+    ["Gualeux potentiel"] = "Possible leech",
+    ["Potentiel"] = "Possible",
+    ["Rien à signaler"] = "All clear",
+    ["Valider"] = "Approve",
+    ["Surveiller"] = "Watch",
+    ["Valider : vu, c'est normal"] = "Approve: seen, it's fine",
+    ["Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions d'après la validation."] =
+        "Takes them off the leech list. They only come back if they do it again: from now on, only what happens after the approval counts.",
+    ["Surveillance accrue"] = "Close watch",
+    ["Toujours en tête de la liste des gualeux, même sans rien de suspect."] =
+        "Always at the top of the leech list, even with nothing suspicious.",
+    ["Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en gualeux ; son historique reste visible."] =
+        "For a trusted member who withdraws for the guild (raid consumables, crafting). Never flagged as a leech again; their history stays visible.",
+    ["Pour tous les officiers."] = "Applies to all officers.",
+    ["Validé %s. Clic : annuler."] = "Approved %s. Click to undo.",
+    ["Surveillé %s. Clic : annuler."] = "Watched %s. Click to undo.",
+    ["Liste blanche %s. Clic : annuler."] = "Whitelisted %s. Click to undo.",
+    ["par %s"] = "by %s",
+    ["par %s le %s"] = "by %s on %s",
+
+    -- l'historique
+    ["Or"] = "Gold",
+    ["kind\1Tout"] = "All",
+    ["Retraits"] = "Withdrawals",
+    ["Dépôts"] = "Deposits",
+    ["Objet inconnu"] = "Unknown item",
+    ["Objet %s"] = "Item %s",
+    ["%s de %s par %s, le %s"] = "%s of %s by %s on %s",
+    ["%s par %s, le %s"] = "%s by %s on %s",
+    ["Clic : fiche du joueur. Maj + clic : lien dans la discussion."] = "Click to open the profile. Shift-click to link in chat.",
+    ["Clic : fiche du joueur."] = "Click to open the profile.",
+    ["Vue par %s, dans les rangs de confiance : elle compte."] = "Seen by %s, in the trusted ranks: it counts.",
+    ["Non vérifiée : reçue dans l'historique de %s. Elle sera vérifiée dès qu'un officier la verra, et ne compte pas dans les bilans d'ici là."] =
+        "Unverified: received in %s's history. It will be verified as soon as an officer sees it, and doesn't count in the totals until then.",
+    ["Non vérifiée : vue seulement par %s. Elle sera vérifiée dès qu'un officier ou un autre joueur la verra, et ne compte pas dans les bilans d'ici là."] =
+        "Unverified: only seen by %s. It will be verified as soon as an officer or another player sees it, and doesn't count in the totals until then.",
+    ["Vue par deux joueurs : %s et %s."] = "Seen by two players: %s and %s.",
+    ["%s, vers %s"] = "%s, to %s",
+    ["non vérifiée"] = "unverified",
+    ["Onglet : tous"] = "Tab: all",
+    ["Onglet : %s"] = "Tab: %s",
+    ["Tous les onglets"] = "All tabs",
+    ["Recherche..."] = "Searching...",
+    ["ligne"] = "entry",
+    ["lignes"] = "entries",
+    ["Rien d'archivé pour l'instant. Ouvre la banque de guilde : l'addon lit les journaux de tous les onglets tout seul."] =
+        "Nothing archived yet. Open the guild bank: the addon reads every tab's log on its own.",
+    ["Aucune ligne ne correspond à ces filtres sur cette période."] = "No entries match these filters in this period.",
+    ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
+
+    -- les membres
+    ["En liste blanche, %s"] = "Whitelisted %s",
+    ["Surveillé %s"] = "Watched %s",
+    ["Validé %s"] = "Approved %s",
+    ["Validé %s, a recommencé depuis"] = "Approved %s, has done it again since",
+    ["A l'addon"] = "Has the addon",
+    ["Pas d'addon vu (ou pas encore connecté avec)"] = "No addon seen (or not logged in with it yet)",
+    ["Objets déposés"] = "Items deposited",
+    ["Objets retirés"] = "Items withdrawn",
+    ["objet"] = "item",
+    ["objets"] = "items",
+    ["%s, valeur %s"] = "%s, worth %s",
+    ["Dernière action"] = "Last action",
+    ["Réparations payées par la banque"] = "Repairs paid by the bank",
+    ["Clic : ouvrir la fiche."] = "Click to open the profile.",
+    ["Parti le %s"] = "Left %s",
+    ["Calcul en cours..."] = "Calculating...",
+    ["%s membre actif sur la période"] = "%s active member in this period",
+    ["%s membres actifs sur la période"] = "%s active members in this period",
+    ["Entré %s"] = "In %s",
+    ["Sorti %s"] = "Out %s",
+    ["valeurs estimées, clic sur une colonne pour trier"] = "estimated values, click a column to sort",
+    ["Personne n'a déposé ni retiré sur cette période."] = "No one deposited or withdrew in this period.",
+    ["Aucun membre ne correspond à la recherche."] = "No member matches your search.",
+
+    -- les gualeux
+    ["parti le %s"] = "left %s",
+    ["Rien de suspect sur la période."] = "Nothing suspicious in this period.",
+    ["Valeur retirée %s    déposée %s"] = "Value withdrawn %s    deposited %s",
+    ["Ceux qui prennent beaucoup plus qu'ils ne rendent, retirent par rafales, reprennent ce que d'autres viennent de déposer, ou partent après avoir retiré. Ce sont des indices, pas des preuves : ouvre la fiche pour voir le détail avant d'agir."] =
+        "Players who take far more than they give back, withdraw in bursts, take what others just deposited, or leave right after withdrawing. These are clues, not proof: open the profile to see the details before acting.",
+    ["Aucun gualeux sur cette période."] = "No leeches in this period.",
+    ["Personne ne correspond à la recherche."] = "No one matches your search.",
+
+    -- les onglets
+    ["Personne n'y a retiré sur la période."] = "No withdrawals here in this period.",
+    ["Retirent le plus : %s"] = "Top takers: %s",
+    ["Lu %s"] = "Read %s",
+    ["Pas encore lu"] = "Not read yet",
+    ["Réparations %s"] = "Repairs %s",
+    ["Aucun onglet lu pour l'instant. Ouvre la banque de guilde une fois."] = "No tab read yet. Open the guild bank once.",
+
+    -- la fiche
+    ["Retour"] = "Back",
+    ["Retire le plus"] = "Most withdrawn",
+    ["Retiré %s fois sur la période (en nombre d'objets)"] = "%s withdrawn in this period (number of items)",
+    ["Aucune ligne pour ce joueur sur cette période."] = "No entries for this player in this period.",
+    ["N'est plus dans la guilde depuis le %s"] = "Left the guild on %s",
+    ["pas vu dans le roster"] = "not seen in the roster",
+    ["Valeur déposée"] = "Value deposited",
+    ["Valeur retirée"] = "Value withdrawn",
+    ["valeur estimée"] = "estimated value",
+    ["dont réparations %s"] = "incl. %s in repairs",
+    ["dépôts moins retraits"] = "deposits minus withdrawals",
+    ["risque %s / 100"] = "risk %s / 100",
+    ["aucune"] = "none",
+    ["sur la période"] = "in this period",
+    ["En liste blanche, %s : ne sort plus en gualeux, son historique reste visible."] =
+        "Whitelisted %s: never flagged as a leech, their history stays visible.",
+    ["Surveillé %s : toujours en tête de la liste des gualeux."] = "Watched %s: always at the top of the leech list.",
+    ["Validé %s, mais a recommencé depuis :"] = "Approved %s, but has done it again since:",
+    ["Validé %s : revient dans les gualeux en cas de récidive."] = "Approved %s: back on the leech list if they do it again.",
+    ["Aucun dépôt ni retrait sur la période choisie."] = "No deposits or withdrawals in the chosen period.",
+    ["Rien d'inhabituel : ses retraits restent dans la moyenne de la guilde ou sont compensés par ses dépôts."] =
+        "Nothing unusual: their withdrawals stay within the guild average or are offset by their deposits.",
+    ["%s retrait dans un stock partagé (que beaucoup retirent et que peu déposent), compté au quart."] =
+        "%s withdrawal from a shared stock (many take, few refill), counted at a quarter.",
+    ["%s retraits dans un stock partagé (que beaucoup retirent et que peu déposent), comptés au quart."] =
+        "%s withdrawals from a shared stock (many take, few refill), counted at a quarter.",
+
+    -- l'or
+    ["L'or que les joueurs ont mis dans la banque sur la période."] = "Gold players put in the bank in this period.",
+    ["L'or que les joueurs ont sorti de la banque sur la période. Les réparations sont comptées à part."] =
+        "Gold players took out of the bank in this period. Repairs are counted separately.",
+    ["L'or de la banque que les joueurs ont utilisé pour réparer leur équipement."] = "Guild bank gold players used to repair their gear.",
+    ["Solde de la période"] = "Period balance",
+    ["L'or déposé, moins l'or retiré, les réparations et les achats d'onglet payés par la banque. En vert, la banque a gagné de l'or. En rouge, elle en a perdu."] =
+        "Gold deposited, minus gold withdrawn, repairs and tab purchases paid by the bank. Green: the bank gained gold. Red: it lost some.",
+    ["Dans la banque"] = "In the bank",
+    ["L'or que la banque contenait la dernière fois que tu l'as ouverte."] = "Gold in the bank the last time you opened it.",
+    ["Plus gros retrait"] = "Largest withdrawal",
+    ["Voir chaque mouvement d'or"] = "See every gold entry",
+    ["vu %s"] = "seen %s",
+    ["joueur"] = "player",
+    ["joueurs"] = "players",
+    ["aucun dépôt"] = "no deposits",
+    ["aucun retrait"] = "no withdrawals",
+    ["dont onglets %s"] = "incl. %s in tabs",
+    ["entrées moins sorties"] = "in minus out",
+    ["Aucun mouvement d'or sur cette période."] = "No gold activity in this period.",
+    ["%s joueur a des mouvements d'or sur la période"] = "%s player with gold activity in this period",
+    ["%s joueurs ont des mouvements d'or sur la période"] = "%s players with gold activity in this period",
+    ["clic sur une colonne pour trier"] = "click a column to sort",
+    ["Aucun joueur ne correspond à la recherche."] = "No players match your search.",
+
+    -- l'export
+    ["Fermer"] = "Close",
+    ["date,joueur,action,objet,id_objet,quantite,or_po,onglet"] = "date,player,action,item,item_id,quantity,gold,tab",
+    ["Export CSV : %s"] = "CSV export: %s",
+    ["Seules les %s plus récentes sont exportées : réduis la période pour le reste."] =
+        "Only the %s most recent entries are exported: shorten the period for the rest.",
+    ["Le texte est sélectionné : Ctrl+C pour copier, puis colle dans Excel ou Google Sheets."] =
+        "The text is selected: Ctrl+C to copy, then paste into Excel or Google Sheets.",
+
+    -- la fenêtre
+    ["D'où viennent ces lignes"] = "Where these entries come from",
+    ["L'addon lit le journal de chaque onglet quand tu ouvres la banque, puis toutes les 20 secondes tant qu'elle reste ouverte. Les autres joueurs qui ont l'addon lisent aussi la banque quand ils l'ouvrent et envoient ce qu'ils lisent aux officiers connectés ; eux ne voient ni la fenêtre ni aucun message."] =
+        "The addon reads each tab's log when you open the bank, then every 20 seconds while it stays open. Other players with the addon also read the bank when they open it and send what they read to the officers online; they never see the window or any message.",
+    ["Une ligne vue par un seul joueur hors des officiers reste non vérifiée, et ne compte pas dans les bilans, jusqu'à ce qu'un officier ou un autre joueur la voie. Une ligne qu'un officier ne trouve pas dans le journal est démentie."] =
+        "An entry seen by a single player outside the officers stays unverified, and doesn't count in the totals, until an officer or another player sees it. An entry an officer can't find in the log is disproved.",
+    ["Blizzard ne garde que les 25 dernières actions par onglet, et donne l'heure à l'heure près. Plus il y a de joueurs avec l'addon, plus rien ne passe entre deux lectures."] =
+        "Blizzard only keeps the last 25 actions per tab, and gives the time to the nearest hour. The more players run the addon, the less slips through between reads.",
+    ["Historique"] = "History",
+    ["Membres"] = "Members",
+    ["Gualeux"] = "Leeches",
+    ["Coûts"] = "Costs",
+    ["Onglets"] = "Tabs",
+    ["Loterie"] = "Lottery",
+    ["Statistiques"] = "Statistics",
+    ["Banque de guilde"] = "Guild bank",
+    ["Le thème Doré n'a pas pu s'ouvrir, la fenêtre reprend le thème Simple : %s"] =
+        "The Gold theme couldn't load, so the window uses the Simple theme: %s",
+    ["%s membre : %s avec l'addon, %s sans"] = "%s member: %s with the addon, %s without",
+    ["%s membres : %s avec l'addon, %s sans"] = "%s members: %s with the addon, %s without",
+    ["partage coupé"] = "sharing off",
+    ["Pas de guilde"] = "No guild",
+    ["ligne archivée"] = "archived entry",
+    ["lignes archivées"] = "archived entries",
+    ["Dernière lecture de la banque %s"] = "Bank last read %s",
+    ["Banque jamais lue : ouvre-la une fois pour commencer"] = "Bank never read: open it once to get started",
+    ["ligne non vérifiée"] = "unverified entry",
+    ["lignes non vérifiées"] = "unverified entries",
+})

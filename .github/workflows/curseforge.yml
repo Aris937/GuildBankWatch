@@ -1,0 +1,21 @@
+name: CurseForge
+
+# Sends addon/GuildBankWatch to CurseForge when a version tag (v2.13.0) is pushed, or by hand from the
+# Actions tab. The script is .github/curseforge/upload.py; the token is the repository secret CF_API_KEY.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Upload to CurseForge
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: python3 .github/curseforge/upload.py

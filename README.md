@@ -4,13 +4,15 @@ Un addon pour WoW Forever, et le lanceur qui l'installe et le met à jour.
 
 Ce dépôt montre tout le code, pour que chacun puisse vérifier ce que l'addon et le lanceur font sur son PC.
 
-Versions en ligne : addon 2.12.0, lanceur 1.1.0.
+Versions en ligne : addon 2.13.0, lanceur 1.1.0.
 
 ## L'addon
 
 Il archive le journal de la banque de guilde : qui dépose, qui retire, quoi, combien et quand. Ce que ton addon lit quand tu ouvres la banque est envoyé aux officiers de la guilde, par les messages d'addon du jeu.
 
 C'est du Lua, lisible dans `addon/GuildBankWatch`. Il n'utilise que ce que Blizzard permet aux addons. Ce dossier est exactement celui que le lanceur pose dans `Interface\AddOns`.
+
+Il est aussi sur CurseForge : chaque version y est envoyée depuis ce dépôt (`.github/workflows/curseforge.yml`), avec ce même dossier, rien d'autre.
 
 ## Ce que le lanceur fait sur ton PC, et rien d'autre
 
@@ -61,6 +63,7 @@ Tu peux aussi déposer l'exe sur virustotal.com pour le faire analyser.
 | `launcher/src/Publisher` | L'outil de l'auteur pour publier une version |
 | `launcher/worker` | Le serveur des mises à jour (Cloudflare Worker) |
 | `launcher/tests` | Les tests : un faux serveur et un faux dossier de jeu |
+| `.github/workflows/curseforge.yml`, `.github/curseforge` | L'envoi de l'addon sur CurseForge à chaque nouvelle version, et ses notes |
 
 ## Compiler soi-même
 

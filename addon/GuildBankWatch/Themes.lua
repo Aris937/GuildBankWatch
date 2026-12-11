@@ -26,6 +26,8 @@ T.hex = hex
 
 -- les couleurs du thème Simple, gardées telles qu'au chargement
 local SIMPLE = {}
+local Tr = ns.Tr
+local segments, tabs = {}, {}     -- (relus au changement de langue, plus bas)
 for k, v in pairs(C) do SIMPLE[k] = { v[1], v[2], v[3], v[4] } end
 
 -- celles du thème Doré (d'après la maquette validée le 2026-11-17)
@@ -361,11 +363,14 @@ function T.PillColors(p, key)
     else
         local bg, fg = SimplePill(key)
         W.Paint(p.bg, bg); W.Color(p.text, fg)
+        if p.edge then p.edge:SetColor(key == "ign" and C.btnEdge or { fg[1], fg[2], fg[3], 0.45 }) end
     end
 end
 
 -- Un groupe de boutons collés (la période, le type de ligne) : le bouton choisi est doré.
--- items : { { clé, texte } } ; group.buttons[clé]:SetActive(on)
+-- items : { { clé, texte, ctx = contexte } } ; le texte est une clé de traduction (ns.Tr, avec son
+-- contexte) : au changement de langue, chaque bouton reprend son texte et sa largeur (Relabel).
+-- group.buttons[clé]:SetActive(on)
 local SEG_TEXT, SEG_ON, SEG_HOT = hex("c9c9ce"), hex("282310"), hex("1b1b1d")
 function T.Segment(parent, items, onPick)
     local g = CreateFrame("Frame", nil, parent)
@@ -374,8 +379,7 @@ function T.Segment(parent, items, onPick)
     g.bg:SetAllPoints()
     g.edge = W.Border(g, hex("34343a"))
     T.Ring(g, T.BLACK, 1)
-    g.buttons = {}
-    local x = 0
+    g.buttons, g.order = {}, {}
     for _, it in ipairs(items) do
         local key = it[1]
         local b = CreateFrame("Button", nil, g)
@@ -387,11 +391,7 @@ function T.Segment(parent, items, onPick)
         b.edge:SetColor({ 0, 0, 0, 0 })
         b.label = W.Text(b, F.small, SEG_TEXT, "CENTER")
         b.label:SetPoint("CENTER", 0, 0)
-        b.label:SetText(it[2])
-        local w = math.floor((b.label:GetStringWidth() or 30) + 22)
-        b:SetWidth(w)
-        b:SetPoint("LEFT", g, "LEFT", x, 0)
-        x = x + w
+        b.key, b.ctx = it[2], it.ctx
         function b:SetActive(on)
             self.active = on
             W.Paint(self.bg, on and SEG_ON or SEG_HOT)
@@ -407,8 +407,23 @@ function T.Segment(parent, items, onPick)
         end)
         b:SetScript("OnClick", function() onPick(key) end)
         g.buttons[key] = b
+        g.order[#g.order + 1] = b
     end
-    g:SetWidth(math.max(1, x))
+    -- les textes dans la langue choisie, chaque bouton à sa largeur, collés les uns aux autres
+    function g:Relabel()
+        local x = 0
+        for _, b in ipairs(self.order) do
+            b.label:SetText(Tr(b.key, b.ctx))
+            local w = math.floor((b.label:GetStringWidth() or 30) + 22)
+            b:SetWidth(w)
+            b:ClearAllPoints()
+            b:SetPoint("LEFT", self, "LEFT", x, 0)
+            x = x + w
+        end
+        self:SetWidth(math.max(1, x))
+    end
+    g:Relabel()
+    segments[#segments + 1] = g
     return g
 end
 
@@ -463,11 +478,11 @@ function T.Tab(parent, label, onClick, red)
         W.Color(self.label, on and self.ink.on or self.ink.off)
         self:SetLabel(self.text, self.count)
     end
-    -- le texte, et le compte dans sa pastille rouge (rien à zéro) ; centrés sur la hauteur entière
-    -- de l'onglet, cadre compris
+    -- le texte (une clé de traduction, ns.Tr), et le compte dans sa pastille rouge (rien à zéro) ;
+    -- centrés sur la hauteur entière de l'onglet, cadre compris
     function b:SetLabel(text, count)
         self.text, self.count = text, count
-        self.label:SetText(text)
+        self.label:SetText(Tr(text))
         local pad = self.active and 18 or 16
         local w = (self.label:GetStringWidth() or 60) + 2 * pad
         self.label:ClearAllPoints()
@@ -484,6 +499,7 @@ function T.Tab(parent, label, onClick, red)
     end
     b:SetActive(false)
     b:SetLabel(label)
+    tabs[#tabs + 1] = b
     return b
 end
 
@@ -507,15 +523,13 @@ function T.WatchPill(parent, onClick)
     b:SetScript("OnClick", function() onClick() end)
     function b:SetCount(n)
         if not n or n <= 0 then self:Hide(); return end
-        self.label:SetText(W.Group(n) .. (n > 1 and " gualeux détectés" or " gualeux détecté"))
+        self.label:SetText(W.Plural(n, "gualeux détecté", "gualeux détectés"))
         self:SetWidth(math.floor((self.label:GetStringWidth() or 120) + 38))
         self:Show()
     end
     return b
 end
 
--- un nombre et son nom au singulier ou au pluriel
-local function Count(n, one, many) return W.Group(n) .. " " .. ((n > 1) and many or one) end
 
 -- ---------------------------------------------------------------------------
 -- La vue Onglets : une carte par onglet de la banque, et l'or
@@ -580,10 +594,14 @@ function T.FillTabCard(c, title, s, read, takers, repairN)
     end
     local inN, outN = s and s.inN or 0, s and s.outN or 0
     local rows = {
-        { "Entré", W.Money(inV, true), Count(inN, "dépôt", "dépôts") },
-        { "Sorti", W.Money(outV, true), Count(outN, "retrait", "retraits") },
+        { Tr("Entré"), W.Money(inV, true), W.Plural(inN, "dépôt", "dépôts") },
+        { Tr("Sorti"), W.Money(outV, true), W.Plural(outN, "retrait", "retraits") },
     }
-    if repairN and s and s.repair > 0 then rows[3] = { "Réparations", W.Money(s.repair, true), W.Group(repairN) .. " fois" } end
+    -- (« 1 fois » : en anglais « once »)
+    if repairN and s and s.repair > 0 then
+        rows[3] = { Tr("Réparations"), W.Money(s.repair, true),
+            string.format(Tr("%s fois", W.One(repairN) and "one" or nil), W.Group(repairN)) }
+    end
     for i, st in ipairs(c.stats) do
         local r = rows[i]
         for j, part in ipairs({ st.label, st.value, st.sub }) do
@@ -696,7 +714,7 @@ function T.Chrome(f, ctx)
     local seg = T.Segment(head, ctx.periods, ctx.setPeriod)
     for k, b in pairs(seg.buttons) do out.periods[k] = b end
     local plabel = W.Text(head, F.small, C.muted, "RIGHT")
-    plabel:SetText("Période")
+    W.Label(plabel, "Période")
     out.periodBox = { seg, plabel }          -- (cachés sur l'onglet Loterie, qui a sa propre période)
     out.guild = W.Text(head, F.name, T.GOLD)
     out.guild:SetPoint("TOPLEFT", 56, -10)
@@ -767,5 +785,31 @@ function T.Chrome(f, ctx)
     out.content = content
     return out
 end
+
+
+-- au changement de langue : les groupes de boutons reprennent leurs textes et leurs largeurs, les
+-- onglets du bas leur texte (leur compte gardé). La fenêtre se refait ensuite (ns.SetLang).
+ns.OnLang(function()
+    for _, g in ipairs(segments) do g:Relabel() end
+    for _, b in ipairs(tabs) do b:SetLabel(b.text, b.count) end
+end)
+
+ns.AddEN({
+    ["Période"] = "Period",
+    ["Entré"] = "In",
+    ["Sorti"] = "Out",
+    ["Réparations"] = "Repairs",
+    ["dépôt"] = "deposit",
+    ["dépôts"] = "deposits",
+    ["retrait"] = "withdrawal",
+    ["retraits"] = "withdrawals",
+    ["%s fois"] = "%s times",
+    ["one\1%s fois"] = "once",
+    ["gualeux détecté"] = "leech detected",
+    ["gualeux détectés"] = "leeches detected",
+    ["Exporter en CSV"] = "Export to CSV",
+    ["Les lignes affichées, pour un tableur."] = "The entries on screen, for a spreadsheet.",
+    ["Rechercher un joueur ou un objet"] = "Search players or items",
+})
 
 T.Apply(ns.ThemeChoice)

@@ -16,6 +16,7 @@
 local ADDON, ns = ...
 local GBW, W, T, UI = ns.GBW, ns.W, ns.T, ns.UI
 local C, F = W.C, W.F
+local Tr, Tf = ns.Tr, ns.Tf
 local Co = { measure = nil, sort = nil, desc = true }
 ns.Co = Co
 UI.V.costs = Co
@@ -31,17 +32,27 @@ local DAYS = { "dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam." }
 local MONTHS = { "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc." }
 local MONTHS_LONG = { "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
     "novembre", "décembre" }
+-- en anglais (2.13.0), les jours et les mois dits à l'anglaise, comme W.Date
+local DAYS_EN = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+local MONTHS_EN = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+local MONTHS_LONG_EN = { "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December" }
 local GAP_COLOR = { 0.88, 0.58, 0.24, 1 }
 
--- les quatre mesures : leur carte, leur colonne, leur courbe
+-- les quatre mesures : leur carte, leur colonne, leur courbe (des clés : traduites au moment de les montrer ;
+-- since : la phrase d'une période sans rien depuis le début de l'archive, sa date en %s)
 Co.MEASURES = {
-    { key = "rep", title = "Réparations", since = "Aucune réparation", none = "Aucune réparation sur cette période.",
+    { key = "rep", title = "Réparations", since = "Aucune réparation depuis le %s, début de l'archive.",
+        none = "Aucune réparation sur cette période.",
         help = "L'or de la banque que les joueurs ont utilisé pour réparer leur équipement." },
-    { key = "gold", title = "Or retiré", since = "Aucun retrait", none = "Aucun retrait sur cette période.",
+    { key = "gold", title = "Or retiré", since = "Aucun retrait depuis le %s, début de l'archive.",
+        none = "Aucun retrait sur cette période.",
         help = "L'or que les joueurs ont sorti de la banque. Les réparations sont comptées à part." },
-    { key = "obj", title = "Objets pris", since = "Aucun objet pris", none = "Aucun objet pris sur cette période.",
+    { key = "obj", title = "Objets pris", since = "Aucun objet pris depuis le %s, début de l'archive.",
+        none = "Aucun objet pris sur cette période.",
         help = "La valeur des objets retirés de la banque, estimée : le prix de l'hôtel des ventes avec Auctionator ou TSM, sinon le prix du marchand." },
-    { key = "total", title = "Coût total", since = "Aucun coût", none = "Aucun coût sur cette période.",
+    { key = "total", title = "Coût total", since = "Aucun coût depuis le %s, début de l'archive.",
+        none = "Aucun coût sur cette période.",
         help = "Les réparations, l'or retiré et les objets pris, additionnés." },
 }
 local KIND = { rep = 1, gold = 2, obj = 3 }
@@ -70,22 +81,48 @@ end
 -- ce qui compte des objets est estimé : « ≈ » devant
 function Co.About(est) return est and "≈ " or "" end
 
-local function Plural(n, one, many) return W.Group(n) .. " " .. ((n > 1) and many or one) end
 local function Coin(c) return UI.V.gold.Coin(c) end
 local function Ease(x) x = 1 - x; return 1 - x * x * x end
 local function Clamp(x) if x < 0 then return 0 elseif x > 1 then return 1 end return x end
+local function EN() return ns.Lang() == "en" end
+-- « 3 fois » (en anglais « 3 times », « once ») : la même clé que les cartes des onglets (Themes.lua)
+local function Times(n) return string.format(Tr("%s fois", W.One(n) and "one" or nil), W.Group(n)) end
 
+-- « 12,5 % » ; en anglais « 12.5% »
 function Co.Pct(v)
-    if v <= 0 then return "0 %" end
-    if v >= 99.95 then return "100 %" end
-    if v < 0.05 then return "0,1 %" end
-    return (string.format("%.1f", v):gsub("%.", ",")) .. " %"
+    local s
+    if v <= 0 then s = "0"
+    elseif v >= 99.95 then s = "100"
+    elseif v < 0.05 then s = "0.1"
+    else s = string.format("%.1f", v) end
+    if EN() then return s .. "%" end
+    return (s:gsub("%.", ",")) .. " %"
 end
 
 -- ---------------------------------------------------------------------------
 -- Le temps de la courbe, en heure locale (comme l'horloge du joueur)
 -- ---------------------------------------------------------------------------
-local function DM(t) local d = date("*t", t); return d.day .. "/" .. d.month end
+-- « 8/12 » ; en anglais « Dec 8 »
+local function DM(t)
+    if EN() then return W.Date("%d/%m", t) end
+    local d = date("*t", t)
+    return d.day .. "/" .. d.month
+end
+-- le nom court d'un jour de la semaine (« lun. », « Mon »), d'un mois (« déc. », « Dec ») ou long (« décembre »)
+local function DayName(wday) return (EN() and DAYS_EN or DAYS)[wday] end
+local function MonthName(m, long)
+    if long then return (EN() and MONTHS_LONG_EN or MONTHS_LONG)[m] end
+    return (EN() and MONTHS_EN or MONTHS)[m]
+end
+-- une heure pleine : « 14 h » ; en anglais « 2 PM », ou « 14:00 » si l'horloge du jeu est sur 24 h
+local function Hour(h)
+    if not EN() then return h .. " h" end
+    if GetCVarBool and GetCVarBool("timeMgrUseMilitaryTime") then return string.format("%02d:00", h) end
+    local x = h % 12
+    return (x == 0 and 12 or x) .. (h < 12 and " AM" or " PM")
+end
+-- « lun. 8/12 » ; en anglais « Mon Dec 8 »
+local function WeekDay(t) return DayName(date("*t", t).wday) .. " " .. DM(t) end
 
 -- le début de l'heure, du jour, de la semaine (du lundi) ou du mois qui contient t
 function Co.Floor(t, unit)
@@ -105,7 +142,10 @@ function Co.Next(t, unit)
 end
 
 Co.UNIT_SECS = { hour = HOUR, day = DAY, week = 7 * DAY, month = 30.44 * DAY }
-Co.UNIT_NAME = { hour = "heure", day = "jour", week = "semaine", month = "mois" }
+-- le titre de la courbe (« Réparations par jour », la mesure en %s) et la moyenne de la ligne du dessus
+Co.UNIT_TITLE = { hour = "%s par heure", day = "%s par jour", week = "%s par semaine", month = "%s par mois" }
+Co.UNIT_AVG = { hour = "par heure en moyenne", day = "par jour en moyenne", week = "par semaine en moyenne",
+    month = "par mois en moyenne" }
 
 -- l'unité de la courbe : par heure sur 24 h, par jour sur 7 et 30 jours ; sur tout l'historique,
 -- selon ce qu'il couvre (49 heures, 46 jours, 31 semaines au plus, puis des mois)
@@ -123,30 +163,30 @@ end
 function Co.Label(b, unit, from)
     local d = date("*t", b.s)
     if unit == "hour" then
-        if b.part == "now" then return d.hour .. " h, en cours" end
-        return DAYS[d.wday] .. " " .. d.hour .. " h"
+        if b.part == "now" then return Tf("%s, en cours", Hour(d.hour)) end
+        return DayName(d.wday) .. " " .. Hour(d.hour)
     elseif unit == "day" then
-        if b.part == "now" then return "aujourd'hui" end
-        local s = DAYS[d.wday] .. " " .. d.day .. "/" .. d.month
-        if b.part == "cut" then s = s .. " depuis " .. date("*t", from).hour .. " h" end
+        if b.part == "now" then return Tr("aujourd'hui") end
+        local s = WeekDay(b.s)
+        if b.part == "cut" then s = Tf("%s depuis %s", s, Hour(date("*t", from).hour)) end
         return s
     elseif unit == "week" then
-        if b.part == "now" then return "cette semaine" end
-        if b.part == "cut" then return "du " .. DM(from) .. " au " .. DM(b.e - 1) end
-        return "semaine du " .. DM(b.s)
+        if b.part == "now" then return Tr("cette semaine") end
+        if b.part == "cut" then return Tf("du %s au %s", DM(from), DM(b.e - 1)) end
+        return Tf("semaine du %s", DM(b.s))
     end
-    if b.part == "now" then return "ce mois-ci" end
-    if b.part == "cut" then return "depuis le " .. DM(from) end
-    return MONTHS_LONG[d.month] .. " " .. d.year
+    if b.part == "now" then return Tr("ce mois-ci") end
+    if b.part == "cut" then return Tf("depuis le %s", DM(from)) end
+    return MonthName(d.month, true) .. " " .. d.year
 end
 
 -- le nom d'une case dans le repère du bas (« Jour le plus cher »)
 function Co.Short(b, unit)
     local d = date("*t", b.s)
-    if unit == "hour" then return DAYS[d.wday] .. " " .. d.hour .. " h" end
-    if unit == "day" then return b.part == "now" and "aujourd'hui" or (DAYS[d.wday] .. " " .. d.day .. "/" .. d.month) end
-    if unit == "week" then return b.part == "now" and "cette semaine" or ("du " .. DM(b.s)) end
-    return b.part == "now" and "ce mois-ci" or (MONTHS[d.month] .. " " .. d.year)
+    if unit == "hour" then return DayName(d.wday) .. " " .. Hour(d.hour) end
+    if unit == "day" then return b.part == "now" and Tr("aujourd'hui") or WeekDay(b.s) end
+    if unit == "week" then return b.part == "now" and Tr("cette semaine") or Tf("du %s", DM(b.s)) end
+    return b.part == "now" and Tr("ce mois-ci") or (MonthName(d.month) .. " " .. d.year)
 end
 
 -- la première ligne de chaque journal dans l'archive (avant, rien n'est connu) : celui de l'or, ceux
@@ -361,11 +401,11 @@ function Co.Card(parent, i)
     hit:SetScript("OnEnter", function()
         if T.dore then c.edge:SetColor(T.FRAME_GOLD) else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
         W.Tip(hit, function(tt)
-            tt:SetText(m.title, 1, 1, 1)
+            tt:SetText(Tr(m.title), 1, 1, 1)
             if c.exact then tt:AddLine(c.exact, 1, 1, 1) end
-            tt:AddLine(m.help, 0.80, 0.82, 0.86, true)
+            tt:AddLine(Tr(m.help), 0.80, 0.82, 0.86, true)
             tt:AddLine(" ")
-            tt:AddLine("Clic : voir sa courbe et trier le tableau par ce montant.", 0.55, 0.58, 0.64, true)
+            tt:AddLine(Tr("Clic : voir sa courbe et trier le tableau par ce montant."), 0.55, 0.58, 0.64, true)
         end, "ANCHOR_BOTTOM")
     end)
     hit:SetScript("OnLeave", function()
@@ -385,7 +425,7 @@ function Co:PaintCard(c)
         W.Color(c.label, on and T.GOLD or T.GOLD_DIM)
     else
         W.Paint(c.bg, C.panel)
-        if on then for k = 1, 4 do c.edge[k]:Show() end else for k = 1, 4 do c.edge[k]:Hide() end end
+        c.edge:SetColor(on and { C.accent[1], C.accent[2], C.accent[3], 0.5 } or C.cardEdge)
         W.Color(c.label, on and C.accent or C.faint)
     end
 end
@@ -425,26 +465,28 @@ function Co.Enter(row)
     W.Tip(row, function(tt)
         local c = UI.ClassColor(m.class)
         tt:SetText(m.name, c[1], c[2], c[3])
-        if m.left then tt:AddLine("Parti le " .. date("%d/%m", m.left), C.red[1], C.red[2], C.red[3])
+        if m.left then tt:AddLine(Tf("Parti le %s", W.Date("%d/%m", m.left)), C.red[1], C.red[2], C.red[3])
         elseif m.rank then tt:AddLine(m.rank, 0.6, 0.62, 0.68) end
         tt:AddLine(" ")
-        local function line(label, value) tt:AddDoubleLine(label, value, 0.8, 0.82, 0.86, 1, 1, 1) end
+        local function line(label, value) tt:AddDoubleLine(Tr(label), value, 0.8, 0.82, 0.86, 1, 1, 1) end
         if x.rep > 0 then
-            line("Réparations", W.Money(x.rep) .. "  (" .. W.Group(m.repairN) .. " fois)")
+            line("Réparations", W.Money(x.rep) .. "  (" .. Times(m.repairN) .. ")")
             if m.repairN > 1 then line("Plus grosse réparation", W.Money(m.repairMax)) end
             if m.repairLast > 0 then line("Dernière réparation", W.Ago(m.repairLast, UI.now)) end
         end
-        if x.gold > 0 then line("Or retiré", W.Money(x.gold) .. "  (" .. Plural(m.goldOutN, "retrait", "retraits") .. ")") end
-        if x.obj > 0 then line("Objets pris", "≈ " .. Coin(x.obj) .. "  (" .. Plural(m.outItems, "objet", "objets") .. ")")
-        elseif x.unknown then line("Objets pris", "valeur pas encore connue  (" .. Plural(m.outItems, "objet", "objets") .. ")") end
-        local share = Co.Pct(Co.all > 0 and x.total / Co.all * 100 or 0) .. " du total"
+        if x.gold > 0 then line("Or retiré", W.Money(x.gold) .. "  (" .. W.Plural(m.goldOutN, "retrait", "retraits") .. ")") end
+        if x.obj > 0 then line("Objets pris", "≈ " .. Coin(x.obj) .. "  (" .. W.Plural(m.outItems, "objet", "objets") .. ")")
+        elseif x.unknown then
+            line("Objets pris", Tr("valeur pas encore connue") .. "  (" .. W.Plural(m.outItems, "objet", "objets") .. ")")
+        end
+        local share = Tf("%s du total", Co.Pct(Co.all > 0 and x.total / Co.all * 100 or 0))
         line("Coût total", (x.obj > 0 and ("≈ " .. Coin(x.total)) or W.Money(x.total)) .. "  (" .. share .. ")")
         local given = m.inGold + m.inObj
-        if given <= 0 then line("Donné à la banque", "rien")
+        if given <= 0 then line("Donné à la banque", Tr("rien"))
         elseif m.inObj > 0 then line("Donné à la banque", "≈ " .. Coin(given))
         else line("Donné à la banque", W.Money(given)) end
         tt:AddLine(" ")
-        tt:AddLine("Clic : ouvrir la fiche.", 0.55, 0.58, 0.64)
+        tt:AddLine(Tr("Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
     end, "ANCHOR_CURSOR")
 end
 
@@ -479,7 +521,7 @@ function Co:Build(parent)
     self.summary:SetPoint("LEFT", root, "TOPLEFT", T.dore and (T.TOOL_X + 6) or PAD, line)
     self.hint = W.Text(root, F.small, C.faint)
     self.hint:SetPoint("LEFT", self.summary, "RIGHT", 12, 0)
-    self.hint:SetText("clic sur une carte pour changer la courbe et le tri")
+    W.Label(self.hint, "clic sur une carte pour changer la courbe et le tri")
 
     -- le tableau
     local top = T.dore and -(T.TOOLS_H + cardH + 8) or (line - 17)
@@ -525,6 +567,7 @@ function Co:Build(parent)
         panel = CreateFrame("Frame", nil, root)
         panel.bg = W.Rect(panel, C.panel)
         panel.bg:SetAllPoints()
+        panel.edge = W.Border(panel, C.cardEdge)
         panel:SetPoint("TOPRIGHT", -PAD, top)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 8)
     end
@@ -537,7 +580,7 @@ function Co:Build(parent)
     self.legend:SetPoint("TOPRIGHT", -12, -10)
     self.legend.text = W.Text(self.legend, F.tiny, C.muted, "RIGHT")
     self.legend.text:SetPoint("RIGHT", 0, 0)
-    self.legend.text:SetText("trou possible")
+    W.Label(self.legend.text, "trou possible")
     self.legend.dot = T.Disc(self.legend, 5, GAP_COLOR, "OVERLAY")
     self.legend.dot:SetPoint("RIGHT", self.legend.text, "LEFT", -5, 0)
     self.legend:EnableMouse(true)
@@ -597,7 +640,7 @@ function Co:Build(parent)
     self.unread.bg:SetAllPoints()
     self.unread.text = W.Text(self.unread, F.tiny, C.faint, "CENTER")
     self.unread.text:SetPoint("CENTER", 0, 0)
-    self.unread.text:SetText("pas d'archive")
+    W.Label(self.unread.text, "pas d'archive")
     self.unread:Hide()
     self.bars = {}
     -- rien à dessiner : un message au milieu du panneau
@@ -613,7 +656,7 @@ function Co:Build(parent)
         Co.grow = not back
         Co.key = nil
         if back then for i, c in ipairs(Co.cards) do Co:PlaceCard(c, i) end end
-        Co.hb = nil
+        Co.hb, Co.relang = nil, nil
         if back and Co.curve then Co:PlaceBars(); Co:PaintBars(); Co:WriteRead() end
         Co:Animate()
     end)
@@ -799,21 +842,21 @@ function Co:WriteRead()
     local b = self.hb and cv.list[self.hb]
     local s
     if b and b.unread then
-        s = mute .. Co.Label(b, cv.unit, cv.from) .. " : pas d'archive|r"
+        s = mute .. Tf("%s : pas d'archive", Co.Label(b, cv.unit, cv.from)) .. "|r"
     elseif b then
-        s = mute .. Co.Label(b, cv.unit, cv.from) .. " :|r "
+        s = mute .. Tf("%s :", Co.Label(b, cv.unit, cv.from)) .. "|r "
         if b.v > 0 then
             s = s .. text .. Co.About(b.est) .. Coin(b.v) .. "|r"
             if cv.count then s = s .. mute .. ", " .. cv.count(b.n) .. "|r" end
         elseif b.n > 0 and cv.count then
-            s = s .. mute .. cv.count(b.n) .. ", valeur pas encore connue|r"
+            s = s .. mute .. cv.count(b.n) .. ", " .. Tr("valeur pas encore connue") .. "|r"
         else
-            s = s .. mute .. "rien|r"
+            s = s .. mute .. Tr("rien") .. "|r"
         end
     else
         local units = math.max(1, (cv.now - cv.from) / Co.UNIT_SECS[cv.unit])
         if cv.sum > 0 then
-            s = text .. Co.About(cv.est) .. Coin(cv.sum / units) .. "|r" .. mute .. " par " .. Co.UNIT_NAME[cv.unit] .. " en moyenne|r"
+            s = text .. Co.About(cv.est) .. Coin(cv.sum / units) .. "|r" .. mute .. " " .. Tr(Co.UNIT_AVG[cv.unit]) .. "|r"
         else
             s = ""
         end
@@ -872,11 +915,12 @@ local function Ticks(cv)
         else show = (n - i) % every == 0 end
         if show then
             idx[#idx + 1] = i
-            if unit == "hour" then text[i] = d.hour .. " h"
-            elseif unit == "day" then text[i] = (n <= 8) and DAYS[d.wday] or (d.day .. "/" .. d.month)
-            elseif unit == "week" then text[i] = d.day .. "/" .. d.month
-            elseif n > 12 then text[i] = MONTHS[d.month] .. " " .. string.format("%02d", d.year % 100)
-            else text[i] = MONTHS[d.month] end
+            if unit == "hour" then text[i] = Hour(d.hour)
+            elseif unit == "day" then text[i] = (n <= 8) and DayName(d.wday) or DM(b.s)
+            elseif unit == "week" then text[i] = DM(b.s)
+            -- (« déc. 26 » ; en anglais « Dec '26 »)
+            elseif n > 12 then text[i] = MonthName(d.month) .. (EN() and " '" or " ") .. string.format("%02d", d.year % 100)
+            else text[i] = MonthName(d.month) end
         end
     end
     cv.ticks, cv.tickText = idx, text
@@ -885,11 +929,11 @@ end
 function Co:Refresh(guild, r)
     if not guild or not r then
         for _, c in ipairs(self.cards) do c:Hide() end
-        self.summary:SetText(guild and "Calcul en cours..." or "")
+        self.summary:SetText(guild and Tr("Calcul en cours...") or "")
         self.hintWanted = false
         self:FitHint()
         self.list:SetData({})
-        self.empty:SetText(guild and "" or "Tu n'es pas dans une guilde.")
+        self.empty:SetText(guild and "" or Tr("Tu n'es pas dans une guilde."))
         self.empty:Show()
         self.curve, self.curveKey = nil, nil
         self:ShowCurve(false)
@@ -937,17 +981,19 @@ function Co:Refresh(guild, r)
 
     -- les cartes
     local subs = {
-        rep = (g.repairN or 0) > 0 and (W.Group(g.repairN) .. " fois, " .. Plural(sums.repN, "joueur", "joueurs")) or "aucune réparation",
-        gold = (g.outN or 0) > 0 and (Plural(g.outN, "retrait", "retraits") .. ", " .. Plural(sums.goldN, "joueur", "joueurs")) or "aucun retrait",
-        obj = sums.objN > 0 and (Plural(sums.objN, "objet", "objets") .. ((sums.obj > 0) and ", valeur estimée" or ", valeur pas encore connue"))
-            or "aucun objet pris",
-        total = #people > 0 and Plural(#people, "joueur", "joueurs") or "aucun coût",
+        rep = (g.repairN or 0) > 0 and (Times(g.repairN) .. ", " .. W.Plural(sums.repN, "joueur", "joueurs")) or Tr("aucune réparation"),
+        gold = (g.outN or 0) > 0 and (W.Plural(g.outN, "retrait", "retraits") .. ", " .. W.Plural(sums.goldN, "joueur", "joueurs"))
+            or Tr("aucun retrait"),
+        obj = sums.objN > 0 and (W.Plural(sums.objN, "objet", "objets") .. ", "
+            .. Tr((sums.obj > 0) and "valeur estimée" or "valeur pas encore connue")) or Tr("aucun objet pris"),
+        total = #people > 0 and W.Plural(#people, "joueur", "joueurs") or Tr("aucun coût"),
     }
     for i, mdef in ipairs(Co.MEASURES) do
         local c = self.cards[i]
         c:Show()
         local v = sums[mdef.key]
-        c.label:SetText(T.dore and mdef.title or W.Upper(mdef.title))
+        local title = Tr(mdef.title)
+        c.label:SetText(T.dore and title or W.Upper(title))
         c.value:SetText(v > 0 and Coin(v) or "0")
         W.Color(c.value, v > 0 and (T.dore and T.WHITE or C.text) or C.faint)
         c.sub:SetText(subs[mdef.key])
@@ -963,11 +1009,13 @@ function Co:Refresh(guild, r)
     if #people == 0 then
         self.summary:SetText("")
     elseif q ~= "" then
-        self.summary:SetText(Plural(#rows, "joueur", "joueurs") .. " sur " .. W.Group(#people))
+        -- (« 3 joueurs sur 12 » ; en anglais « 3 of 12 players » : le mot s'accorde avec le total)
+        local one = W.One(EN() and #people or #rows)
+        self.summary:SetText(Tf(one and "%s joueur sur %s" or "%s joueurs sur %s", W.Group(#rows), W.Group(#people)))
     elseif #people == 1 then
-        self.summary:SetText("Le seul joueur qui a coûté à la guilde")
+        self.summary:SetText(Tr("Le seul joueur qui a coûté à la guilde"))
     else
-        self.summary:SetText("Les " .. W.Group(#people) .. " joueurs qui ont coûté à la guilde")
+        self.summary:SetText(Tf("Les %s joueurs qui ont coûté à la guilde", W.Group(#people)))
     end
     self.hintWanted = #people > 0 and q == ""
     self:FitHint()
@@ -977,7 +1025,7 @@ function Co:Refresh(guild, r)
     local desc = self.desc
     table.sort(rows, function(a, b)
         if field == "name" then
-            local x, y = a.m.name:lower(), b.m.name:lower()
+            local x, y = GBW.WhoLabel(a.m.name):lower(), GBW.WhoLabel(b.m.name):lower()
             if x ~= y then if desc then return x > y end return x < y end
         else
             local x, y = a[field], b[field]
@@ -991,7 +1039,7 @@ function Co:Refresh(guild, r)
     self.list:SetData(rows, view == self.listView)
     self.listView = view
     if #rows == 0 then
-        self.empty:SetText((#people > 0) and "Aucun joueur ne correspond à la recherche." or "Aucun coût sur cette période.")
+        self.empty:SetText(Tr((#people > 0) and "Aucun joueur ne correspond à la recherche." or "Aucun coût sur cette période."))
         self.empty:Show()
     else
         self.empty:Hide()
@@ -1019,15 +1067,15 @@ function Co:Curve(r, measure, period, now, starts, everRepaired)
     local cv = Co.Buckets(r, measure, period, now, starts)
     cv.now = now
     local unit = cv.unit
-    local title = mdef.title .. " par " .. Co.UNIT_NAME[unit]
+    local title = Tf(Co.UNIT_TITLE[unit], Tr(mdef.title))
     self.title:SetText(T.dore and title or W.Upper(title))
     local peak = 0
     for _, b in ipairs(cv.list) do if b.v > peak then peak = b.v end end
     cv.top = peak > 0 and Co.Nice(peak) or 0
     local counts = {
-        rep = function(n) return W.Group(n) .. " fois" end,
-        gold = function(n) return Plural(n, "retrait", "retraits") end,
-        obj = function(n) return Plural(n, "objet", "objets") end,
+        rep = Times,
+        gold = function(n) return W.Plural(n, "retrait", "retraits") end,
+        obj = function(n) return W.Plural(n, "objet", "objets") end,
     }
     cv.count = counts[measure]
     cv.firstRead = nil
@@ -1036,21 +1084,23 @@ function Co:Curve(r, measure, period, now, starts, everRepaired)
     for _, b in ipairs(cv.list) do if b.est then cv.est = true end end
     -- rien à dessiner : le message seul
     if measure == "rep" and not everRepaired then
-        cv.message = "Aucune réparation payée par la banque pour l'instant."
-        cv.message2 = "Si la guilde autorise ses membres à réparer avec la banque, elles s'afficheront ici."
+        cv.message = Tr("Aucune réparation payée par la banque pour l'instant.")
+        cv.message2 = Tr("Si la guilde autorise ses membres à réparer avec la banque, elles s'afficheront ici.")
     elseif not cv.firstRead then
-        cv.message = "Pas encore d'archive sur cette période."
+        cv.message = Tr("Pas encore d'archive sur cette période.")
     elseif peak <= 0 and (measure == "obj" or measure == "total") and Co.Counted(cv) then
-        cv.message = "La valeur de ces objets n'est pas encore connue : le jeu les charge."
+        cv.message = Tr("La valeur de ces objets n'est pas encore connue : le jeu les charge.")
     elseif peak <= 0 then
-        cv.message = (cv.firstRead > 1) and (mdef.since .. " depuis le " .. DM(cv.from) .. ", début de l'archive.") or mdef.none
+        cv.message = (cv.firstRead > 1) and Tf(mdef.since, DM(cv.from)) or Tr(mdef.none)
     end
     local old = self.curve
     self.curve = cv
-    -- (la barre survolée le reste si la souris y est encore)
-    local hb = self.hb
+    -- (la barre survolée le reste si la souris y est encore ; la courbe refaite pour la langue a les
+    -- mêmes barres : celle survolée le reste)
+    local hb, relang = self.hb, self.relang
+    self.relang = nil
     local hovered = hb and not cv.message and hb <= #cv.list and self.bars[hb] and self.bars[hb]:IsShown()
-        and self.bars[hb].IsMouseOver and self.bars[hb]:IsMouseOver()
+        and (relang or (self.bars[hb].IsMouseOver and self.bars[hb]:IsMouseOver()))
     self.hb = hovered and hb or nil
     if cv.message then
         self:ShowCurve(false)
@@ -1096,13 +1146,13 @@ function Co:Curve(r, measure, period, now, starts, everRepaired)
     for i, b in ipairs(cv.list) do if not best or b.v > cv.list[best].v then best = i end end
     local f1, f2 = self.facts[1], self.facts[2]
     if measure == "total" then
-        f1.label:SetText("Part des réparations")
+        f1.label:SetText(Tr("Part des réparations"))
         local rep = 0
         for i = 1, #r.costs.t do if r.costs.k[i] == 1 then rep = rep + r.costs.v[i] end end
         f1.value:SetText(Co.Pct(cv.sum > 0 and rep / cv.sum * 100 or 0))
     else
         local k = KIND[measure]
-        f1.label:SetText(({ "Plus grosse réparation", "Plus gros retrait", "Plus grosse prise" })[k])
+        f1.label:SetText(Tr(({ "Plus grosse réparation", "Plus gros retrait", "Plus grosse prise" })[k]))
         local big = r.biggest and r.biggest[k]
         if big then
             local info = UI.guild and UI.guild.members[big.key]
@@ -1113,7 +1163,7 @@ function Co:Curve(r, measure, period, now, starts, everRepaired)
         end
     end
     local unitBest = ({ hour = "Heure la plus chère", day = "Jour le plus cher", week = "Semaine la plus chère", month = "Mois le plus cher" })[unit]
-    f2.label:SetText(unitBest)
+    f2.label:SetText(Tr(unitBest))
     f2.value:SetText(Co.Short(cv.list[best], unit) .. ", " .. Co.About(cv.list[best].est) .. Coin(cv.list[best].v))
     f1:Show(); f2:Show()
     self:PlaceBars()
@@ -1121,3 +1171,106 @@ function Co:Curve(r, measure, period, now, starts, everRepaired)
     self:WriteRead()
     if grow or self.openAt then self:Animate() end
 end
+
+-- La langue change (2.13.0) : les cartes, le tableau et la courbe sont refaits au rafraîchissement qui
+-- suit (leurs textes, leurs nombres groupés, les dates sous la courbe) ; les barres gardent leur hauteur,
+-- celle survolée le reste
+ns.OnLang(function() Co.key, Co.curveKey, Co.relang = nil, nil, Co.hb ~= nil or nil end)
+
+ns.AddEN({
+    -- les mesures (cartes, colonnes, courbe)
+    ["Réparations"] = "Repairs",
+    ["Aucune réparation depuis le %s, début de l'archive."] = "No repairs since %s, the start of the archive.",
+    ["Aucune réparation sur cette période."] = "No repairs in this period.",
+    ["L'or de la banque que les joueurs ont utilisé pour réparer leur équipement."] = "Guild bank gold players used to repair their gear.",
+    ["Or retiré"] = "Gold out",
+    ["Aucun retrait depuis le %s, début de l'archive."] = "No withdrawals since %s, the start of the archive.",
+    ["Aucun retrait sur cette période."] = "No withdrawals in this period.",
+    ["L'or que les joueurs ont sorti de la banque. Les réparations sont comptées à part."] = "Gold that players took out of the bank. Repairs are counted separately.",
+    ["Objets pris"] = "Items taken",
+    ["Aucun objet pris depuis le %s, début de l'archive."] = "No items taken since %s, the start of the archive.",
+    ["Aucun objet pris sur cette période."] = "No items taken in this period.",
+    ["La valeur des objets retirés de la banque, estimée : le prix de l'hôtel des ventes avec Auctionator ou TSM, sinon le prix du marchand."] = "The estimated value of items withdrawn from the bank: the auction house price with Auctionator or TSM, otherwise the vendor price.",
+    ["Coût total"] = "Total cost",
+    ["Aucun coût depuis le %s, début de l'archive."] = "No costs since %s, the start of the archive.",
+    ["Aucun coût sur cette période."] = "No costs in this period.",
+    ["Les réparations, l'or retiré et les objets pris, additionnés."] = "Repairs, gold withdrawn and items taken, added up.",
+    -- les colonnes du tableau et leurs bulles
+    ["Joueur"] = "Player",
+    ["Objets"] = "Items",
+    ["Total"] = "Total",
+    ["Part"] = "Share",
+    ["L'or de la banque que ce joueur a utilisé pour réparer son équipement."] = "Guild bank gold this player used to repair their gear.",
+    ["L'or que ce joueur a sorti de la banque, réparations à part."] = "Gold this player took out of the bank, not counting repairs.",
+    ["La valeur estimée des objets que ce joueur a retirés de la banque."] = "The estimated value of the items this player withdrew from the bank.",
+    ["Réparations, or retiré et objets pris."] = "Repairs, gold withdrawn and items taken.",
+    ["Sa part du coût de toute la guilde sur la période."] = "Their share of the whole guild's cost over the period.",
+    -- les cases de la courbe
+    ["%s, en cours"] = "%s, so far",
+    ["aujourd'hui"] = "today",
+    ["%s depuis %s"] = "%s from %s",
+    ["cette semaine"] = "this week",
+    ["du %s au %s"] = "%s to %s",
+    ["semaine du %s"] = "week of %s",
+    ["ce mois-ci"] = "this month",
+    ["depuis le %s"] = "since %s",
+    ["du %s"] = "week of %s",
+    ["%s par heure"] = "%s per hour",
+    ["%s par jour"] = "%s per day",
+    ["%s par semaine"] = "%s per week",
+    ["%s par mois"] = "%s per month",
+    ["par heure en moyenne"] = "per hour on average",
+    ["par jour en moyenne"] = "per day on average",
+    ["par semaine en moyenne"] = "per week on average",
+    ["par mois en moyenne"] = "per month on average",
+    -- les comptes (aussi dans Themes.lua)
+    ["%s fois"] = "%s times",
+    ["one\1%s fois"] = "once",
+    ["retrait"] = "withdrawal",
+    ["retraits"] = "withdrawals",
+    ["objet"] = "item",
+    ["objets"] = "items",
+    ["joueur"] = "player",
+    ["joueurs"] = "players",
+    -- les bulles
+    ["Clic : voir sa courbe et trier le tableau par ce montant."] = "Click to see its chart and sort the table by this amount.",
+    ["Parti le %s"] = "Left %s",
+    ["Plus grosse réparation"] = "Largest repair",
+    ["Dernière réparation"] = "Last repair",
+    ["valeur pas encore connue"] = "value not known yet",
+    ["%s du total"] = "%s of the total",
+    ["Donné à la banque"] = "Given to the bank",
+    ["rien"] = "nothing",
+    ["Clic : ouvrir la fiche."] = "Click to open the profile.",
+    -- l'écran
+    ["clic sur une carte pour changer la courbe et le tri"] = "click a card to change the chart and the sort",
+    ["trou possible"] = "possible gap",
+    ["Trou possible"] = "Possible gap",
+    ["Le journal de la banque a pu perdre des lignes juste avant ce point, entre deux lectures de l'addon : les montants juste avant peuvent être plus hauts."] = "The bank log may have lost entries just before this point, between two addon reads: the amounts just before it may be higher.",
+    ["pas d'archive"] = "not archived",
+    ["%s : pas d'archive"] = "%s: not archived",
+    ["%s :"] = "%s:",
+    ["Calcul en cours..."] = "Calculating...",
+    ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
+    ["aucune réparation"] = "no repairs",
+    ["aucun retrait"] = "no withdrawals",
+    ["valeur estimée"] = "estimated value",
+    ["aucun objet pris"] = "no items taken",
+    ["aucun coût"] = "no costs",
+    ["%s joueur sur %s"] = "%s of %s player",
+    ["%s joueurs sur %s"] = "%s of %s players",
+    ["Le seul joueur qui a coûté à la guilde"] = "The only player who took from the guild bank",
+    ["Les %s joueurs qui ont coûté à la guilde"] = "The %s players who took from the guild bank",
+    ["Aucun joueur ne correspond à la recherche."] = "No players match your search.",
+    ["Aucune réparation payée par la banque pour l'instant."] = "The bank hasn't paid for any repairs yet.",
+    ["Si la guilde autorise ses membres à réparer avec la banque, elles s'afficheront ici."] = "If the guild lets members repair with bank gold, they will show up here.",
+    ["Pas encore d'archive sur cette période."] = "Nothing archived for this period yet.",
+    ["La valeur de ces objets n'est pas encore connue : le jeu les charge."] = "The value of these items isn't known yet: the game is loading them.",
+    ["Part des réparations"] = "Repair share",
+    ["Plus gros retrait"] = "Largest withdrawal",
+    ["Plus grosse prise"] = "Largest haul",
+    ["Heure la plus chère"] = "Costliest hour",
+    ["Jour le plus cher"] = "Costliest day",
+    ["Semaine la plus chère"] = "Costliest week",
+    ["Mois le plus cher"] = "Costliest month",
+})

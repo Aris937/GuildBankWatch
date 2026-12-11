@@ -30,6 +30,7 @@ local SHARED_TAKERS = 5
 local SHARED_WEIGHT = 0.25
 local SHARED_CAP    = 2
 
+-- (les noms des périodes sont des clés, traduits quand ils sont montrés : W.Chip, ns.Tr)
 A.PERIODS = {
     { key = "1",   label = "24 h",     secs = 86400 },
     { key = "7",   label = "7 jours",  secs = 7 * 86400 },
@@ -202,10 +203,20 @@ local function Withdrew(m, t, rush)
     if n > m.burst then m.burst = n end
 end
 
+-- Une raison est gardée sans être écrite : { clé, valeurs... } (day : une date, dite comme « 08/12 »),
+-- écrite dans la langue choisie au moment de la montrer (A.ReasonText) ; changer de langue ne demande
+-- aucun nouveau calcul.
 local function Share(ratio)
     local pct = math.floor(ratio * 100 + 0.5)
-    if pct < 1 then return "Ses dépôts valent moins de 1 % de ses retraits" end
-    return string.format("Ses dépôts valent %d %% de ses retraits", pct)
+    if pct < 1 then return { "Ses dépôts valent moins de 1 % de ses retraits" } end
+    return { "Ses dépôts valent %d %% de ses retraits", pct }
+end
+
+function A.ReasonText(r)
+    if type(r) ~= "table" then return ns.Tr(r) end
+    if r.day then return ns.Tf(r[1], ns.W.Date("%d/%m", r.day)) end
+    if r[2] ~= nil then return ns.Tf(r[1], r[2]) end
+    return ns.Tr(r[1])
 end
 
 local function Score(m, refV, refN, guild, now)
@@ -231,7 +242,7 @@ local function Score(m, refV, refN, guild, now)
     -- qu'ils déposaient plus qu'ils ne retiraient.)
     local lies = guild.liars[m.key] or 0
     if lies >= 2 then
-        R[#R + 1] = string.format("A envoyé %d lignes démenties par le journal de la banque", lies)
+        R[#R + 1] = { "A envoyé %d lignes démenties par le journal de la banque", lies }
     end
     m.lies = lies
     if m.outN == 0 then
@@ -251,7 +262,7 @@ local function Score(m, refV, refN, guild, now)
     -- des membres : un raider qui prend sa part de consommables n'est pas signalé
     if rel >= 2 and m.outN >= 2 then
         if m.inN == 0 then
-            s = s + 30; R[#R + 1] = "N'a rien déposé sur la période"
+            s = s + 30; R[#R + 1] = { "N'a rien déposé sur la période" }
         elseif ratio < 0.2 then
             s = s + 22; R[#R + 1] = Share(ratio)
         elseif ratio < 0.5 then
@@ -263,9 +274,9 @@ local function Score(m, refV, refN, guild, now)
         if p > 0 then
             s = s + p * damp
             if rel >= 20 then
-                R[#R + 1] = "Retire plus de 20 fois plus que la plupart des membres"
+                R[#R + 1] = { "Retire plus de 20 fois plus que la plupart des membres" }
             else
-                R[#R + 1] = string.format("Retire %d fois plus que la plupart des membres", math.floor(rel))
+                R[#R + 1] = { "Retire %d fois plus que la plupart des membres", math.floor(rel) }
             end
         end
     end
@@ -273,22 +284,22 @@ local function Score(m, refV, refN, guild, now)
         local p = (m.burst >= 12 and 20) or (m.burst >= 6 and 10) or 0
         if p > 0 then
             s = s + p * damp
-            R[#R + 1] = string.format("%d retraits en moins d'une heure", m.burst)
+            R[#R + 1] = { "%d retraits en moins d'une heure", m.burst }
         end
     end
     if m.snipes >= 2 and damp > 0 then
         s = s + ((m.snipes >= 5) and 12 or 6) * damp
-        R[#R + 1] = string.format("A repris %d fois ce que d'autres venaient de déposer", m.snipes)
+        R[#R + 1] = { "A repris %d fois ce que d'autres venaient de déposer", m.snipes }
     end
     if m.left and m.left >= m.lastOut - 3600 and m.balance < 0 then
         s = s + ((rel >= 1) and 40 or 15)
-        R[#R + 1] = "N'est plus dans la guilde depuis le " .. date("%d/%m", m.left)
+        R[#R + 1] = { "N'est plus dans la guilde depuis le %s", day = m.left }
     end
     if m.joined and now - m.joined < 14 * 86400 and m.balance < 0 then
         s = s + 10
         local days = math.floor((now - m.joined) / 86400)
-        R[#R + 1] = (days < 1) and "Dans la guilde depuis moins d'un jour"
-            or string.format("Dans la guilde depuis %d jour%s seulement", days, days > 1 and "s" or "")
+        R[#R + 1] = (days < 1) and { "Dans la guilde depuis moins d'un jour" }
+            or { (days > 1) and "Dans la guilde depuis %d jours seulement" or "Dans la guilde depuis %d jour seulement", days }
     end
     s = math.min(100, math.floor(s + 0.5))
     m.score = s
@@ -667,10 +678,15 @@ function A.NotifyRisks()
         end
         if #names == 0 then return end
         local shown = {}
-        for i = 1, math.min(3, #names) do shown[i] = names[i] end
-        local more = (#names > 3) and (" et " .. (#names - 3) .. " autre" .. (#names > 4 and "s" or "")) or ""
-        GBW.Print("|cffff6666Gualeux détectés|r : " .. table.concat(shown, ", ") .. more
-            .. ". Tape |cffffff00/gbw|r pour voir pourquoi.")
+        for i = 1, math.min(3, #names) do shown[i] = GBW.WhoLabel(names[i]) end
+        shown = table.concat(shown, ", ")
+        local more = #names - 3
+        if more <= 0 then
+            GBW.Print(ns.Tf("|cffff6666Gualeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi.", shown))
+        else
+            GBW.Print(ns.Tf(ns.W.One(more) and "|cffff6666Gualeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."
+                or "|cffff6666Gualeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi.", shown, GBW.Num(more)))
+        end
     end
     local r, busy = A.Get("30", function() report((A.Get("30"))) end)
     if not busy then report(r) end
@@ -679,3 +695,34 @@ end
 function A.Busy()
     return #jobs > 0
 end
+
+-- ---------------------------------------------------------------------------
+-- L'anglais des textes de ce fichier
+-- ---------------------------------------------------------------------------
+ns.AddEN({
+    -- les périodes (A.PERIODS ; le filtre « Tout » de l'historique a son propre contexte)
+    ["24 h"] = "24h",
+    ["7 jours"] = "7 days",
+    ["30 jours"] = "30 days",
+    ["Tout"] = "All time",
+    -- les raisons du classement (A.ReasonText)
+    ["Ses dépôts valent moins de 1 % de ses retraits"] = "Deposits worth less than 1% of withdrawals",
+    ["Ses dépôts valent %d %% de ses retraits"] = "Deposits worth %d%% of withdrawals",
+    ["A envoyé %d lignes démenties par le journal de la banque"] = "Sent %d entries that the bank log disproved",
+    ["N'a rien déposé sur la période"] = "Deposited nothing in this period",
+    ["Retire plus de 20 fois plus que la plupart des membres"] = "Withdraws over 20 times more than most members",
+    ["Retire %d fois plus que la plupart des membres"] = "Withdraws %d times more than most members",
+    ["%d retraits en moins d'une heure"] = "%d withdrawals in under an hour",
+    ["A repris %d fois ce que d'autres venaient de déposer"] = "Grabbed items others had just deposited, %d times",
+    ["N'est plus dans la guilde depuis le %s"] = "Left the guild on %s",
+    ["Dans la guilde depuis moins d'un jour"] = "Joined the guild less than a day ago",
+    ["Dans la guilde depuis %d jours seulement"] = "Joined the guild only %d days ago",
+    ["Dans la guilde depuis %d jour seulement"] = "Joined the guild only %d day ago",
+    -- après une visite à la banque (A.NotifyRisks)
+    ["|cffff6666Gualeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+        "|cffff6666Leeches detected|r: %s. Type |cffffff00/gbw|r to see why.",
+    ["|cffff6666Gualeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+        "|cffff6666Leeches detected|r: %s and %s more. Type |cffffff00/gbw|r to see why.",
+    ["|cffff6666Gualeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+        "|cffff6666Leeches detected|r: %s and %s more. Type |cffffff00/gbw|r to see why.",
+})
