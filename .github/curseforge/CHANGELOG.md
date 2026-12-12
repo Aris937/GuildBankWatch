@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.17.0
+
+Added the guild's professions to the Statistics tab.
+
+Ajout des métiers de la guilde dans l'onglet Statistiques.
+
 ## 2.16.0
 
 Bug fixes and a new in-game notification that tells you when an update is available.

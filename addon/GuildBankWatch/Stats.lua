@@ -1,12 +1,15 @@
--- Guild Bank Watch - Statistiques de la guilde (2.7.0, les plus hauts niveaux et le filtre des barres en 2.10.0)
+-- Guild Bank Watch - Statistiques de la guilde (2.7.0, les plus hauts niveaux et le filtre des barres en 2.10.0,
+-- les métiers en 2.17.0)
 --
 -- L'activité de la guilde et sa composition, lues dans la liste de guilde du jeu (pas dans le
 -- journal de la banque) : combien de membres sont en ligne, actifs sur 8 h, sur 24 h, sur 7 jours,
 -- inactifs depuis 30 jours ou plus ; puis la répartition par classe (de la plus nombreuse à la
--- moins nombreuse), par rang et par niveau. Un clic sur une case du haut ne montre que ces joueurs, dans
+-- moins nombreuse), par rang, par niveau et par métier (2.17.0, lus dans la liste des métiers du jeu : voir
+-- St.ReadProf). Un clic sur une case du haut ne montre que ces joueurs, dans
 -- la liste et dans les répartitions. Chaque classe et chaque rang dit aussi combien de ses joueurs sont
--- au plus haut niveau de la guilde (la partie vive de sa barre) ; un clic sur une barre ne montre que
--- ses joueurs dans la liste, les plus hauts niveaux en tête. Le jeu donne la dernière connexion à l'heure près
+-- au plus haut niveau de la guilde, chaque métier combien sont à son plus haut niveau (la partie vive de
+-- sa barre) ; un clic sur une barre ne montre que ses joueurs dans la liste, les plus hauts niveaux en
+-- tête. Des barres plus nombreuses que la place défilent. Le jeu donne la dernière connexion à l'heure près
 -- (GetGuildRosterLastOnline) ; s'il ne la donne pas, l'onglet le dit et montre le reste.
 -- Seuls ceux qui voient l'addon ont cet onglet (le chef et les officiers).
 -- Les animations (les cartes qui montent, les chiffres qui comptent, les barres qui grandissent et
@@ -24,6 +27,12 @@ St.IDLE_H = 720           -- inactif : 30 jours sans connexion
 St.REFRESH = 30           -- la liste de guilde redemandée toutes les 30 s tant que l'onglet est ouvert
 St.OPEN_T = 0.7           -- l'ouverture : les chiffres comptent pendant 0,7 s
 St.FADE_T = 0.2           -- la liste qui réapparaît après un changement de filtre
+St.PROF_T = 300           -- les métiers relus toutes les 5 min au plus (ils changent peu)...
+St.PROF_AGAIN = 10        -- ...et à chaque ouverture de l'onglet ; jamais deux essais à moins de 10 s
+St.PROF_RETRY = 30        -- incomplets sans attente possible : relus au bout de 30 s
+St.HOLD_T = 3             -- le jeu qui tarde à donner les joueurs hors ligne : la case laissée cochée 3 s au plus
+St.PROF_W = 104           -- la colonne du niveau quand elle dit celui d'un métier (« Travail du cuir »)
+St.SCROLL_W = 22          -- la place de la barre de défilement des barres, quand elles ne tiennent pas
 
 -- les cartes de l'activité. Leurs textes sont des clés, traduites au moment de les montrer ; ses joueurs
 -- se disent en phrases entières (2.13.0) : none, aucun ; one, un seul ; some, plusieurs (leur nombre en %s) ;
@@ -64,8 +73,8 @@ St.COLS = {
         tip = { "Dernière connexion", "Donnée par le jeu à l'heure près." } },
 }
 St.PANEL_W = 336
--- une ligne de la répartition : le nom, la barre, sa part, le nombre de joueurs et, pour les classes et
--- les rangs, combien sont au plus haut niveau ; HEAD_H : la ligne des titres de ces colonnes
+-- une ligne de la répartition : le nom, la barre, sa part, le nombre de joueurs et, pour les classes, les
+-- rangs et les métiers, combien sont au plus haut niveau ; HEAD_H : la ligne des titres de ces colonnes
 St.PCT_W, St.COUNT_W, St.TOP_W, St.COL_GAP, St.HEAD_H = 40, 38, 52, 8, 16
 
 local ADDON_MARK = "  |TInterface\\RaidFrame\\ReadyCheck-Ready:13:13:0:0|t"
@@ -75,7 +84,8 @@ local ADDON_MARK = "  |TInterface\\RaidFrame\\ReadyCheck-Ready:13:13:0:0|t"
 -- ---------------------------------------------------------------------------
 -- Toute la guilde lue d'un coup : { list, at, max (le plus haut niveau), noLast (le jeu ne donne pas
 -- la dernière connexion) } ; chaque membre : key, name, class (le nom affiché), file (la classe),
--- rank (son nom), r (son numéro), lvl, on, h (heures pleines depuis sa dernière connexion, 0 en ligne)
+-- rank (son nom), r (son numéro), lvl, on, h (heures pleines depuis sa dernière connexion, 0 en ligne),
+-- prof (ses métiers, { { id, lvl } }, rien s'il n'en a pas) ; snap.profs, snap.pmax : voir St.AddProf
 -- Le jeu donne la dernière connexion en années, mois, jours et heures arrondies vers le bas ; rien
 -- ou des zéros : moins d'1 h (comme la liste de guilde du jeu). Si aucun joueur hors ligne n'a de
 -- date, le jeu ne la donne pas : aucune n'est gardée (« moins d'1 h » pour tous serait faux).
@@ -107,7 +117,200 @@ function St.Read()
     end
     snap.noLast = offline > 0 and dated == 0
     if snap.noLast then for _, p in ipairs(snap.list) do if not p.on then p.h = nil end end end
+    St.AddProf(snap)
     return snap
+end
+
+-- ---------------------------------------------------------------------------
+-- Les métiers (2.17.0)
+-- ---------------------------------------------------------------------------
+-- Les métiers de toute la guilde, lus dans la liste des métiers du jeu (celle de sa fenêtre de guilde) :
+-- un titre par métier avec le nombre de ses joueurs, et sous chaque titre déplié ses joueurs et leur
+-- niveau. Les joueurs hors ligne n'y sont que si le réglage « Afficher les membres hors ligne » du jeu est
+-- allumé (GetGuildRosterShowOffline) : le temps de la lecture il l'est, et chaque titre est déplié ; puis
+-- le réglage et les titres sont remis comme le joueur les avait, dans la même image, même si la lecture
+-- échoue. (Mesuré sur WoW Forever le 13/12/2026 : le réglage allumé, les hors ligne sont donnés dans la
+-- même image, l'attente de St.Hold ne sert donc pas ; et la case de la fenêtre de guilde n'est pas ce
+-- réglage : il restait allumé chez un membre qui l'avait décochée, même après un /reload.) Une liste encore vide (le jeu
+-- ne l'a pas reçue) ne touche à rien. Un métier sans personne (le métier de test du jeu, « [DNT] ») n'est
+-- pas gardé. Rend { at, heads = { { id, label } } (dans l'ordre du jeu), by = { [clé du joueur] = { { id,
+-- lvl } } }, alt (les mêmes par le nom sans royaume, si la clé ne correspond pas), max (le plus haut niveau
+-- de métier de la guilde), empty }, whole (chaque métier a tous ses joueurs) et turned (la case a été
+-- cochée pour la lecture) ; rien si la lecture a échoué (l'erreur est montrée comme les autres)
+function St.ReadProf()
+    local count, info = GetNumGuildTradeSkill, GetGuildTradeSkillInfo
+    local ok, n = pcall(count)
+    if not ok or (tonumber(n) or 0) == 0 then return { at = GetTime(), heads = {}, by = {}, alt = {}, max = 0, empty = true }, true, false end
+    local show, setShow = GetGuildRosterShowOffline, SetGuildRosterShowOffline
+    local turned = type(show) == "function" and type(setShow) == "function" and not St.holding and not show()
+    if turned then setShow(true) end
+    local opened = {}
+    local done, data, whole = pcall(St.ScanProf, count, info, opened)
+    -- (quoi qu'il soit arrivé : les titres repliés et la case décochée comme le joueur les avait)
+    local collapse = CollapseGuildTradeSkillHeader
+    if type(collapse) == "function" then for _, id in ipairs(opened) do pcall(collapse, id) end end
+    if turned then pcall(setShow, false) end
+    if not done then
+        local handler = geterrorhandler and geterrorhandler()
+        if handler then handler(data) end
+        return nil, false, false
+    end
+    return data, whole, turned
+end
+
+-- la lecture elle-même (St.ReadProf la protège) ; opened : les titres qu'elle a dépliés
+function St.ScanProf(count, info, opened)
+    local heads, want, shut = {}, {}, {}
+    for i = 1, tonumber(count()) or 0 do
+        local id, collapsed, _, header, _, _, players = info(i)
+        if header and id and (players or 0) > 0 and not header:find("[DNT]", 1, true) then
+            heads[#heads + 1] = { id = id, label = header }
+            want[id] = players
+            if collapsed then shut[#shut + 1] = id end
+        end
+    end
+    local expand = ExpandGuildTradeSkillHeader
+    if type(expand) == "function" then for _, id in ipairs(shut) do expand(id); opened[#opened + 1] = id end end
+    -- les joueurs, chacun sous le titre de son métier
+    local by, alt, seen, max, cur = {}, {}, {}, 0, nil
+    for i = 1, tonumber(count()) or 0 do
+        local id, _, _, header, _, _, _, name, full, _, _, _, skill = info(i)
+        if name == "" then name = nil end
+        if full == "" then full = nil end
+        if header then
+            cur = id
+        elseif cur and want[cur] and (full or name) then
+            skill = tonumber(skill) or 0
+            local entry = { id = cur, lvl = skill }
+            local key = GBW.FullName(full or name)
+            local list = key and by[key]
+            if key and not list then list = {}; by[key] = list end
+            if list then list[#list + 1] = entry end
+            local short = name or (full and full:match("^[^%-]+"))
+            if short then
+                list = alt[short]
+                if not list then list = {}; alt[short] = list end
+                list[#list + 1] = entry
+            end
+            seen[cur] = (seen[cur] or 0) + 1
+            if skill > max then max = skill end
+        end
+    end
+    local whole = true
+    for id, k in pairs(want) do if (seen[id] or 0) < k then whole = false end end
+    return { at = GetTime(), heads = heads, by = by, alt = alt, max = max }, whole
+end
+
+-- une lecture incomplète (des joueurs hors ligne manquent) : ce qu'elle a vu remplace, le reste des
+-- lectures d'avant est gardé ; un joueur en ligne (toujours dans la liste du jeu) qu'elle n'a vu sous aucun
+-- métier n'en a plus. list : les joueurs de la liste de guilde
+function St.MergeProf(old, new, list)
+    if not old then return new end
+    for _, p in ipairs(list or {}) do
+        if p.on and not new.by[p.key] then old.by[p.key] = nil end
+        if p.on and p.name and not new.alt[p.name] then old.alt[p.name] = nil end
+    end
+    for key, profs in pairs(new.by) do old.by[key] = profs end
+    for key, profs in pairs(new.alt) do old.alt[key] = profs end
+    old.heads, old.at = new.heads, new.at
+    if new.max > old.max then old.max = new.max end
+    return old
+end
+
+-- la fenêtre de guilde du jeu est-elle ouverte ? (sa case y est visible : on n'y touche pas plus longtemps)
+function St.GuildWindowOpen()
+    local a, b = CommunitiesFrame, GuildFrame
+    return (a and a.IsVisible and a:IsVisible()) or (b and b.IsVisible and b:IsVisible()) or false
+end
+
+-- le jeu n'a pas donné les joueurs hors ligne dans l'image où la case a été cochée : elle reste cochée
+-- jusqu'à ce qu'une liste de guilde les apporte (relue à chaque GUILD_ROSTER_UPDATE), 3 s au plus ; puis
+-- la case est remise. Deux attentes de suite qui n'ont rien apporté ne sont plus refaites de la session.
+-- Pas pendant que la fenêtre de guilde du jeu est ouverte. (La fin des 3 s posée avant de toucher la case :
+-- elle la remet même si le jeu se trompe ensuite)
+function St.Hold()
+    if St.holdUseless or St.GuildWindowOpen() or not (C_Timer and C_Timer.After) then return end
+    local mine = GetTime()
+    St.holding = mine
+    C_Timer.After(St.HOLD_T, function() if St.holding == mine then St.Release(true) end end)
+    pcall(SetGuildRosterShowOffline, true)
+    if C_GuildInfo and C_GuildInfo.GuildRoster then pcall(C_GuildInfo.GuildRoster) end
+end
+
+-- une liste de guilde arrivée pendant l'attente (ou la fin des 3 s, timeout) : la lecture refaite ;
+-- complète ou au bout du temps, la case est remise et les métiers repris
+function St.Release(timeout)
+    if not St.holding then return end
+    local fresh, whole = St.ReadProf()
+    if not whole and not timeout then return end
+    St.holding = nil
+    pcall(SetGuildRosterShowOffline, false)
+    if whole then
+        St.holdMiss = 0
+    else
+        St.holdMiss = (St.holdMiss or 0) + 1
+        if St.holdMiss >= 2 then St.holdUseless = true end
+    end
+    if fresh and not fresh.empty then
+        St.prof = whole and fresh or St.MergeProf(St.prof, fresh, St.snap and St.snap.list)
+        St.prof.partial = false
+    end
+    St.dirty = true
+    if St.root and St.root:IsVisible() then UI:Refresh() end
+end
+
+-- les métiers posés sur les joueurs de la liste de guilde. Relus s'ils ont plus de 5 min, à l'ouverture de
+-- l'onglet (St.profWant), au bout de 30 s s'ils sont incomplets sans attente possible (la fenêtre de guilde
+-- était ouverte), et redemandés tant que la liste est vide ; jamais deux essais à moins de 10 s. Chaque
+-- joueur retrouvé par son nom complet ; si aucun ne l'est (le jeu écrit le royaume autrement), par son nom
+-- sans royaume. snap.profs : les métiers ({ id, label }), snap.pmax : le plus haut niveau de métier de la
+-- guilde ; rien quand le jeu n'a pas la liste des métiers ou ne l'a pas encore donnée
+function St.AddProf(snap)
+    if type(GetNumGuildTradeSkill) ~= "function" or type(GetGuildTradeSkillInfo) ~= "function" then return end
+    local c, now = St.prof, GetTime()
+    local due = not c or now - c.at >= St.PROF_T or (c.partial and now - c.at >= St.PROF_RETRY)
+        or St.profWant
+    if due and not St.holding and (not St.profTry or now - St.profTry >= St.PROF_AGAIN) then
+        St.profTry = now
+        local fresh, whole, turned = St.ReadProf()
+        if fresh and not fresh.empty then
+            St.prof = whole and fresh or St.MergeProf(c, fresh, snap.list)
+            c = St.prof
+            if whole then
+                c.partial = false
+            else
+                if turned then St.Hold() end
+                c.partial = not St.holding and not St.holdUseless
+            end
+        end
+    end
+    St.profWant = nil
+    if not c then return end
+    snap.profs, snap.pmax = c.heads, c.max
+    local names = {}
+    for _, h in ipairs(c.heads) do names[h.id] = h.label end
+    St.profName = names
+    local byKey = false
+    for _, p in ipairs(snap.list) do if c.by[p.key] then byKey = true break end end
+    for _, p in ipairs(snap.list) do
+        if byKey then p.prof = c.by[p.key] else p.prof = p.name and c.alt[p.name] or nil end
+    end
+end
+
+-- le niveau de p dans le métier id (rien : il ne l'a pas)
+function St.ProfLvl(p, id)
+    for _, x in ipairs(p.prof or {}) do if x.id == id then return x.lvl end end
+    return nil
+end
+
+-- « Minage 247, Forge 172 » (le plus haut d'abord)
+function St.ProfText(p)
+    local list = {}
+    for _, x in ipairs(p.prof or {}) do list[#list + 1] = x end
+    table.sort(list, function(a, b) return a.lvl > b.lvl end)
+    local out = {}
+    for _, x in ipairs(list) do out[#out + 1] = (St.profName and St.profName[x.id] or "?") .. " " .. x.lvl end
+    return table.concat(out, ", ")
 end
 
 -- p fait-il partie de la carte g ? (des heures pleines : « 7 h » va jusqu'à 7 h 59, dans les 8 h)
@@ -159,10 +362,11 @@ function St.Levels(max)
 end
 
 -- la répartition des joueurs de set : { label, n, color, fill, id (ce qui la désigne : la classe, le
--- numéro du rang, le bas de la tranche), top (combien au plus haut niveau, classes et rangs) } ; les
--- classes rangées de la plus nombreuse à la moins nombreuse, les rangs du chef au dernier, les niveaux
--- du plus haut au plus bas
-function St.Split(set, mode, max)
+-- numéro du rang, le bas de la tranche, le métier), top (combien au plus haut niveau, classes, rangs et
+-- métiers) } ; les classes et les métiers rangés du plus nombreux au moins nombreux, les rangs du chef
+-- au dernier, les niveaux du plus haut au plus bas. Les métiers : max est le plus haut niveau de métier
+-- de la guilde, heads les métiers que donne le jeu (snap.profs) ; un joueur compte dans chacun des siens
+function St.Split(set, mode, max, heads)
     local items = {}
     max = max or 0
     if mode == "classes" then
@@ -193,6 +397,20 @@ function St.Split(set, mode, max)
             if max > 0 and p.lvl == max then it.top = it.top + 1 end
         end
         table.sort(items, function(a, b) return a.r < b.r end)
+    elseif mode == "profs" then
+        local by = {}
+        for _, h in ipairs(heads or {}) do by[h.id] = { label = h.label, n = 0, top = 0, id = h.id } end
+        for _, p in ipairs(set) do
+            for _, x in ipairs(p.prof or {}) do
+                local it = by[x.id]
+                if it then
+                    if it.n == 0 then items[#items + 1] = it end
+                    it.n = it.n + 1
+                    if max > 0 and x.lvl == max then it.top = it.top + 1 end
+                end
+            end
+        end
+        table.sort(items, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.label < b.label end)
     else
         for _, b in ipairs(St.Levels(max)) do
             local n = 0
@@ -203,10 +421,12 @@ function St.Split(set, mode, max)
     return items
 end
 
--- le filtre de droite, part = { mode, id, label, lo, hi } : une classe, un rang ou une tranche de niveaux
+-- le filtre de droite, part = { mode, id, label, lo, hi } : une classe, un rang, une tranche de niveaux
+-- ou un métier
 function St.InPart(part, p)
     if part.mode == "classes" then return (p.file or p.class) == part.id end
     if part.mode == "ranks" then return p.r == part.id end
+    if part.mode == "profs" then return St.ProfLvl(p, part.id) ~= nil end
     return p.lvl >= part.lo and p.lvl <= part.hi
 end
 
@@ -353,6 +573,7 @@ function St.Make(row)
             local c = UI.ClassColor(p.file)
             tt:SetText(p.name, c[1], c[2], c[3])
             tt:AddLine(Tf("%s niveau %s, %s", p.class, p.lvl, p.rank), 0.8, 0.82, 0.86)
+            if p.prof and #p.prof > 0 then tt:AddLine(Tf("Métiers : %s", St.ProfText(p)), 0.8, 0.82, 0.86) end
             local ago = St.Ago(p)
             if ago ~= "" then tt:AddLine(p.on and Tr("En ligne") or Tf("Dernière connexion %s", ago), 0.8, 0.82, 0.86) end
             tt:AddLine(" ")
@@ -368,8 +589,14 @@ function St.Fill(row, p)
     row.name:SetText(GBW.HasAddon(UI.guild, p.key) and (p.name .. ADDON_MARK) or p.name)
     W.Color(row.name, UI.ClassColor(p.file))
     row.rank:SetText(p.rank)
-    row.level:SetText(p.lvl > 0 and p.lvl or "")
-    W.Color(row.level, (St.snap and p.lvl == St.snap.max) and C.text or C.muted)
+    if St.profCol then
+        local v = St.ProfLvl(p, St.profCol) or 0
+        row.level:SetText(v > 0 and v or "")
+        W.Color(row.level, (St.snap and v == St.snap.pmax) and C.text or C.muted)
+    else
+        row.level:SetText(p.lvl > 0 and p.lvl or "")
+        W.Color(row.level, (St.snap and p.lvl == St.snap.max) and C.text or C.muted)
+    end
     row.last:SetText(St.Ago(p))
     local c = C.muted
     if p.on then c = C.green
@@ -391,7 +618,7 @@ function St.PaintBox(b)
 end
 
 -- une ligne de la répartition : son nom, la barre (sa partie vive : les joueurs au plus haut niveau),
--- sa part, le nombre de joueurs et, pour les classes et les rangs, combien sont au plus haut niveau
+-- sa part, le nombre de joueurs et, pour les classes, les rangs et les métiers, combien sont au plus haut niveau
 function St.Bar(host)
     local b = CreateFrame("Button", nil, host)
     b.box = W.Rect(b, { 0, 0, 0, 0 }, "BACKGROUND")
@@ -446,10 +673,11 @@ function St.Bar(host)
             local one = W.One(ns.Lang() == "en" and setN or it.n)
             tt:AddLine(Tf(one and "%s joueur sur %s" or "%s joueurs sur %s", W.Group(it.n), W.Group(setN))
                 .. " (" .. St.Pct(setN > 0 and it.n / setN * 100 or 0) .. ")", 0.8, 0.82, 0.86)
-            if self.two and it.n > 0 and St.snap and St.snap.max > 0 then
+            local top = St.snap and (St.mode == "profs" and St.snap.pmax or St.snap.max) or 0
+            if self.two and it.n > 0 and top > 0 then
                 local g = St.Gold()
-                local line = (it.top or 0) > 0 and Tf("dont %s niveau %d", W.Group(it.top), St.snap.max)
-                    or Tf("dont aucun niveau %d", St.snap.max)
+                local line = (it.top or 0) > 0 and Tf("dont %s niveau %d", W.Group(it.top), top)
+                    or Tf("dont aucun niveau %d", top)
                 tt:AddLine(line, g[1], g[2], g[3])
             end
             if it.n > 0 or self.picked then
@@ -511,7 +739,7 @@ function St:Build(parent)
     end
     self.header = UI.Header(self.host, St.COLS, function(field)
         if St.sort == field then St.desc = not St.desc
-        else St.sort = field; St.desc = (field == "level") end
+        else St.sort = field; St.desc = (field == "level" or field == "prof") end
         St.back = nil           -- (un tri choisi à la main reste, même le filtre d'une barre retiré)
         St.key = nil
         UI:Refresh()
@@ -530,7 +758,7 @@ function St:Build(parent)
     self.empty:SetPoint("LEFT", self.list, "LEFT", 20, 0)
     self.empty:SetPoint("RIGHT", self.list, "RIGHT", -20, 0)
 
-    -- la répartition : classes, rangs, niveaux
+    -- la répartition : classes, rangs, niveaux et, si le jeu a la liste des métiers, métiers
     local panel
     if T.dore then
         panel = T.Well(root)
@@ -546,7 +774,11 @@ function St:Build(parent)
     end
     panel:SetWidth(St.PANEL_W)
     self.panel = panel
-    self.seg = ns.L.Seg(panel, { { "classes", "Classes" }, { "ranks", "Rangs" }, { "levels", "Niveaux" } }, function(key)
+    local segs = { { "classes", "Classes" }, { "ranks", "Rangs" }, { "levels", "Niveaux" } }
+    if type(GetNumGuildTradeSkill) == "function" and type(GetGuildTradeSkillInfo) == "function" then
+        segs[#segs + 1] = { "profs", "Métiers" }
+    end
+    self.seg = ns.L.Seg(panel, segs, function(key)
         if St.mode == key then return end
         St.mode = key           -- (une barre choisie ne vaut que dans sa répartition : St:CheckPart la retire)
         St.key = nil
@@ -559,6 +791,43 @@ function St:Build(parent)
     self.barsHost = CreateFrame("Frame", nil, panel)
     self.barsHost:SetPoint("TOPLEFT", panel, "TOPLEFT", 12, -self.barsTop)
     self.barsHost:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", -12, 8)
+    -- (2.17.0) plus de barres que de place : celles qui ne tiennent pas défilent, à la molette ou par la
+    -- barre de défilement à droite, comme la liste des joueurs ; St.barOff : la première barre montrée
+    self.barOff, self.barVis, self.barMax = 0, 99, 0
+    self.barsHost:EnableMouseWheel(true)
+    self.barsHost:SetScript("OnMouseWheel", function(_, d) St:ScrollBars(St.barOff - d) end)
+    local track = CreateFrame("Button", nil, self.barsHost)
+    track:SetPoint("TOPRIGHT", self.barsHost, "TOPRIGHT", 0, 0)
+    track:SetPoint("BOTTOMRIGHT", self.barsHost, "BOTTOMRIGHT", 0, 0)
+    track:SetWidth(8)
+    track.bg = W.Rect(track, C.track)
+    track.bg:SetPoint("TOPLEFT", 2, 0)
+    track.bg:SetPoint("BOTTOMRIGHT", -2, 0)
+    local thumb = CreateFrame("Button", nil, track)
+    thumb:SetWidth(8)
+    thumb.bg = W.Rect(thumb, C.thumb, "ARTWORK")
+    thumb.bg:SetPoint("TOPLEFT", 2, 0)
+    thumb.bg:SetPoint("BOTTOMRIGHT", -2, 0)
+    track:Hide()
+    self.barTrack, self.barThumb = track, thumb
+    track:SetScript("OnClick", function()
+        local _, cy = GetCursorPosition()
+        cy = cy / (track:GetEffectiveScale() or 1)
+        local page = math.max(1, St.barVis - 1)
+        if cy > (thumb:GetTop() or 0) then St:ScrollBars(St.barOff - page) else St:ScrollBars(St.barOff + page) end
+    end)
+    thumb:SetScript("OnMouseDown", function(me)
+        local _, cy = GetCursorPosition()
+        me.startY, me.startOff = cy / (me:GetEffectiveScale() or 1), St.barOff
+        me:SetScript("OnUpdate", function(m)
+            local _, y = GetCursorPosition()
+            y = y / (m:GetEffectiveScale() or 1)
+            local h = (track:GetHeight() or 1) - (m:GetHeight() or 0)
+            if h > 0 then St:ScrollBars(m.startOff + (m.startY - y) / h * St.barMax) end
+        end)
+    end)
+    thumb:SetScript("OnMouseUp", function(me) me:SetScript("OnUpdate", nil) end)
+    thumb:SetScript("OnHide", function(me) me:SetScript("OnUpdate", nil) end)
     -- les titres des deux colonnes de nombres, au-dessus d'elles
     self.colN = W.Text(panel, F.small, C.muted, "RIGHT")
     W.Label(self.colN, "Joueurs")
@@ -567,11 +836,11 @@ function St:Build(parent)
     self.panelEmpty = W.Text(panel, F.small, T.EMPTY, "CENTER")
     self.panelEmpty:SetPoint("CENTER", self.barsHost, "CENTER", 0, 0)
 
-    -- l'ouverture de l'onglet : la liste de guilde demandée au jeu, puis toutes les 30 s ; les
-    -- animations rejouées (pas au retour d'une fiche ouverte d'ici quelques secondes plus tôt)
+    -- l'ouverture de l'onglet : la liste de guilde demandée au jeu, puis toutes les 30 s, et les métiers
+    -- relus ; les animations rejouées (pas au retour d'une fiche ouverte d'ici quelques secondes plus tôt)
     root:SetScript("OnShow", function()
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
-        St.dirty = true
+        St.dirty, St.profWant = true, true
         local back = St.hiddenAt and GetTime() - St.hiddenAt < 8
         St.openAt = (not back) and GetTime() or nil
         St.grow, St.fadeAt = not back, nil
@@ -596,7 +865,15 @@ end
 -- chaque connexion, changement de zone ou de niveau d'un membre : regroupées sur 1,5 s)
 local events = CreateFrame("Frame")
 events:RegisterEvent("GUILD_ROSTER_UPDATE")
-events:SetScript("OnEvent", function()
+events:RegisterEvent("PLAYER_LOGOUT")
+events:SetScript("OnEvent", function(_, event)
+    -- (2.17.0) la case des joueurs hors ligne jamais laissée cochée à la déconnexion ; une liste de guilde
+    -- arrivée pendant l'attente des métiers est relue
+    if event == "PLAYER_LOGOUT" then
+        if St.holding then St.holding = nil; pcall(SetGuildRosterShowOffline, false) end
+        return
+    end
+    if St.holding then St.Release(false) end
     St.dirty = true
     if not (St.root and St.root:IsVisible()) or St.pending then return end
     St.pending = true
@@ -616,7 +893,8 @@ function St:DropPart()
 end
 
 -- un clic sur une barre : ne voir que ses joueurs dans la liste (un second clic : les revoir tous). Une
--- classe ou un rang met les plus hauts niveaux en tête ; une tranche de niveaux ne change pas le tri
+-- classe ou un rang met les plus hauts niveaux en tête, un métier les plus hauts niveaux du métier ; une
+-- tranche de niveaux ne change pas le tri
 function St:PickPart(it)
     if it and self.part and self.part.mode == self.mode and self.part.id == it.id then it = nil end
     if it then
@@ -624,7 +902,7 @@ function St:PickPart(it)
         self.partVer = nil
         if self.mode ~= "levels" then
             if not self.back then self.back = { self.sort, self.desc } end
-            self.sort, self.desc = "level", true
+            self.sort, self.desc = (self.mode == "profs") and "prof" or "level", true
         end
     else
         self:DropPart()
@@ -635,8 +913,8 @@ function St:PickPart(it)
 end
 
 -- la barre choisie vaut-elle encore, la liste de guilde relue ? Un rang renommé, déplacé ou vidé, une
--- classe qui n'a plus personne, une tranche de niveaux disparue : elle est retirée. Une tranche dont
--- les bornes ont bougé (le plus haut niveau de la guilde a monté) : elle les suit
+-- classe ou un métier qui n'a plus personne, une tranche de niveaux disparue : elle est retirée. Une
+-- tranche dont les bornes ont bougé (le plus haut niveau de la guilde a monté) : elle les suit
 function St:CheckPart(snap)
     local part = self.part
     if not part then return end
@@ -644,7 +922,8 @@ function St:CheckPart(snap)
     if self.partVer == self.ver then return end
     self.partVer = self.ver
     local found
-    for _, it in ipairs(St.Split(snap.list, part.mode, snap.max)) do
+    local max = (part.mode == "profs") and (snap.pmax or 0) or snap.max
+    for _, it in ipairs(St.Split(snap.list, part.mode, max, snap.profs)) do
         if it.id == part.id then found = it break end
     end
     if not found or (part.mode == "ranks" and found.label ~= part.label) then self:DropPart() return end
@@ -690,7 +969,8 @@ function St:Fresh()
     return Tf("Liste de guilde lue %s", W.AgoExact(self.snap.at, UI.now))
 end
 
-function St:Layout()
+-- keep : appelée par Refresh, les barres pas encore refaites (leur barre choisie est l'ancienne)
+function St:Layout(keep)
     -- les cartes se partagent la largeur (comme celles de l'Or)
     local PAD = UI.PAD
     local n = #self.cards
@@ -711,6 +991,9 @@ function St:Layout()
     if shown > 0 then
         self.rowH = self:RowH(shown)
         for _, b in ipairs(self.bars) do if b.item then b.ty = (b.index or 0) * self.rowH end end
+        self:BarRoom(shown)
+        if not keep then for _, b in ipairs(self.bars) do if b.item and b.picked then self:ShowBar(b.index or 0) end end end
+        self:PlaceCols(self.bars[1].two)
     end
     self:PlaceBars(true)
     self:FitSummary()
@@ -755,22 +1038,71 @@ function St:PlaceCard(c, i)
     c:SetAlpha(e)
 end
 
--- la hauteur d'une barre : toutes tiennent sans défiler, entre 16 et 26 pixels
+-- la hauteur d'une barre : toutes tiennent sans défiler, entre 16 et 26 pixels (au-delà, elles défilent)
 function St:RowH(n)
     local h = (self.barsHost:GetHeight() or 200)
     if n <= 0 then return 26 end
     return math.max(16, math.min(26, math.floor(h / n)))
 end
 
--- les barres à leur place : snap pose tout de suite (un changement de taille de la fenêtre)
+-- (2.17.0) combien de barres tiennent ; la première montrée gardée dans les bornes
+function St:BarRoom(n)
+    local h = self.barsHost:GetHeight() or 200
+    self.barVis = math.max(1, math.floor((h + 0.5) / (self.rowH or 26)))
+    self.barMax = math.max(0, n - self.barVis)
+    self.barOff = math.max(0, math.min(self.barOff or 0, self.barMax))
+end
+
+-- la barre d'index k (0 pour la première) amenée en vue
+function St:ShowBar(k)
+    if k < self.barOff then self.barOff = k elseif k >= self.barOff + self.barVis then self.barOff = k - self.barVis + 1 end
+    self.barOff = math.max(0, math.min(self.barOff, self.barMax or 0))
+end
+
+-- les barres décalées pour que o soit la première montrée
+function St:ScrollBars(o)
+    o = math.max(0, math.min(math.floor(o + 0.5), self.barMax or 0))
+    if o ~= self.barOff then self.barOff = o; self:PlaceBars(false) end
+end
+
+-- la barre de défilement des barres : seulement quand toutes ne tiennent pas
+function St:BarThumb()
+    local track, thumb = self.barTrack, self.barThumb
+    if (self.barMax or 0) <= 0 then track:Hide() return end
+    track:Show()
+    local h = track:GetHeight() or 0
+    local th = math.max(24, h * self.barVis / (self.barVis + self.barMax))
+    thumb:SetHeight(th)
+    thumb:ClearAllPoints()
+    thumb:SetPoint("TOP", track, "TOP", 0, -((h - th) * self.barOff / self.barMax))
+end
+
+-- les titres des colonnes de nombres, au-dessus d'elles (décalés quand la barre de défilement est là)
+function St:PlaceCols(two)
+    local inset = (self.barMax or 0) > 0 and St.SCROLL_W or 0
+    self.colN:ClearAllPoints()
+    self.colN:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", -(two and (St.TOP_W + St.COL_GAP) or 0) - inset, 6)
+    self.colTop:ClearAllPoints()
+    self.colTop:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", -inset, 6)
+end
+
+-- les barres à leur place : snap pose tout de suite (un changement de taille de la fenêtre) ; des barres
+-- qui défilent laissent la place de la barre de défilement à droite, et seules celles qui sont tout entières
+-- dans la part visible (là où elles sont, même en train de glisser) sont montrées
 function St:PlaceBars(snap)
-    local width = (self.barsHost:GetWidth() or 280)
+    local inset = (self.barMax or 0) > 0 and St.SCROLL_W or 0
+    local width = (self.barsHost:GetWidth() or 280) - inset
+    local rowH = self.rowH or 26
+    local off = (self.barOff or 0) * rowH
+    local room = (self.barVis or 99) * rowH
     for _, b in ipairs(self.bars) do
         if b.item then
             if snap then b.y = b.ty end
+            local y = b.y - off
+            if inset == 0 or (y > -0.5 and y < room - rowH + 0.5) then b:Show() else b:Hide() end
             b:ClearAllPoints()
-            b:SetPoint("TOPLEFT", self.barsHost, "TOPLEFT", 0, -b.y)
-            b:SetPoint("TOPRIGHT", self.barsHost, "TOPRIGHT", 0, -b.y)
+            b:SetPoint("TOPLEFT", self.barsHost, "TOPLEFT", 0, -(b.y - off))
+            b:SetPoint("TOPRIGHT", self.barsHost, "TOPRIGHT", -inset, -(b.y - off))
             b:SetHeight(self.rowH or 26)
             b.label:ClearAllPoints()
             b.label:SetPoint("LEFT", b, "LEFT", 0, 0)
@@ -794,6 +1126,7 @@ function St:PlaceBars(snap)
             end
         end
     end
+    self:BarThumb()
 end
 
 -- un pas d'animation ; rend vrai tant que quelque chose bouge encore
@@ -844,6 +1177,7 @@ end
 function St:Refresh(guild)
     if not guild then
         self.snap = nil
+        St.prof = nil
         for _, c in ipairs(self.cards) do c:Hide() end
         self.summary:SetText("")
         self.sumLong, self.sumShort = "", ""
@@ -854,6 +1188,15 @@ function St:Refresh(guild)
         self.empty:SetText(Tr("Tu n'es pas dans une guilde."))
         self.empty:Show()
         for _, b in ipairs(self.bars) do b:Hide(); b.item = nil end
+        self.barOff, self.barMax = 0, 0
+        self.barTrack:Hide()
+        if St.profCol then
+            St.profCol = nil
+            St.COLS[3].w = 66
+            self.header.cells[3].field = "level"
+            self.header.cells[3].label:SetText(T.dore and Tr("Niveau") or W.Upper(Tr("Niveau")))
+            self:Layout()
+        end
         return
     end
     local snap = self:Prepare()
@@ -897,19 +1240,22 @@ function St:Refresh(guild)
     local set = {}
     if group then for _, p in ipairs(all) do if St.In(group, p) then set[#set + 1] = p end end else set = all end
     local n = #set
-    -- ceux de la barre choisie, parmi eux ; top : combien sont au plus haut niveau
+    -- ceux de la barre choisie, parmi eux ; top : combien sont au plus haut niveau (celui du métier choisi)
     local shown, top = set, 0
+    local pmax = snap.pmax or 0
     if part then
         shown = {}
         for _, p in ipairs(set) do
             if St.InPart(part, p) then
                 shown[#shown + 1] = p
-                if snap.max > 0 and p.lvl == snap.max then top = top + 1 end
+                if part.mode == "profs" then
+                    if pmax > 0 and St.ProfLvl(p, part.id) == pmax then top = top + 1 end
+                elseif snap.max > 0 and p.lvl == snap.max then top = top + 1 end
             end
         end
     end
     if part then
-        self.sumLong, self.sumShort = St.Sentence(part, group, #shown, top, snap.max)
+        self.sumLong, self.sumShort = St.Sentence(part, group, #shown, top, part.mode == "profs" and pmax or snap.max)
         self.all:Show(); self.hint:Hide()
     elseif group then
         -- (« Aucun joueur en ligne » : la phrase de la carte, sa première lettre en majuscule)
@@ -931,9 +1277,28 @@ function St:Refresh(guild)
     for _, p in ipairs(shown) do
         if q == "" or W.Fold(p.name):find(q, 1, true) then rows[#rows + 1] = p end
     end
+    -- (un métier choisi : la colonne du niveau dit celui du métier, plus large, son nom en titre, et se
+    -- trie sur lui ; le nom vient du jeu, dans la langue du client : posé tel quel)
+    local profCol = (part and part.mode == "profs") and part.id or nil
+    if profCol ~= St.profCol then
+        St.profCol = profCol
+        St.COLS[3].w = profCol and St.PROF_W or 66
+        self.header.cells[3].field = profCol and "prof" or "level"
+        self:Layout(true)
+    end
+    local head = profCol and part.label or Tr("Niveau")
+    self.header.cells[3].label:SetText(T.dore and head or W.Upper(head))
+    if self.sort == "prof" and not profCol then self.sort, self.desc = "level", true end
     local cmp = SORTERS[self.sort] or SORTERS.last
     local desc = self.desc
-    if self.sort == "level" then
+    if self.sort == "prof" then
+        local last = SORTERS.last
+        table.sort(rows, function(a, b)
+            local x, y = St.ProfLvl(a, profCol) or 0, St.ProfLvl(b, profCol) or 0
+            if x ~= y then if desc then return x > y end return x < y end
+            return last(a, b)
+        end)
+    elseif self.sort == "level" then
         -- (à niveau égal : le plus récemment connecté d'abord, dans les deux sens)
         local last = SORTERS.last
         table.sort(rows, function(a, b)
@@ -957,7 +1322,8 @@ function St:Refresh(guild)
 
     -- la répartition (de tous ceux de la case du haut : la barre choisie y reste parmi les autres)
     self.seg:Set(self.mode)
-    local items = St.Split(set, self.mode, snap.max)
+    local max = (self.mode == "profs") and pmax or snap.max
+    local items = St.Split(set, self.mode, max, snap.profs)
     St.setN = n
     -- la barre choisie reste parmi les autres, même sans joueur dans la case du haut : un clic la retire
     if part and part.mode == self.mode and self.mode ~= "levels" then
@@ -965,9 +1331,11 @@ function St:Refresh(guild)
         for _, it in ipairs(items) do if it.id == part.id then there = true break end end
         if not there then
             local ghost = { label = part.label, n = 0, top = 0, id = part.id, file = part.file, r = part.id }
-            if self.mode == "classes" then
-                ghost.color = UI.ClassColor(part.file)
-                ghost.fill = ghost.color
+            if self.mode == "classes" or self.mode == "profs" then
+                if self.mode == "classes" then
+                    ghost.color = UI.ClassColor(part.file)
+                    ghost.fill = ghost.color
+                end
                 items[#items + 1] = ghost
             else
                 local at = #items + 1
@@ -976,19 +1344,28 @@ function St:Refresh(guild)
             end
         end
     end
-    local two = self.mode ~= "levels" and snap.max > 0
-    self.colN:ClearAllPoints()
-    self.colN:SetPoint("BOTTOMRIGHT", self.barsHost, "TOPRIGHT", -(two and (St.TOP_W + St.COL_GAP) or 0), 6)
+    -- (2.17.0) les barres qui tiennent ; l'onglet rouvert ou une autre répartition repart de la première.
+    -- La barre choisie est amenée en vue quand ce qu'on regarde change (l'onglet rouvert, une autre case du
+    -- haut, des barres en plus ou en moins) ; un simple rafraîchissement laisse la molette où elle est
+    self.rowH = self:RowH(#items)
+    if self.grow then self.barOff = 0 end
+    self:BarRoom(#items)
+    local view = tostring(part) .. "|" .. tostring(self.sel) .. "|" .. self.mode .. "|" .. #items
+    if part and part.mode == self.mode and (self.grow or view ~= self.inView) then
+        for k, it in ipairs(items) do if it.id == part.id then self:ShowBar(k - 1) break end end
+    end
+    self.inView = view
+    local two = self.mode ~= "levels" and max > 0
+    self:PlaceCols(two)
     if #items > 0 then self.colN:Show() else self.colN:Hide() end
     if two and #items > 0 then
-        self.colTop:SetText(Tf("Niveau %d", snap.max))
+        self.colTop:SetText(Tf("Niveau %d", max))
         self.colTop:Show()
     else
         self.colTop:Hide()
     end
     local peak = 1
     for _, it in ipairs(items) do if it.n > peak then peak = it.n end end
-    self.rowH = self:RowH(#items)
     -- la colonne des noms : la place du plus long (entre 60 et 120 pixels)
     local widest = 0
     for i = #self.bars + 1, #items do self.bars[i] = St.Bar(self.barsHost) end
@@ -1046,7 +1423,11 @@ function St:Refresh(guild)
     end
     for i = #items + 1, #self.bars do self.bars[i]:Hide(); self.bars[i].item = nil; self.bars[i].picked = false end
     if #items == 0 then
-        self.panelEmpty:SetText(N > 0 and Tr("Personne ici.") or "")
+        local none = N > 0 and Tr("Personne ici.") or ""
+        if N > 0 and self.mode == "profs" and #(snap.profs or {}) == 0 then
+            none = snap.profs and Tr("Aucun membre n'a de métier.") or Tr("Le jeu n'a pas encore donné les métiers.")
+        end
+        self.panelEmpty:SetText(none)
         self.panelEmpty:Show()
     else
         self.panelEmpty:Hide()
@@ -1140,6 +1521,10 @@ ns.AddEN({
     ["Classes"] = "Classes",
     ["Rangs"] = "Ranks",
     ["Niveaux"] = "Levels",
+    ["Métiers"] = "Professions",
+    ["Métiers : %s"] = "Professions: %s",
+    ["Le jeu n'a pas encore donné les métiers."] = "The game hasn't sent the professions yet.",
+    ["Aucun membre n'a de métier."] = "No member has a profession.",
     ["Joueurs"] = "Players",
     ["Liste de guilde lue %s"] = "Guild roster read %s",
     ["Tu n'es pas dans une guilde."] = "You're not in a guild.",
