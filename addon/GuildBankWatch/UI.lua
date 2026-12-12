@@ -1870,6 +1870,7 @@ local function Build()
         })
         f.chrome, f.sub, f.search, f.status, f.csv, f.content = ch, ch.sub, ch.search, ch.status, ch.csv, ch.content
         f.periodBox = ch.periodBox
+        f.update = ch.update
         navTabs, periodChips = ch.tabs, ch.periods
     else
         f.bg = W.Rect(f, C.bg)
@@ -1903,6 +1904,9 @@ local function Build()
             function(text) UI:Find(text, true) end)
         f.search:SetWidth(300)
         f.search:SetPoint("RIGHT", gear or close, "LEFT", -6, 0)
+        -- la mise à jour qui attend (2.16.0), avant la recherche
+        f.update = T.UpdateBadge(head)
+        f.update:SetPoint("RIGHT", f.search, "LEFT", -12, 0)
 
         -- navigation et période
         local nav = CreateFrame("Frame", nil, f)
@@ -1998,6 +2002,22 @@ function UI:Layout()
     for _, v in pairs(V) do v:Layout() end
     for _, v in pairs(V) do if v.list then v.list:Layout() end end
     UI.FitPeriod()
+    UI.FitHead()
+end
+
+-- Thème Simple : la ligne de la guilde, sous le titre, s'arrête avant le bandeau de la mise à jour ou la
+-- recherche (un nom de guilde long finit en « ... » au lieu de passer dessous)
+function UI.FitHead()
+    if not frame or frame.chrome or not frame.sub or not frame.search then return end
+    local b = frame.update
+    local on = b and b:IsShown()
+    if on and b.Fit then b:Fit() end           -- (sa largeur suit le mot : la langue a pu changer)
+    -- depuis le bord droit de la recherche, qui ne bouge pas (son bord gauche peut ne pas être encore
+    -- recalculé juste après un changement de largeur)
+    local left, right = frame.sub:GetLeft(), frame.search:GetRight()
+    if not left or not right then return end
+    right = right - frame.search:GetWidth() - (on and (12 + b:GetWidth()) or 0)
+    frame.sub:SetWidth(math.max(40, right - 12 - left))
 end
 
 -- Thème Simple : la période est à droite des onglets ; s'ils arrivent à moins de 16 pixels de son
@@ -2115,6 +2135,7 @@ function UI:Refresh()
     else
         frame.sub:SetText(Tr("Pas de guilde"))
     end
+    UI.FitHead()
     for k, c in pairs(periodChips) do c:SetActive(k == S.period) end
     local r = guild and A.Get(S.period, function() UI:Refresh() end) or nil
     local watching = 0
@@ -2158,8 +2179,22 @@ function UI:ItemLoaded()
     end)
 end
 
+-- « Nouvelle mise à jour » montré ou caché (Core.lua, GBW.UpdateChanged ; et à chaque ouverture).
+-- Thème Simple : la recherche se resserre pour lui laisser la place (UI.FitHead).
+function UI:ShowUpdate()
+    local b = frame and frame.update
+    if not b then return end
+    local on = GBW.UpdateWaiting()
+    if on then b:Show() else b:Hide() end
+    if not frame.chrome and frame.search then frame.search:SetWidth(on and 240 or 300) end     -- (300 : sa largeur, voir Build)
+    UI.FitHead()
+end
+
+function UI:UpdateBadge() return frame and frame.update end
+
 function UI:Show()
     if not frame then SafeBuild() end
+    UI:ShowUpdate()
     frame:Show()
 end
 
@@ -2167,7 +2202,7 @@ function UI:IsShown() return frame ~= nil and frame:IsShown() end
 
 function UI:Toggle()
     if not frame then SafeBuild() end
-    if frame:IsShown() then frame:Hide() else frame:Show() end
+    if frame:IsShown() then frame:Hide() else UI:ShowUpdate(); frame:Show() end
 end
 
 function UI:ResetPosition()

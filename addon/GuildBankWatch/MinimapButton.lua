@@ -161,6 +161,9 @@ local function Tooltip(self)
     GameTooltip:AddLine(ns.Tr("Clic : ouvrir ou fermer la fenêtre"), GREEN[1], GREEN[2], GREEN[3])
     GameTooltip:AddLine(ns.Tr("Glisser : déplacer le bouton autour de la carte"), GREEN[1], GREEN[2], GREEN[3])
     GameTooltip:AddLine(ns.Tr("/gbw bouton : le cacher"), 0.62, 0.62, 0.62)
+    if GBW.UpdateWaiting() then
+        GameTooltip:AddLine(ns.Tr("Nouvelle mise à jour : quitte le jeu et passe par le lanceur ou CurseForge."), 1, 0.36, 0.32, true)
+    end
     GameTooltip:Show()
 end
 
@@ -186,6 +189,9 @@ local function Broker()
             if not tip or not tip.AddLine then return end
             tip:AddLine("Guild Bank Watch", 1, 1, 1)
             tip:AddLine(ns.Tr("Clic : ouvrir ou fermer la fenêtre"), GREEN[1], GREEN[2], GREEN[3])
+            if GBW.Viewer() and GBW.UpdateWaiting() then
+                tip:AddLine(ns.Tr("Nouvelle mise à jour : quitte le jeu et passe par le lanceur ou CurseForge."), 1, 0.36, 0.32, true)
+            end
         end,
     })
     broker = ok and obj or false     -- (un objet du même nom déjà là, ou une erreur : on ne redemande pas)
@@ -249,7 +255,25 @@ local function Make()
     button:SetScript("OnHide", function(self) if dragging then StopDrag(self) end end)
     button:SetScript("OnEnter", Tooltip)
     button:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    -- la mise à jour qui attend (2.16.0) : le point rouge qui clignote, en haut à droite du logo
+    if ns.T and ns.T.RedDot then
+        local mark = CreateFrame("Frame", nil, button)
+        mark:SetSize(14, 14)
+        mark:SetPoint("TOPRIGHT", button, "TOPRIGHT", 2, 2)
+        mark:SetFrameLevel(button:GetFrameLevel() + 2)
+        mark.red = ns.T.RedDot(mark, 8)
+        mark.red.ring:SetPoint("CENTER", mark, "CENTER", 0, 0)
+        mark:SetScript("OnUpdate", function(self) self.red.Beat(GetTime()) end)
+        mark:Hide()
+        button.mark = mark
+    end
     MB.button = button
+end
+
+-- le point rouge montré ou caché (Core.lua, GBW.UpdateChanged ; et quand le bouton paraît)
+function MB.ShowUpdate()
+    if not button or not button.mark then return end
+    if GBW.Viewer() and GBW.UpdateWaiting() then button.mark:Show() else button.mark:Hide() end
 end
 
 -- montré à qui voit l'addon et ne l'a pas caché. Relu à la connexion, quand le rang, la guilde ou
@@ -269,6 +293,7 @@ function MB.Update()
     if not button then Make() end
     if type(m.angle) ~= "number" then m.angle = MB.FreeAngle() end
     if button:GetParent() == Minimap then Place(m.angle) end
+    MB.ShowUpdate()
     button:Show()
     shown = true
 end
@@ -299,6 +324,8 @@ end)
 
 ns.AddEN({
     ["Clic : ouvrir ou fermer la fenêtre"] = "Click: open or close the window",
+    ["Nouvelle mise à jour : quitte le jeu et passe par le lanceur ou CurseForge."] =
+        "Update available: quit the game and use the launcher or CurseForge.",
     ["Glisser : déplacer le bouton autour de la carte"] = "Drag: move the button around the minimap",
     ["/gbw bouton : le cacher"] = "/gbw button: hide it",
 })

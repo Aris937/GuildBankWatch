@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.15.0"
+local VERSION = "2.16.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -175,6 +175,46 @@ local function FullName(name)
 end
 GBW.FullName = FullName
 GBW.VERSION = VERSION
+
+-- La mise à jour qui attend (2.16.0). Chaque addon dit sa version avec sa présence ; la plus haute
+-- dite par quelqu'un dont le rang a accès à l'addon est gardée pour le compte (GuildBankWatchDB.newest,
+-- GBW.NoteVersion plus bas). Plus haute que la nôtre, la fenêtre et le bouton de la minicarte le
+-- disent ; une fois à jour, plus rien. Le numéro n'est jamais montré : une plus récente a pu sortir.
+-- (un champ et non une variable locale : ce fichier est à la limite des 200 de Lua)
+function GBW.Newer(a, b)          -- « 2.16.0 » plus récente que « 2.15.0 » ?
+    if type(a) ~= "string" or type(b) ~= "string" then return false end
+    local a1, a2, a3 = a:match("^(%d+)%.(%d+)%.(%d+)$")
+    local b1, b2, b3 = b:match("^(%d+)%.(%d+)%.(%d+)$")
+    if not a1 or not b1 then return false end
+    a1, a2, a3, b1, b2, b3 = tonumber(a1), tonumber(a2), tonumber(a3), tonumber(b1), tonumber(b2), tonumber(b3)
+    if a1 ~= b1 then return a1 > b1 end
+    if a2 ~= b2 then return a2 > b2 end
+    return a3 > b3
+end
+function GBW.UpdateWaiting()
+    local db = GuildBankWatchDB
+    return db ~= nil and GBW.Newer(db.newest, VERSION)
+end
+-- la version gardée n'a plus été redite depuis 14 jours (ou son heure est fausse) : oubliée. Une version
+-- qui ne sort jamais (un essai, un numéro abandonné) ne reste donc pas affichée sans fin.
+function GBW.UpdateStale()
+    local db = GuildBankWatchDB
+    if not db or db.newest == nil then return false end
+    local at, now = db.newestAt, GetServerTime()
+    if type(now) ~= "number" or now < 1600000000 then return false end     -- (l'heure du serveur pas encore sûre)
+    return type(at) ~= "number" or now - at > 14 * 86400 or at - now > 86400
+end
+-- dit à la fenêtre et au bouton qu'une mise à jour attend (ou plus) ; protégé : une erreur de
+-- l'interface est montrée mais n'arrête pas la lecture du message qui l'a apprise
+function GBW.UpdateChanged()
+    for _, call in ipairs({ { ns.UI, "ShowUpdate" }, { ns.MB, "ShowUpdate" } }) do
+        local m = call[1] and call[1][call[2]]
+        if m then
+            local ok, err = pcall(m, call[1])
+            if not ok and geterrorhandler then geterrorhandler()(err) end
+        end
+    end
+end
 
 -- Sur WoW Forever, UnitName("player") ne rend que le prénom (« Prénom ») alors que la liste de
 -- guilde, le journal de la banque et les expéditeurs des messages disent « Prénom Nom ». Notre
@@ -626,6 +666,9 @@ local function InitDB()
     local db = GuildBankWatchDB
     db.guilds = db.guilds or {}
     db.settings = db.settings or {}
+    -- (à jour, ou plus redite depuis 14 jours : plus rien)
+    if db.newest ~= nil and (not GBW.Newer(db.newest, VERSION) or GBW.UpdateStale()) then db.newest = nil end
+    if db.newest == nil then db.newestAt = nil end
     local s = db.settings
     -- La langue : une sauvegarde d'avant la 2.13.0 est celle de notre guilde, en français ; une
     -- première installation prend la langue du jeu (le français pour un jeu en français, sinon l'anglais).
@@ -2558,6 +2601,7 @@ local function ReadRoster()
     end
     if changed then GBW:InfoChanged() end
     if GBW.PostWake then GBW.PostWake() end        -- un officier vient peut-être d'arriver
+    if guild then GBW.NoteVersions(guild) end      -- une version entendue avant de connaître son rang
 end
 GBW.ReadRoster = ReadRoster
 
@@ -2616,6 +2660,37 @@ local function CanSee(name)
     return r ~= nil and r <= GuildTrust(GBW:GetGuild())
 end
 GBW.CanSee = function(name) return CanSee(name) end
+
+-- Une version entendue d'un rang qui a accès à l'addon (2.16.0) : gardée si elle est plus récente que
+-- la nôtre et que celle déjà gardée (ou que celle-ci n'a plus été redite depuis 14 jours) ; redite,
+-- son heure est remise à maintenant. La première fois, la fenêtre et le bouton le disent.
+function GBW.NoteVersion(v)
+    local db = GuildBankWatchDB
+    if not db or not GBW.Newer(v, VERSION) then return end
+    local now = GetServerTime()
+    if db.newest == v then db.newestAt = now; return end
+    if GBW.Newer(db.newest, v) and not GBW.UpdateStale() then return end
+    local was = GBW.UpdateWaiting()
+    db.newest, db.newestAt = v, now
+    if not was then GBW.UpdateChanged() end
+end
+-- les présences entendues pendant cette session avant de connaître le rang de leur auteur, relues à
+-- chaque lecture de la liste de guilde. Seulement elles : une version dite autrefois par quelqu'un dont
+-- le rang n'avait pas accès (un membre) n'est jamais crue plus tard, même s'il est promu entre-temps ;
+-- sa prochaine présence le sera.
+GBW.unranked = {}
+function GBW.NoteVersions(guild)
+    local wait = GBW.unranked
+    if not guild or next(wait) == nil then return end
+    local limit = GuildTrust(guild)
+    for name, v in pairs(wait) do
+        local r = rosterRank[name]
+        if r ~= nil then
+            wait[name] = nil
+            if r <= limit then GBW.NoteVersion(v) end
+        end
+    end
+end
 
 local function CanSetTrust(name)
     local r = (name == Me()) and MyRank() or RankNow(name)
@@ -3224,6 +3299,11 @@ local function OnAddonMessage(prefix, text, channel, sender)
         if f[1] == "P3" and guild then
             local v = f[5]
             guild.vers[s] = (v and v:match("^%d+%.%d+%.%d+$")) and v or "old"
+            -- une version plus récente que la nôtre, crue seulement d'un rang qui a accès à l'addon ; son
+            -- rang encore inconnu (la liste de guilde pas encore lue, un nouveau venu) : mise de côté pour
+            -- cette session et relue à la lecture de la liste de guilde (GBW.NoteVersions)
+            if CanSee(s) then GBW.NoteVersion(guild.vers[s])
+            elseif channel == "GUILD" and rosterRank[s] == nil then GBW.unranked[s] = guild.vers[s] end
             -- nos tirages de la loterie (Lottery.lua), une fois sa version connue ; f[6] est la marque
             -- de sa connexion : à une nouvelle, ce qu'on lui a envoyé avant a pu se perdre
             if GBW.ShareDraws then GBW.ShareDraws(s, (channel == "GUILD") and f[6] or nil) end
@@ -3543,7 +3623,8 @@ local function Command(msg)
                     if v == GBW.VERSION then same = same + 1
                     else
                         older = older + 1
-                        if CanSee(name) then names[#names + 1] = GBW.Short(name) end
+                        -- (seulement ceux qui sont derrière nous : pas ceux déjà passés à une plus récente)
+                        if CanSee(name) and (v == "old" or GBW.Newer(GBW.VERSION, v)) then names[#names + 1] = GBW.Short(name) end
                     end
                 end
             end

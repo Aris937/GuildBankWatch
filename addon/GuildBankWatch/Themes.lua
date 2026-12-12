@@ -530,6 +530,78 @@ function T.WatchPill(parent, onClick)
     return b
 end
 
+-- « Nouvelle mise à jour » (2.16.0) : un point rouge qui luit et clignote, et le mot, sans numéro (une
+-- plus récente a pu sortir depuis). Caché tant qu'aucune mise à jour n'attend (GBW.UpdateWaiting).
+-- Thème Doré : dans la barre du titre, à gauche de l'engrenage ; Simple : dans l'en-tête, avant la recherche.
+local UPD_RED, UPD_RING = hex("e53935"), hex("5a2222")
+local UPD_PERIOD = 1.4               -- un battement, en secondes
+-- le battement : 0 (éteint) à 1 (plein), doux à l'aller comme au retour
+function T.Pulse(t)
+    local k = 0.5 - 0.5 * math.cos(((t or 0) % UPD_PERIOD) / UPD_PERIOD * 2 * math.pi)
+    return k * k * (3 - 2 * k)
+end
+-- le point rouge, sa lueur et son battement (aussi sur le bouton de la minicarte, MinimapButton.lua)
+function T.RedDot(parent, size)
+    local d = {}
+    d.glow = parent:CreateTexture(nil, "OVERLAY", nil, 2)
+    d.glow:SetTexture(MEDIA .. "Halo")
+    d.glow:SetSize(size * 3.6, size * 3.6)
+    d.glow:SetBlendMode("ADD")
+    d.glow:SetVertexColor(1, 0.20, 0.16, 1)
+    d.ring = T.Disc(parent, size + 4, UPD_RING, "OVERLAY", 0)
+    d.dot = T.Disc(parent, size, UPD_RED, "OVERLAY", 1)
+    d.dot:SetPoint("CENTER", d.ring, "CENTER", 0, 0)
+    d.glow:SetPoint("CENTER", d.ring, "CENTER", 0, 0)
+    function d.Beat(t)
+        local k = T.Pulse(t)
+        d.glow:SetAlpha(0.10 + 0.90 * k)
+        d.dot:SetAlpha(0.55 + 0.45 * k)
+    end
+    return d
+end
+function T.UpdateBadge(parent)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetHeight(T.dore and 22 or 26)
+    if T.dore then
+        b.ring = T.Round(b, 0, 11, "BACKGROUND", 1)
+        b.fill = T.Round(b, -1, 10, "BACKGROUND", 2)
+        b.ring:SetColor(WATCH_RING)
+        b.fill:SetColor(WATCH_BG)
+    else
+        b.fill = W.Rect(b, { 0.94, 0.44, 0.44, 0.08 }, "BACKGROUND")
+        b.fill:SetAllPoints()
+        W.Border(b, { 0.94, 0.44, 0.44, 0.38 })
+    end
+    b.red = T.RedDot(b, 8)
+    b.red.ring:SetPoint("LEFT", b, "LEFT", 8, 0)
+    b.label = W.Text(b, T.dore and F.small or F.body, hex("f2f2f2"))
+    b.label:SetPoint("LEFT", b, "LEFT", 26, T.dore and 0.5 or 0)
+    W.Label(b.label, "Nouvelle mise à jour")
+    -- la largeur suit le mot tel qu'il est mesuré (la langue peut changer, la police arriver après)
+    function b:Fit()
+        local w = math.floor((self.label:GetStringWidth() or 0) + 38)
+        if w < 80 then w = 160 end
+        if w ~= self.fitted then self.fitted = w; self:SetWidth(w) end
+    end
+    b:SetScript("OnUpdate", function(self)
+        self:Fit()
+        self.red.Beat(GetTime())
+    end)
+    b:SetScript("OnEnter", function(self)
+        if T.dore then self.fill:SetColor(WATCH_HOT); self.ring:SetColor(WATCH_HOT_RING) end
+        W.Tip(self, { "Nouvelle mise à jour", "Une version plus récente de Guild Bank Watch est sortie.",
+            "Quitte le jeu, mets l'addon à jour avec le lanceur ou CurseForge, puis relance le jeu." }, "ANCHOR_BOTTOM")
+    end)
+    b:SetScript("OnLeave", function(self)
+        if T.dore then self.fill:SetColor(WATCH_BG); self.ring:SetColor(WATCH_RING) end
+        W.Untip(self)
+    end)
+    b:Fit()
+    b.red.Beat(0)
+    b:Hide()
+    return b
+end
+
 
 -- ---------------------------------------------------------------------------
 -- La vue Onglets : une carte par onglet de la banque, et l'or
@@ -687,6 +759,9 @@ function T.Chrome(f, ctx)
         out.gear = ctx.gear(tb)
         out.gear:SetPoint("RIGHT", close, "LEFT", -4, 0)
     end
+    -- la mise à jour qui attend (2.16.0), à gauche de l'engrenage
+    out.update = T.UpdateBadge(tb)
+    out.update:SetPoint("RIGHT", out.gear or close, "LEFT", -10, 0)
 
     -- le sceau, à cheval sur le coin
     local seal = CreateFrame("Frame", nil, f)
@@ -807,6 +882,10 @@ ns.AddEN({
     ["one\1%s fois"] = "once",
     ["gualeux détecté"] = "leech detected",
     ["gualeux détectés"] = "leeches detected",
+    ["Nouvelle mise à jour"] = "Update available",
+    ["Une version plus récente de Guild Bank Watch est sortie."] = "A newer version of Guild Bank Watch is out.",
+    ["Quitte le jeu, mets l'addon à jour avec le lanceur ou CurseForge, puis relance le jeu."] =
+        "Quit the game, update the addon with the launcher or CurseForge, then start the game again.",
     ["Exporter en CSV"] = "Export to CSV",
     ["Les lignes affichées, pour un tableur."] = "The entries on screen, for a spreadsheet.",
     ["Rechercher un joueur ou un objet"] = "Search players or items",

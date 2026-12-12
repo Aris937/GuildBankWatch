@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.16.0
+
+Bug fixes and a new in-game notification that tells you when an update is available.
+
+Correctifs de bugs et ajout d'une notification en jeu pour prévenir d'une mise à jour.
+
 ## 2.15.0
 
 Guild Bank Watch now also shows up in LibDataBroker bars such as Titan Panel or Bazooka. The minimap button doesn't change. The /gbw help and the jackpot tab now name the ranks with addon access instead of the officers.
