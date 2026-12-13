@@ -587,11 +587,17 @@ function St.Make(row)
             local ago = St.Ago(p)
             if ago ~= "" then tt:AddLine(p.on and Tr("En ligne") or Tf("Dernière connexion %s", ago), 0.8, 0.82, 0.86) end
             tt:AddLine(" ")
-            tt:AddLine(Tr("Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
+            tt:AddLine(Tr((St.mode == "profs" and St.RecipeProf and St.RecipeProf(p)) and "Clic : voir ses recettes." or "Clic : ouvrir la fiche."), 0.55, 0.58, 0.64)
         end, "ANCHOR_CURSOR")
     end)
     row:SetScript("OnLeave", function(self) self.hl:Hide(); W.Untip(self) end)
-    row:SetScript("OnClick", function(self) if self.datum then UI:Open("profile", self.datum.key) end end)
+    -- (2.18.0) dans les métiers, un clic ouvre les recettes du joueur (Recipes.lua)
+    row:SetScript("OnClick", function(self)
+        local p = self.datum
+        if not p then return end
+        local prof = St.mode == "profs" and St.RecipeProf and St.RecipeProf(p)
+        if prof then UI:Open("recipes", { key = p.key, prof = prof }) else UI:Open("profile", p.key) end
+    end)
     if St.pos then UI.PlaceCells(row, St.COLS, St.pos, T.LEFT) end
 end
 

@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.18.0
+
+New: officers can see each member's recipes. To share yours, open each of your profession windows once in game.
+
+Nouveau : les officiers peuvent voir les recettes de chaque membre. Pour partager les tiennes, ouvre une fois chacune de tes fenêtres de métier en jeu.
+
 ## 2.17.2
 
 Bug fix.

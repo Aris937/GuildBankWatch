@@ -2026,7 +2026,7 @@ local function Build()
     -- toutes les vues essayées, pour que SafeBuild reprenne le thème Simple comme avant
     UI.dead, UI.ghost = {}, {}
     local failed, why
-    for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile" }) do
+    for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile", "recipes" }) do
         local v = V[key]
         local ok, err = UI.Try(key, function() v:Build(f.content) end, T.dore)
         if not ok then
@@ -2043,7 +2043,7 @@ local function Build()
     f:SetScript("OnShow", function()
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
         UI:Layout()
-        UI:Open(S.view, S.profile)
+        UI:Open(S.view, S.view == "recipes" and S.recipes or S.profile)
     end)
     f:SetScript("OnHide", function() W.CloseMenu(); UI:CloseExport() end)
     f:SetScript("OnSizeChanged", function() UI:Layout() end)
@@ -2113,9 +2113,18 @@ function UI:Open(view, arg)
             S.profile = arg
         end
     end
+    -- (2.18.0) les recettes d'un joueur (Recipes.lua) : arg = { key, prof } ; Retour revient à la vue d'où
+    -- l'on vient. Sans joueur : Statistiques
+    if view == "recipes" then
+        if not arg then view = "stats" else
+            if S.view ~= "profile" and S.view ~= "recipes" then S.back = S.view end
+            if arg ~= S.recipes then arg.keep = nil end
+            S.recipes = arg
+        end
+    end
     S.view = view
     if ns.Set then ns.Set:Close() end      -- (changer de vue ferme les Réglages)
-    for k, b in pairs(navTabs) do b:SetActive(k == view or (view == "profile" and k == S.back)) end
+    for k, b in pairs(navTabs) do b:SetActive(k == view or ((view == "profile" or view == "recipes") and k == S.back)) end
     -- (2.17.2) les autres cachées d'abord, la vue montrée ensuite : rien ne dépend plus de l'ordre de pairs
     for k, v in pairs(V) do if k ~= view and v.root then v.root:Hide() end end
     for k, g in pairs(UI.ghost) do if k ~= view then g:Hide() end end
@@ -2123,11 +2132,11 @@ function UI:Open(view, arg)
     elseif not UI.dead[view] and V[view] and V[view].root then V[view].root:Show() end
     if (view == "history" or view == "profile") and not UI.dead[view] then frame.csv:Show() else frame.csv:Hide() end
     -- la Loterie a sa propre période, les Statistiques n'en ont pas : celle de la fenêtre n'y sert pas
-    for _, p in ipairs(frame.periodBox or {}) do if view == "lottery" or view == "stats" then p:Hide() else p:Show() end end
+    for _, p in ipairs(frame.periodBox or {}) do if view == "lottery" or view == "stats" or view == "recipes" then p:Hide() else p:Show() end end
     UI.FitPeriod()
     -- thème Doré : pas de recherche sur la fiche (sa bande d'outils est la ligne du joueur) ni sur les onglets
     if frame.chrome then
-        if view == "tabs" or view == "profile" then frame.search:Hide() else frame.search:Show() end
+        if view == "tabs" or view == "profile" or view == "recipes" then frame.search:Hide() else frame.search:Show() end
     end
     UI:CloseExport()
     self:Refresh()

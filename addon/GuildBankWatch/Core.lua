@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.17.2"
+local VERSION = "2.18.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -1705,6 +1705,7 @@ GBW.ScheduleRefresh = ScheduleRefresh
 GBW.TOL = TOL
 GBW.Me = Me
 GBW.HPREFIX = HPREFIX
+GBW.PREFIX = PREFIX               -- (les recettes, RecipeShare.lua)
 
 -- Un déplacement entre onglets peut apparaître dans le journal des 2 onglets.
 local function IsMoveMirror(guild, s, tab)
@@ -2720,6 +2721,7 @@ local function IsTrusted(sender)
 end
 GBW.IsTrusted = IsTrusted
 GBW.RankOf = function(name) return rosterRank[name] end
+GBW.InRoster = function(name) return RankNow(name) ~= nil end      -- (la liste de guilde relue s'il le faut)
 
 -- Une ligne non vérifiée compte comme vérifiée tant que celui qui l'a lue de ses yeux est dans les
 -- rangs de confiance (/gbw trust). Rien n'est réécrit dans l'archive : le réglage remis, elle
@@ -2787,6 +2789,7 @@ local function OnlineViewers()
     return out
 end
 GBW.OnlineViewers = OnlineViewers
+GBW.Online = Online               -- (les recettes, RecipeShare.lua)
 
 -- Un morceau de journal part en messages privés d'addon (invisibles dans la discussion) aux
 -- officiers connectés quand il commence (item.to), un message à la fois chez chacun. Sans officier
@@ -2858,13 +2861,13 @@ local function SendOne()
         if ok or item.tries >= 30 then table.remove(sendQueue, 1) end
         return
     end
-    -- rien à envoyer maintenant : le ticker s'arrête, et repart avec le prochain morceau ou le
-    -- prochain joueur entendu
-    if SendPost() ~= "sent" and sendTicker then sendTicker:Cancel(); sendTicker = nil end
+    -- rien à envoyer maintenant : les recettes (RecipeShare.lua), qui passent après tout le reste ; sinon le
+    -- ticker s'arrête, et repart avec le prochain morceau ou le prochain joueur entendu
+    if SendPost() ~= "sent" and not (GBW.SendLow and GBW.SendLow()) and sendTicker then sendTicker:Cancel(); sendTicker = nil end
 end
 
 local function StartSender()
-    if sendTicker or (#sendQueue == 0 and #postQueue == 0) then return end
+    if sendTicker or (#sendQueue == 0 and #postQueue == 0 and not (GBW.LowPending and GBW.LowPending())) then return end
     sendTicker = C_Timer.NewTicker(SEND_INTERVAL, SendOne)
 end
 GBW.PostWake = function() viewersAt = -1000; StartSender() end
@@ -2972,7 +2975,9 @@ local function SayPresent()
         local own = ("000000" .. (tostring({}):match("(%x+)%s*$") or "")):sub(-6)
         GBW.nonce = tostring(id):gsub("[^%w%-]", "") .. "." .. (GetServerTime() % 100000) .. "." .. own
     end
-    sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. VERSION .. "\t" .. GBW.nonce,
+    -- (2.18.0 : puis la date du dernier changement de nos recettes, RecipeShare.lua, vide sans recette)
+    sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. VERSION .. "\t" .. GBW.nonce
+        .. "\t" .. (GBW.RecipeStamp and GBW.RecipeStamp() or ""),
         at = GetServerTime() }
     StartSender()
 end
@@ -3250,7 +3255,8 @@ local function OnAddonMessage(prefix, text, channel, sender)
     -- Me) : elle seule porte le nombre tiré à notre connexion. Plus sûr que la liste de guilde
     -- quand plusieurs joueurs connectés ont notre prénom, notre rang et notre classe.
     if s and s ~= GBW.fullName and GBW.nonce and prefix == PREFIX and channel == "GUILD" and type(text) == "string"
-        and text:sub(1, 3) == "P3\t" and text:sub(-#GBW.nonce - 1) == "\t" .. GBW.nonce then
+        and text:sub(1, 3) == "P3\t" and (text:sub(-#GBW.nonce - 1) == "\t" .. GBW.nonce
+            or text:find("\t" .. GBW.nonce .. "\t", 1, true)) then        -- (2.18.0 : un champ après la marque)
         -- (seulement si cet expéditeur porte notre prénom et, dans la liste de guilde, notre rang :
         -- un membre au même prénom qui renverrait notre présence ne prend pas notre place ; tant
         -- que la liste n'est pas lue, le nom attend que ReadRoster tranche)
@@ -3307,6 +3313,8 @@ local function OnAddonMessage(prefix, text, channel, sender)
             -- nos tirages de la loterie (Lottery.lua), une fois sa version connue ; f[6] est la marque
             -- de sa connexion : à une nouvelle, ce qu'on lui a envoyé avant a pu se perdre
             if GBW.ShareDraws then GBW.ShareDraws(s, (channel == "GUILD") and f[6] or nil) end
+            -- ses recettes, s'il en a changé depuis ce que nous avons (RecipeShare.lua)
+            if GBW.HeardRecipes then GBW.HeardRecipes(s, f[7], channel, f[6]) end
         end
         if channel == "GUILD" then
             TakeTrust(s, f, f[1] == "P3")
@@ -3317,6 +3325,11 @@ local function OnAddonMessage(prefix, text, channel, sender)
     -- les choix des officiers, en privé seulement
     if f[1] == "V3" then
         if channel == "WHISPER" and f[2] then GBW.TakeVerdicts(s, f[2]) end
+        return
+    end
+    -- les recettes, en privé seulement (RecipeShare.lua) : leur demande va aussi à un membre
+    if f[1] == "R3" or f[1] == "Q3" or f[1] == "M3" then
+        if GBW.TakeRecipeMsg then GBW.TakeRecipeMsg(s, f, channel) end
         return
     end
     -- les tirages de la loterie, en privé seulement (Lottery.lua)
