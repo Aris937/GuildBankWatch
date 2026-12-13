@@ -238,6 +238,7 @@ end
 
 function R.Make(row)
     row.hl:SetAlpha(0)            -- (chaque recette a son propre survol)
+    if row.mark then row.mark:SetAlpha(0) end
     row.band = W.Rect(row, T.dore and T.HEAD_BG or { 0, 0, 0, 0 }, "BACKGROUND", 1)
     row.band:SetAllPoints()
     row.line = W.Rect(row, T.dore and T.HEAD_LINE or C.line, "BORDER")

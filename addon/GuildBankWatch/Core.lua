@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.18.0"
+local VERSION = "2.18.2"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -175,6 +175,11 @@ local function FullName(name)
 end
 GBW.FullName = FullName
 GBW.VERSION = VERSION
+-- (2.18.1) une version d'essai, donnée par le lanceur seulement : elle se dit « 2.18.0 » aux autres, pour
+-- que ceux qui ne peuvent pas la recevoir (CurseForge) ne voient pas « Nouvelle mise à jour ». false : une
+-- version comme les autres, qui dit son vrai numéro (false et pas nil : GBW est un cadre du jeu). À
+-- remettre à false dès qu'elle sort partout (fait en 2.18.2, publiée partout).
+GBW.SAID = false
 
 -- La mise à jour qui attend (2.16.0). Chaque addon dit sa version avec sa présence ; la plus haute
 -- dite par quelqu'un dont le rang a accès à l'addon est gardée pour le compte (GuildBankWatchDB.newest,
@@ -248,6 +253,9 @@ function GBW.Short(name)
     if not s then
         local base, realm = name:match("^([^%-]+)%-(.+)$")
         if base and realm == Realm() then s = base else s = name end
+        -- (2.18.1) un royaume vide (WoW Forever n'en donne plus : les clés sont « Prénom Nom- ») : sans
+        -- le tiret qui reste
+        if #s > 1 and s:sub(-1) == "-" then s = s:sub(1, -2) end
         shortCache[name] = s
     end
     return s
@@ -2976,7 +2984,7 @@ local function SayPresent()
         GBW.nonce = tostring(id):gsub("[^%w%-]", "") .. "." .. (GetServerTime() % 100000) .. "." .. own
     end
     -- (2.18.0 : puis la date du dernier changement de nos recettes, RecipeShare.lua, vide sans recette)
-    sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. VERSION .. "\t" .. GBW.nonce
+    sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. (GBW.SAID or VERSION) .. "\t" .. GBW.nonce
         .. "\t" .. (GBW.RecipeStamp and GBW.RecipeStamp() or ""),
         at = GetServerTime() }
     StartSender()
@@ -3464,6 +3472,9 @@ GBW:SetScript("OnEvent", function(self, event, ...)
             StartSender()
         end
     elseif event == "PLAYER_LOGIN" then
+        -- (2.18.1) le gestionnaire d'erreurs du jeu suivi dès la connexion (UI.Watch), pas seulement
+        -- une fois la fenêtre ouverte
+        if ns.UI and ns.UI.Watch then pcall(ns.UI.Watch) end
         -- (l'identifiant du personnage peut manquer au chargement de l'addon : le nom gardé sous lui
         -- est relu ici)
         if not GBW.fullName and GuildBankWatchDB and GuildBankWatchDB.fullNames then
@@ -3633,11 +3644,11 @@ local function Command(msg)
             for name, t in pairs(guild.addon) do
                 local v = guild.vers[name]
                 if v and now - t <= 7 * 86400 and name ~= Me() then
-                    if v == GBW.VERSION then same = same + 1
+                    if v == (GBW.SAID or GBW.VERSION) then same = same + 1       -- (la version dite : celle des autres comme nous)
                     else
                         older = older + 1
                         -- (seulement ceux qui sont derrière nous : pas ceux déjà passés à une plus récente)
-                        if CanSee(name) and (v == "old" or GBW.Newer(GBW.VERSION, v)) then names[#names + 1] = GBW.Short(name) end
+                        if CanSee(name) and (v == "old" or GBW.Newer(GBW.SAID or GBW.VERSION, v)) then names[#names + 1] = GBW.Short(name) end
                     end
                 end
             end

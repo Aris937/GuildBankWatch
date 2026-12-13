@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.18.2
+
+Urgent fix for blank tabs with the "Simple" theme.
+
+Correctif urgent des onglets vides avec le thème « Simple ».
+
 ## 2.18.0
 
 New: officers can see each member's recipes. To share yours, open each of your profession windows once in game.

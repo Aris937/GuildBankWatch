@@ -38,6 +38,12 @@ local C = {
     btnEdge = { 1, 1, 1, 0.11 },          -- un bouton, un filtre
     btnEdgeHot = { 1, 1, 1, 0.26 },       -- au survol
     cardEdge = { 1, 1, 1, 0.07 },         -- une carte, un panneau
+    -- le polish du thème Simple (2.18.1)
+    sheen = { 1, 1, 1, 0.045 },           -- le reflet d'un pixel sous le bord du haut d'une carte, de l'en-tête
+    mark = { 0.87, 0.71, 0.38, 0.85 },    -- le trait doré à gauche de la ligne survolée
+    wash = { 0.87, 0.71, 0.38, 0.065 },   -- le voile doré derrière l'onglet ouvert
+    washHot = { 1, 1, 1, 0.03 },          -- le voile d'un onglet survolé
+    thumbHot = { 1, 1, 1, 0.30 },         -- la barre de défilement survolée
 }
 W.C = C
 
@@ -101,6 +107,14 @@ function W.Border(f, c, layer)
     edge("TOPLEFT", "BOTTOMLEFT", 1, nil)
     edge("TOPRIGHT", "BOTTOMRIGHT", 1, nil)
     function b:SetColor(col) for i = 1, 4 do W.Paint(self[i], col) end end
+    -- (2.18.1) thème Simple : une carte ou un panneau (son bord est C.cardEdge) a un reflet clair d'un
+    -- pixel sous son bord du haut
+    if c == C.cardEdge and not W.dore then
+        b.sheen = W.Rect(f, C.sheen, layer or "BORDER", 1)
+        b.sheen:SetPoint("TOPLEFT", 1, -1)
+        b.sheen:SetPoint("TOPRIGHT", -1, -1)
+        b.sheen:SetHeight(1)
+    end
     return b
 end
 
@@ -319,6 +333,11 @@ function W.NavTab(parent, label, onClick, red)
     b.line:SetPoint("BOTTOMRIGHT", -8, 0)
     b.line:SetHeight(2)
     b.line:Hide()
+    -- (2.18.1) un voile derrière l'onglet : doré quand il est ouvert, à peine clair au survol
+    b.wash = W.Rect(b, C.wash, "BACKGROUND")
+    b.wash:SetPoint("TOPLEFT", 8, -6)
+    b.wash:SetPoint("BOTTOMRIGHT", -8, 0)
+    b.wash:Hide()
     b.badge = CreateFrame("Frame", nil, b)
     b.badge:SetSize(18, 15)
     b.badge.bg = W.Rect(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 })
@@ -328,13 +347,19 @@ function W.NavTab(parent, label, onClick, red)
     b.badge.text:SetPoint("CENTER", 0, 0)
     b.badge:SetPoint("LEFT", b.label, "RIGHT", 6, 0)
     b.badge:Hide()
-    b:SetScript("OnEnter", function(self) if not self.active then W.Color(self.label, self.ink.on) end end)
-    b:SetScript("OnLeave", function(self) if not self.active then W.Color(self.label, self.ink.off) end end)
+    b:SetScript("OnEnter", function(self)
+        if not self.active then W.Color(self.label, self.ink.on); W.Paint(self.wash, C.washHot); self.wash:Show() end
+    end)
+    b:SetScript("OnLeave", function(self)
+        if not self.active then W.Color(self.label, self.ink.off); self.wash:Hide() end
+    end)
     b:SetScript("OnClick", function(self) onClick(self) end)
     function b:SetActive(on)
         self.active = on
         W.Color(self.label, on and self.ink.on or self.ink.off)
         if on then self.line:Show() else self.line:Hide() end
+        W.Paint(self.wash, C.wash)
+        if on then self.wash:Show() else self.wash:Hide() end
     end
     -- text : la clé du nom de l'onglet (traduite ici, et relue au changement de langue)
     function b:SetLabel(text, count)
@@ -449,6 +474,11 @@ function W.List(parent, rowH, make, fill)
     thumb.bg:SetPoint("TOPLEFT", dore and 1 or 2, 0)
     thumb.bg:SetPoint("BOTTOMRIGHT", dore and -1 or -2, 0)
     L.track, L.thumb = track, thumb
+    -- (2.18.1) thème Simple : la barre s'éclaire sous la souris
+    if not dore then
+        thumb:SetScript("OnEnter", function(self) W.Paint(self.bg, C.thumbHot) end)
+        thumb:SetScript("OnLeave", function(self) W.Paint(self.bg, C.thumb) end)
+    end
 
     function L:Visible()
         return math.max(1, math.floor((self:GetHeight() or 0) / self.rowH))
@@ -483,6 +513,19 @@ function W.List(parent, rowH, make, fill)
             row.hl = W.Rect(row, C.hover, "BACKGROUND", 1)
             row.hl:SetAllPoints()
             row.hl:Hide()
+            -- (2.18.1) thème Simple : un trait doré à gauche de la ligne survolée ; il suit le survol
+            -- (row.hl montré ou caché par chaque vue), sans rien changer dans les vues
+            if not dore then
+                local hl, mark = row.hl, W.Rect(row, C.mark, "BACKGROUND", 2)
+                mark:SetPoint("TOPLEFT")
+                mark:SetPoint("BOTTOMLEFT")
+                mark:SetWidth(2)
+                mark:Hide()
+                row.mark = mark
+                local show, hide = hl.Show, hl.Hide
+                function hl:Show() show(self); mark:Show() end
+                function hl:Hide() hide(self); mark:Hide() end
+            end
             row.list = self
             make(row)
             self.rows[i] = row

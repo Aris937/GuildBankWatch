@@ -1829,16 +1829,42 @@ UI.PAD, UI.Header, UI.PlaceCells, UI.ColumnPos, UI.ClassColor = PAD, Header, Pla
 -- envoyées avec les logs). Jamais rien dans la discussion du jeu (elle ne doit pas se
 -- remplir de messages d'erreur). quiet : seulement gardée (le thème, que SafeBuild remplace ou relance)
 UI.said, UI.dead, UI.ghost, UI.seen = {}, {}, {}, {}
+function UI.Keep(key, e)
+    local msg = tostring(e)
+    if type(GuildBankWatchDB) == "table" and (UI.kept or 0) < 5 and not UI.seen[msg] then
+        UI.seen[msg] = true
+        if not UI.kept then UI.kept = 0; GuildBankWatchDB.lastErrors = {} end
+        UI.kept = UI.kept + 1
+        GuildBankWatchDB.lastErrors[UI.kept] = { t = time(), version = GBW.VERSION, theme = T.name, view = key,
+            msg = msg, stack = debugstack and debugstack() or nil }
+    end
+end
+-- (2.18.1) les erreurs de l'addon qui ne passent pas par UI.Try (un script OnShow ou OnUpdate, une
+-- minuterie, un évènement) : le gestionnaire d'erreurs du jeu les reçoit ; il est gardé tel quel et appelé
+-- comme avant, on y lit seulement au passage celles qui nomment l'addon, gardées dans la sauvegarde sous
+-- « jeu ». Rien si un autre addon tient déjà le gestionnaire (BugGrabber le verrouille) ou si le jeu ne le
+-- permet pas. Jamais rien dans la discussion.
+function UI.Watch()
+    if UI.watching or not (geterrorhandler and seterrorhandler) then return end
+    local old = geterrorhandler()
+    if type(old) ~= "function" then return end
+    UI.watching = true
+    local function watch(...)
+        pcall(function(e)
+            local msg = tostring(e)
+            if msg:find("GuildBankWatch", 1, true) then UI.Keep("jeu", msg) end
+        end, ...)
+        return old(...)
+    end
+    -- (un autre addon peut avoir remplacé seterrorhandler par une fonction qui ne fait rien : suivi
+    -- seulement si le jeu rend bien notre fonction)
+    local set = pcall(seterrorhandler, watch)
+    local got, now = pcall(geterrorhandler)
+    UI.watching = set and got and now == watch
+end
 function UI.Try(key, fn, quiet)
     local ok, err = xpcall(fn, function(e)
-        local msg = tostring(e)
-        if type(GuildBankWatchDB) == "table" and (UI.kept or 0) < 5 and not UI.seen[msg] then
-            UI.seen[msg] = true
-            if not UI.kept then UI.kept = 0; GuildBankWatchDB.lastErrors = {} end
-            UI.kept = UI.kept + 1
-            GuildBankWatchDB.lastErrors[UI.kept] = { t = time(), version = GBW.VERSION, theme = T.name, view = key,
-                msg = msg, stack = debugstack and debugstack() or nil }
-        end
+        UI.Keep(key, e)
         if not quiet and not UI.said[key] then
             local handler = geterrorhandler and geterrorhandler()
             if handler then pcall(handler, e) end
@@ -1924,6 +1950,7 @@ local function Build()
         f.bg = W.Rect(f, C.bg)
         f.bg:SetAllPoints()
         W.Border(f, { 1, 1, 1, 0.10 })
+        T.Ring(f, { 0, 0, 0, 0.55 }, 1)       -- (2.18.1) un liseré sombre autour : la fenêtre se détache du jeu
 
         -- en-tête : on déplace la fenêtre en le tirant
         local head = CreateFrame("Frame", nil, f)
@@ -1936,6 +1963,10 @@ local function Build()
         head:SetScript("OnDragStop", function() f:StopMovingOrSizing(); SavePos() end)
         head.bg = W.Rect(head, C.bar)
         head.bg:SetAllPoints()
+        head.sheen = W.Rect(head, C.sheen, "BORDER")      -- (2.18.1) un reflet d'un pixel en haut de l'en-tête
+        head.sheen:SetPoint("TOPLEFT", 1, -1)
+        head.sheen:SetPoint("TOPRIGHT", -1, -1)
+        head.sheen:SetHeight(1)
         local mark = W.Rect(head, C.accent, "ARTWORK")
         mark:SetSize(3, 24)
         mark:SetPoint("LEFT", 16, 0)
@@ -1994,6 +2025,9 @@ local function Build()
         foot:SetHeight(FOOT_H)
         foot.bg = W.Rect(foot, C.bar)
         foot.bg:SetAllPoints()
+        foot.line = W.Line(foot)                          -- (2.18.1) un filet au-dessus du pied
+        foot.line:SetPoint("TOPLEFT")
+        foot.line:SetPoint("TOPRIGHT")
         f.status = W.Text(foot, F.small, C.muted)
         f.status:SetPoint("LEFT", 22, 0)
         local hit = CreateFrame("Frame", nil, foot)
@@ -2040,9 +2074,13 @@ local function Build()
         if not ok and T.dore then error(err ~= nil and err or "?", 0) end
     end
 
+    -- (2.18.1) la vue est ouverte même si ce qui la précède casse
     f:SetScript("OnShow", function()
-        if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
-        UI:Layout()
+        UI.Try("fenetre:ouverture", function()
+            UI.Reseat()                                -- (2.18.2) la zone des vues placée par le jeu
+            if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
+            UI:Layout()
+        end)
         UI:Open(S.view, S.view == "recipes" and S.recipes or S.profile)
     end)
     f:SetScript("OnHide", function() W.CloseMenu(); UI:CloseExport() end)
@@ -2067,6 +2105,28 @@ local function SafeBuild()
     Build()
 end
 
+-- (2.18.2) La zone des vues remise sur ses propres ancres, les mêmes. Dans WoW Forever, en thème Simple,
+-- elle restait sans place ni taille dès la première ouverture (2 chargements sur 2 dans l'essai) (IsRectValid faux, largeur 0) alors que la barre des onglets et le pied, ses
+-- ancres, étaient bien placés : aucune vue n'était dessinée, les onglets restaient vides (et la réparation
+-- de la 2.18.1, qui raccrochait la vue à cette zone, ne pouvait rien). La raccrocher aux mêmes points
+-- suffit pour que le jeu la place (essayé en jeu le 2026-12-13). Thème Simple et Doré : ses points sont
+-- relus tels qu'ils sont.
+function UI.Reseat()
+    local c = frame and frame.content
+    if not c or not c.GetNumPoints then return end
+    local n = c:GetNumPoints()
+    if type(n) ~= "number" or n < 1 then return end
+    local pts = {}
+    for i = 1, n do
+        local p = { c:GetPoint(i) }
+        if type(p[1]) ~= "string" then return end          -- (un point illisible : rien n'est touché)
+        pts[i] = p
+    end
+    c:ClearAllPoints()
+    for _, p in ipairs(pts) do c:SetPoint(p[1], p[2], p[3], p[4], p[5]) end
+    return true
+end
+
 function UI:Layout()
     if not frame then return end
     -- (2.17.2) une vue qui casse ici ne prive plus les autres de leur mise en page (ni la fenêtre de
@@ -2074,8 +2134,7 @@ function UI:Layout()
     for k, v in pairs(V) do
         if not UI.dead[k] then UI.Try(k, function() v:Layout(); if v.list then v.list:Layout() end end) end
     end
-    UI.FitPeriod()
-    UI.FitHead()
+    UI.Try("fenetre:entete", function() UI.FitPeriod(); UI.FitHead() end)
 end
 
 -- Thème Simple : la ligne de la guilde, sous le titre, s'arrête avant le bandeau de la mise à jour ou la
@@ -2123,23 +2182,182 @@ function UI:Open(view, arg)
         end
     end
     S.view = view
-    if ns.Set then ns.Set:Close() end      -- (changer de vue ferme les Réglages)
-    for k, b in pairs(navTabs) do b:SetActive(k == view or ((view == "profile" or view == "recipes") and k == S.back)) end
+    -- (2.18.1) chaque morceau à part (UI.Try) : la vue est montrée et rafraîchie même si les onglets, la
+    -- période ou l'en-tête cassent, et leur erreur est gardée
+    UI.Try("ouvrir:onglets", function()
+        if ns.Set then ns.Set:Close() end      -- (changer de vue ferme les Réglages)
+        for k, b in pairs(navTabs) do b:SetActive(k == view or ((view == "profile" or view == "recipes") and k == S.back)) end
+    end)
     -- (2.17.2) les autres cachées d'abord, la vue montrée ensuite : rien ne dépend plus de l'ordre de pairs
-    for k, v in pairs(V) do if k ~= view and v.root then v.root:Hide() end end
-    for k, g in pairs(UI.ghost) do if k ~= view then g:Hide() end end
-    if UI.ghost[view] then UI.ghost[view]:Show()
-    elseif not UI.dead[view] and V[view] and V[view].root then V[view].root:Show() end
-    if (view == "history" or view == "profile") and not UI.dead[view] then frame.csv:Show() else frame.csv:Hide() end
-    -- la Loterie a sa propre période, les Statistiques n'en ont pas : celle de la fenêtre n'y sert pas
-    for _, p in ipairs(frame.periodBox or {}) do if view == "lottery" or view == "stats" or view == "recipes" then p:Hide() else p:Show() end end
-    UI.FitPeriod()
-    -- thème Doré : pas de recherche sur la fiche (sa bande d'outils est la ligne du joueur) ni sur les onglets
-    if frame.chrome then
-        if view == "tabs" or view == "profile" or view == "recipes" then frame.search:Hide() else frame.search:Show() end
-    end
-    UI:CloseExport()
+    for k, v in pairs(V) do if k ~= view and v.root then pcall(v.root.Hide, v.root) end end
+    for k, g in pairs(UI.ghost) do if k ~= view then pcall(g.Hide, g) end end
+    UI.Try("ouvrir:vue", function()
+        if UI.ghost[view] then UI.ghost[view]:Show()
+        elseif not UI.dead[view] and V[view] and V[view].root then V[view].root:Show() end
+    end)
+    UI.Try("ouvrir:outils", function()
+        if (view == "history" or view == "profile") and not UI.dead[view] then frame.csv:Show() else frame.csv:Hide() end
+        -- la Loterie a sa propre période, les Statistiques n'en ont pas : celle de la fenêtre n'y sert pas
+        for _, p in ipairs(frame.periodBox or {}) do if view == "lottery" or view == "stats" or view == "recipes" then p:Hide() else p:Show() end end
+        UI.FitPeriod()
+        -- thème Doré : pas de recherche sur la fiche (sa bande d'outils est la ligne du joueur) ni sur les onglets
+        if frame.chrome then
+            if view == "tabs" or view == "profile" or view == "recipes" then frame.search:Hide() else frame.search:Show() end
+        end
+        UI:CloseExport()
+    end)
+    UI.CheckSoon(view)          -- (avant le rafraîchissement : le relevé est fait même s'il casse)
     self:Refresh()
+end
+
+-- (2.18.1) Ce que la vue ouverte montre vraiment, regardé un instant après son ouverture (le jeu a alors
+-- dessiné une image) : son cadre est-il montré, visible, à sa place dans la fenêtre et d'une vraie taille,
+-- ce qu'il contient est-il visible, combien de lignes sa liste montre. Gardé dans la sauvegarde
+-- (GuildBankWatchDB.diag, refait à chaque session : il part avec les logs), jamais dit dans la discussion.
+-- Une vue qui n'est pas là où elle doit être est remise à sa place, montrée, mise en page et rafraîchie
+-- (trois fois par vue et par session au plus), et le relevé dit si cela a suffi.
+function UI.Diag()
+    local d = UI.diag
+    if not d then
+        d = { version = GBW.VERSION, theme = T.name, t = time(), views = {} }
+        UI.diag = d
+        if type(GuildBankWatchDB) == "table" then GuildBankWatchDB.diag = d end
+    end
+    return d
+end
+-- ce qui ne va pas dans le cadre d'une vue (nil : rien), et ses mesures notées dans e
+function UI.Look(view, e)
+    local v, content = V[view], frame.content
+    local root = UI.ghost[view] or (v and v.root)
+    local function num(x) return type(x) == "number" and math.floor(x + 0.5) or nil end
+    e.dead = UI.dead[view] and true or nil
+    if content and content.IsRectValid then e.zone = content:IsRectValid() and true or false end
+    if not root then return "sans cadre" end
+    local why
+    local function bad(s) why = why and (why .. ", " .. s) or s end
+    local w, h = num(root:GetWidth()), num(root:GetHeight())
+    e.w, e.h = w, h
+    e.cw, e.ch = content and num(content:GetWidth()), content and num(content:GetHeight())
+    e.left, e.top = num(root:GetLeft()), num(root:GetTop())
+    e.shown, e.visible = root:IsShown() and true or false, root:IsVisible() and true or false
+    local function pct(f)
+        local a = f.GetEffectiveAlpha and f:GetEffectiveAlpha()
+        return type(a) == "number" and math.floor(a * 100 + 0.5) or nil
+    end
+    e.alpha = pct(root)
+    local lvl, base = num(root:GetFrameLevel()), num(frame:GetFrameLevel())
+    e.level = lvl and base and (lvl - base) or nil
+    -- (ce qui peut laisser un cadre montré sans être dessiné : la fenêtre qui le porte, sa strate, ses ancres)
+    e.contentVisible = content and (content:IsVisible() and true or false)
+    e.contentLevel = content and base and num(content:GetFrameLevel()) and (num(content:GetFrameLevel()) - base) or nil
+    local strata, wstrata = root.GetFrameStrata and root:GetFrameStrata(), frame.GetFrameStrata and frame:GetFrameStrata()
+    e.strata = type(strata) == "string" and type(wstrata) == "string" and strata ~= wstrata and (strata .. "/" .. wstrata) or nil
+    e.points = root.GetNumPoints and num(root:GetNumPoints()) or nil
+    if root.IsRectValid then e.rect = root:IsRectValid() and true or false end
+    if not e.shown then bad("caché") elseif not e.visible then bad("invisible")
+    elseif e.left == nil or e.top == nil then bad("sans place") end
+    local parent = root.GetParent and root:GetParent()
+    if parent and content and parent ~= content then bad("ailleurs") end
+    if (w and w < 40) or (h and h < 40) then bad("sans taille") end
+    if e.alpha and e.alpha < 50 then bad("transparent") end
+    -- ce que le cadre contient : ses cadres enfants visibles, ses lignes
+    -- (les huit premiers, chacun « largeur x hauteur » puis + visible ou - caché : un cadre visible
+    -- sans taille n'a pas été mis en page)
+    local kids = root.GetChildren and { root:GetChildren() } or {}
+    local seen, sized, low, sizes = 0, 0, nil, {}
+    for i, k in ipairs(kids) do
+        if type(k) == "table" and k.IsVisible then
+            local vis = k:IsVisible() and true or false
+            local kw, kh = num(k:GetWidth()) or 0, num(k:GetHeight()) or 0
+            if vis then
+                seen = seen + 1
+                if kw >= 2 and kh >= 2 then sized = sized + 1 end
+                local a = pct(k)
+                if a and (not low or a < low) then low = a end
+            end
+            if i <= 8 then sizes[#sizes + 1] = kw .. "x" .. kh .. (vis and "+" or "-") end
+        end
+    end
+    e.kids, e.kidsVisible, e.kidsSized, e.kidsAlpha = #kids, seen, sized, low
+    e.kidsSizes = #sizes > 0 and table.concat(sizes, " ") or nil
+    if #kids > 0 and seen == 0 and e.visible then bad("vide")
+    elseif seen > 0 and sized == 0 and e.visible then bad("pas mis en page") end
+    local list = v and v.list
+    if list and list.rows then
+        local rows, first = 0, nil
+        for _, r in ipairs(list.rows) do if r:IsShown() then rows = rows + 1; first = first or r end end
+        e.rows, e.data = rows, list.data and #list.data or nil
+        e.listSize = (num(list:GetWidth()) or 0) .. "x" .. (num(list:GetHeight()) or 0) .. (list:IsVisible() and "+" or "-")
+        -- la première ligne montrée : sa taille, et combien de ses textes disent quelque chose
+        e.row, e.rowTexts = nil, nil
+        if first then
+            e.row = (num(first:GetWidth()) or 0) .. "x" .. (num(first:GetHeight()) or 0) .. (first:IsVisible() and "+" or "-")
+            local texts = 0
+            for _, g in ipairs(first.GetRegions and { first:GetRegions() } or {}) do
+                if type(g) == "table" and g.GetText and g.IsShown and g:IsShown() then
+                    local t = g:GetText()
+                    if type(t) == "string" and t ~= "" then texts = texts + 1 end
+                end
+            end
+            e.rowTexts = texts
+        end
+        if e.data and e.data > 0 and rows == 0 and e.visible then bad("liste vide") end
+    end
+    return why
+end
+function UI.Check(view)
+    local d = UI.Diag()
+    d.opens = (d.opens or 0) + 1
+    d.win = string.format("%d x %d", math.floor((frame:GetWidth() or 0) + 0.5), math.floor((frame:GetHeight() or 0) + 0.5))
+    local scale = frame.GetEffectiveScale and frame:GetEffectiveScale()
+    d.scale = type(scale) == "number" and math.floor(scale * 1000 + 0.5) / 1000 or nil
+    d.watch = UI.watching and true or false       -- (le gestionnaire d'erreurs du jeu est-il suivi)
+    local e = d.views[view]
+    if not e then e = { n = 0 }; d.views[view] = e end
+    e.n, e.t = e.n + 1, time()
+    local why = UI.Look(view, e)
+    e.why = why
+    if not why then return end
+    e.bad = (e.bad or 0) + 1
+    e.first = e.first or why
+    if (e.fix or 0) >= 3 then return end
+    e.fix = (e.fix or 0) + 1
+    local v, content = V[view], frame.content
+    -- (2.18.2) une vue sans place parce que la zone qui la porte n'en a pas : la zone d'abord
+    if content and content.IsRectValid and not content:IsRectValid() then
+        e.seat = (e.seat or 0) + 1
+        UI.Reseat()
+    end
+    local root = UI.ghost[view] or (v and v.root)
+    if root and content then
+        if root.GetParent and root:GetParent() ~= content then root:SetParent(content) end
+        root:ClearAllPoints()
+        root:SetAllPoints(content)
+        root:SetAlpha(1)
+        root:Show()
+    end
+    if v and v.root and not UI.dead[view] then
+        UI.Try(view, function() v:Layout(); if v.list then v.list:Layout() end end)
+        UI:Refresh()
+    end
+    -- (revue un instant après, quand le jeu a dessiné une image : « réparé » si plus rien ne va mal)
+    e.after = "pas revue"
+    if C_Timer and C_Timer.After then
+        local id = UI.checking
+        C_Timer.After(0.3, function()
+            if id ~= UI.checking or not frame or not frame:IsShown() or S.view ~= view then return end
+            UI.Try("releve", function() e.after = UI.Look(view, e) or "réparé" end, true)
+        end)
+    end
+end
+function UI.CheckSoon(view)
+    UI.checking = (UI.checking or 0) + 1
+    local id = UI.checking
+    if not (C_Timer and C_Timer.After) then return end
+    C_Timer.After(0.3, function()
+        if id ~= UI.checking or not frame or not frame:IsShown() or S.view ~= view then return end
+        UI.Try("releve", function() UI.Check(view) end, true)
+    end)
 end
 
 function UI:SetPeriod(key)
@@ -2198,40 +2416,55 @@ end
 
 function UI:Refresh()
     if not frame or not frame:IsShown() then return end
-    if not GBW.Viewer() then frame:Hide(); return end       -- sorti des rangs de confiance
-    local guild = GBW:GetGuild()
-    UI.guild, UI.now = guild, GetServerTime()
-    -- la guilde, combien de membres ont l'addon, le partage coupé ; thème Doré : le nom de la guilde à part
-    local gname = GetGuildInfo("player")
+    -- (2.18.1) ce début aussi à part (UI.Try) : la guilde, le compte de ceux qui ont l'addon
+    local seen, viewer = UI.Try("fenetre:acces", function() return GBW.Viewer() end)
+    if seen and not viewer then frame:Hide(); return end    -- sorti des rangs de confiance
+    local guild, gname
     local parts = {}
-    if gname then
-        local total, with = UI:AddonCount(guild)
-        if total > 0 then
-            parts[1] = string.format(Tr(W.One(total) and "%s membre : %s avec l'addon, %s sans" or "%s membres : %s avec l'addon, %s sans"),
-                W.Group(total), W.Group(with), W.Group(total - with))
+    UI.Try("fenetre:guilde", function()
+        guild = GBW:GetGuild()
+        UI.guild, UI.now = guild, GetServerTime()
+        gname = GetGuildInfo("player")
+    end)
+    -- la guilde, combien de membres ont l'addon, le partage coupé ; thème Doré : le nom de la guilde à part
+    UI.Try("fenetre:compte", function()
+        if gname then
+            local total, with = UI:AddonCount(guild)
+            if total > 0 then
+                parts[1] = string.format(Tr(W.One(total) and "%s membre : %s avec l'addon, %s sans" or "%s membres : %s avec l'addon, %s sans"),
+                    W.Group(total), W.Group(with), W.Group(total - with))
+            end
+            if not GuildBankWatchDB.settings.sync then parts[#parts + 1] = W.Hex(C.orange) .. Tr("partage coupé") .. "|r" end
         end
-        if not GuildBankWatchDB.settings.sync then parts[#parts + 1] = W.Hex(C.orange) .. Tr("partage coupé") .. "|r" end
-    end
-    if frame.chrome then
-        frame.chrome.guild:SetText(gname or Tr("Pas de guilde"))
-        frame.sub:SetText(table.concat(parts, "      "))
-    elseif gname then
-        table.insert(parts, 1, gname)
-        frame.sub:SetText(table.concat(parts, "      "))
-    else
-        frame.sub:SetText(Tr("Pas de guilde"))
-    end
-    UI.FitHead()
-    for k, c in pairs(periodChips) do c:SetActive(k == S.period) end
-    local r = guild and A.Get(S.period, function() UI:Refresh() end) or nil
-    local watching = 0
-    if r then for _, m in ipairs(r.watch) do if m.shownLevel ~= "low" then watching = watching + 1 end end end
-    navTabs.watch:SetLabel(navTabs.watch.text, watching)
-    UI.FitPeriod()          -- (la pastille des gualeux élargit les onglets : le titre « PÉRIODE » y tient-il encore ?)
-    if frame.chrome then
-        frame.chrome.watch:SetCount(watching)
-        frame.chrome.PlaceRight(watching > 0)
-    end
+    end)
+    -- (2.18.1) l'en-tête, les onglets et la ligne d'état chacun à part (UI.Try) : la vue est rafraîchie
+    -- même si l'un d'eux casse
+    UI.Try("fenetre:titre", function()
+        if frame.chrome then
+            frame.chrome.guild:SetText(gname or Tr("Pas de guilde"))
+            frame.sub:SetText(table.concat(parts, "      "))
+        elseif gname then
+            table.insert(parts, 1, gname)
+            frame.sub:SetText(table.concat(parts, "      "))
+        else
+            frame.sub:SetText(Tr("Pas de guilde"))
+        end
+        UI.FitHead()
+        for k, c in pairs(periodChips) do c:SetActive(k == S.period) end
+    end)
+    local got, r = UI.Try("fenetre:calcul", function() return guild and A.Get(S.period, function() UI:Refresh() end) or nil end)
+    if not got then r = nil end
+    UI.Try("fenetre:gualeux", function()
+        local watching = 0
+        if r then for _, m in ipairs(r.watch) do if m.shownLevel ~= "low" then watching = watching + 1 end end end
+        navTabs.watch:SetLabel(navTabs.watch.text, watching)
+        UI.FitPeriod()          -- (la pastille des gualeux élargit les onglets : le titre « PÉRIODE » y tient-il encore ?)
+        if frame.chrome then
+            frame.chrome.watch:SetCount(watching)
+            frame.chrome.PlaceRight(watching > 0)
+        end
+    end)
+    UI.Try("fenetre:etat", function()
     if guild then
         local parts = { Plural(GBW:Count(guild), "ligne archivée", "lignes archivées") }
         parts[2] = guild.lastScan and Tf("Dernière lecture de la banque %s", W.AgoExact(guild.lastScan, UI.now))
@@ -2247,6 +2480,7 @@ function UI:Refresh()
     else
         frame.status:SetText("")
     end
+    end)
     -- (2.17.2) une erreur dans la vue n'arrête plus la fenêtre (UI.Try : au gestionnaire d'erreurs du jeu)
     local v = V[S.view]
     if v and not UI.dead[S.view] then
@@ -2283,7 +2517,7 @@ function UI:UpdateBadge() return frame and frame.update end
 
 function UI:Show()
     if not frame then SafeBuild() end
-    UI:ShowUpdate()
+    UI.Try("fenetre:maj", function() UI:ShowUpdate() end)     -- (2.18.1) la fenêtre s'ouvre même s'il casse
     frame:Show()
 end
 
@@ -2291,7 +2525,7 @@ function UI:IsShown() return frame ~= nil and frame:IsShown() end
 
 function UI:Toggle()
     if not frame then SafeBuild() end
-    if frame:IsShown() then frame:Hide() else UI:ShowUpdate(); frame:Show() end
+    if frame:IsShown() then frame:Hide() else UI.Try("fenetre:maj", function() UI:ShowUpdate() end); frame:Show() end
 end
 
 function UI:ResetPosition()
