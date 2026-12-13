@@ -117,6 +117,7 @@ local ROW_H = 24         -- une ligne de la liste des rangs
 
 function Set:Build(f)
     local p = CreateFrame("Frame", nil, f)
+    p:Hide()                                       -- (2.17.2 : un panneau qui casse en route ne voile pas la fenêtre)
     p:SetAllPoints()
     p:SetFrameLevel((f:GetFrameLevel() or 1) + 60)
     p:EnableMouse(true)

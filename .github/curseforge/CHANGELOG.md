@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.17.2
+
+Bug fix.
+
+Correctif de bug.
+
 ## 2.17.1
 
 Bug fix.

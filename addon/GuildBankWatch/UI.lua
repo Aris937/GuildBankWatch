@@ -1821,6 +1821,54 @@ local NAV_VIEWS = { { "history", "Historique" }, { "members", "Membres" }, { "wa
 -- fichier approche des 200 variables locales de Lua)
 UI.PAD, UI.Header, UI.PlaceCells, UI.ColumnPos, UI.ClassColor = PAD, Header, PlaceCells, ColumnPos, ClassColor
 
+-- (2.17.2) une vue qui casse : fn passe par UI.Try, qui rend ok, err. L'erreur va au gestionnaire
+-- d'erreurs du jeu (BugSack, ou la fenêtre d'erreurs de /console scriptErrors 1 : rien sinon) depuis
+-- l'endroit même où elle casse, pour que sa trace montre la ligne fautive, une seule fois par vue et par
+-- session (une vue cassée le reste à chaque rafraîchissement) ; les cinq premières erreurs différentes
+-- de la session sont gardées dans la sauvegarde (lastErrors, celles d'une session d'avant remplacées :
+-- envoyées avec les logs). Jamais rien dans la discussion du jeu (elle ne doit pas se
+-- remplir de messages d'erreur). quiet : seulement gardée (le thème, que SafeBuild remplace ou relance)
+UI.said, UI.dead, UI.ghost, UI.seen = {}, {}, {}, {}
+function UI.Try(key, fn, quiet)
+    local ok, err = xpcall(fn, function(e)
+        local msg = tostring(e)
+        if type(GuildBankWatchDB) == "table" and (UI.kept or 0) < 5 and not UI.seen[msg] then
+            UI.seen[msg] = true
+            if not UI.kept then UI.kept = 0; GuildBankWatchDB.lastErrors = {} end
+            UI.kept = UI.kept + 1
+            GuildBankWatchDB.lastErrors[UI.kept] = { t = time(), version = GBW.VERSION, theme = T.name, view = key,
+                msg = msg, stack = debugstack and debugstack() or nil }
+        end
+        if not quiet and not UI.said[key] then
+            local handler = geterrorhandler and geterrorhandler()
+            if handler then pcall(handler, e) end
+        end
+        return e
+    end)
+    if not ok and not quiet then UI.said[key] = true end
+    return ok, err
+end
+
+-- une vue qui ne s'est pas construite : un cadre à part montré à sa place, qui dit pourquoi (le sien,
+-- peut-être commencé, reste caché : ses minuteries, qui regardent s'il est visible, ne tournent plus) ;
+-- elle n'est plus rafraîchie ni mise en page jusqu'au prochain /reload. Son fichier peut aussi manquer
+-- (V[key] nil : un fichier qui n'a pas chargé, ou ajouté jeu ouvert)
+function UI.DeadView(key, parent)
+    UI.dead[key] = true
+    local v = V[key]
+    if v and v.root then v.root:Hide() end
+    local ghost = CreateFrame("Frame", nil, parent)
+    ghost:SetAllPoints()
+    ghost:Hide()
+    local note = W.Text(ghost, F.body, C.muted, "CENTER")
+    note:SetWordWrap(true)
+    note:SetPoint("LEFT", 40, 0)
+    note:SetPoint("RIGHT", -40, 0)
+    W.Label(note, "Cet onglet n'a pas pu s'ouvrir à cause d'une erreur.")
+    ghost.note = note
+    UI.ghost[key] = ghost
+end
+
 local function Build()
     local s = GuildBankWatchDB.settings
     -- (le thème est choisi quand la sauvegarde est lue, après le chargement de ce fichier)
@@ -1971,8 +2019,26 @@ local function Build()
         content:SetPoint("BOTTOMRIGHT", foot, "TOPRIGHT", 0, 0)
         f.content = content
     end
-    for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile" }) do V[key]:Build(f.content) end
-    if ns.Set then ns.Set:Build(f) end            -- les Réglages, par-dessus tout
+    -- (2.17.2) chaque vue construite à part. Une vue qui cassait (une erreur que seul le jeu montre)
+    -- laissait les suivantes sans cadre : chaque changement d'onglet s'arrêtait sur elles (UI:Open) et des
+    -- onglets restaient vides. Thème Simple : la vue cassée a un cadre qui le dit, l'erreur va au
+    -- gestionnaire d'erreurs du jeu et dans la sauvegarde (UI.Try), les autres vues marchent. Thème Doré : l'erreur est relancée une fois
+    -- toutes les vues essayées, pour que SafeBuild reprenne le thème Simple comme avant
+    UI.dead, UI.ghost = {}, {}
+    local failed, why
+    for _, key in ipairs({ "history", "members", "watch", "gold", "costs", "tabs", "lottery", "stats", "profile" }) do
+        local v = V[key]
+        local ok, err = UI.Try(key, function() v:Build(f.content) end, T.dore)
+        if not ok then
+            if failed == nil then failed, why = true, err end
+            if not T.dore and not pcall(UI.DeadView, key, f.content) then UI.dead[key] = true end
+        end
+    end
+    if failed and T.dore then error(why ~= nil and why or "?", 0) end
+    if ns.Set then                                -- les Réglages, par-dessus tout
+        local ok, err = UI.Try("settings", function() ns.Set:Build(f) end, T.dore)
+        if not ok and T.dore then error(err ~= nil and err or "?", 0) end
+    end
 
     f:SetScript("OnShow", function()
         if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() end
@@ -1985,22 +2051,29 @@ end
 
 -- Le thème Doré qui ne se construit pas laisse la place au thème Simple jusqu'au prochain
 -- chargement (le choix gardé ne change pas : il est retenté au chargement suivant).
+-- (2.17.2 : sans rien dire dans la discussion ; l'erreur gardée dans la sauvegarde, UI.Try)
 local function SafeBuild()
-    if not T.dore then return Build() end
-    local ok, err = pcall(Build)
+    if not T.dore then
+        local ok, err = UI.Try("theme", Build, true)      -- (gardée, puis relancée comme avant)
+        if not ok then error(err ~= nil and err or "?", 0) end
+        return
+    end
+    local ok = UI.Try("theme", Build, true)
     if ok then return end
     if frame then frame:Hide() end
     frame, exportFrame = nil, nil
     T.Apply("simple")
     navTabs, periodChips = {}, {}
-    GBW.Print(Tf("Le thème Doré n'a pas pu s'ouvrir, la fenêtre reprend le thème Simple : %s", tostring(err)))
     Build()
 end
 
 function UI:Layout()
     if not frame then return end
-    for _, v in pairs(V) do v:Layout() end
-    for _, v in pairs(V) do if v.list then v.list:Layout() end end
+    -- (2.17.2) une vue qui casse ici ne prive plus les autres de leur mise en page (ni la fenêtre de
+    -- l'ouverture de sa vue, qui suit dans son OnShow)
+    for k, v in pairs(V) do
+        if not UI.dead[k] then UI.Try(k, function() v:Layout(); if v.list then v.list:Layout() end end) end
+    end
     UI.FitPeriod()
     UI.FitHead()
 end
@@ -2043,8 +2116,12 @@ function UI:Open(view, arg)
     S.view = view
     if ns.Set then ns.Set:Close() end      -- (changer de vue ferme les Réglages)
     for k, b in pairs(navTabs) do b:SetActive(k == view or (view == "profile" and k == S.back)) end
-    for k, v in pairs(V) do if k == view then v.root:Show() else v.root:Hide() end end
-    if view == "history" or view == "profile" then frame.csv:Show() else frame.csv:Hide() end
+    -- (2.17.2) les autres cachées d'abord, la vue montrée ensuite : rien ne dépend plus de l'ordre de pairs
+    for k, v in pairs(V) do if k ~= view and v.root then v.root:Hide() end end
+    for k, g in pairs(UI.ghost) do if k ~= view then g:Hide() end end
+    if UI.ghost[view] then UI.ghost[view]:Show()
+    elseif not UI.dead[view] and V[view] and V[view].root then V[view].root:Show() end
+    if (view == "history" or view == "profile") and not UI.dead[view] then frame.csv:Show() else frame.csv:Hide() end
     -- la Loterie a sa propre période, les Statistiques n'en ont pas : celle de la fenêtre n'y sert pas
     for _, p in ipairs(frame.periodBox or {}) do if view == "lottery" or view == "stats" then p:Hide() else p:Show() end end
     UI.FitPeriod()
@@ -2153,16 +2230,19 @@ function UI:Refresh()
         if r and r.unverified > 0 then
             parts[#parts + 1] = W.Hex(C.orange) .. Plural(r.unverified, "ligne non vérifiée", "lignes non vérifiées") .. "|r"
         end
-        if S.view == "stats" and V.stats then
-            V.stats:Prepare()
-            parts[#parts + 1] = V.stats:Fresh()
+        if S.view == "stats" and V.stats and not UI.dead.stats then
+            local ok, fresh = UI.Try("stats:status", function() V.stats:Prepare(); return V.stats:Fresh() end)
+            if ok then parts[#parts + 1] = fresh end
         end
         frame.status:SetText(table.concat(parts, "      "))
     else
         frame.status:SetText("")
     end
+    -- (2.17.2) une erreur dans la vue n'arrête plus la fenêtre (UI.Try : au gestionnaire d'erreurs du jeu)
     local v = V[S.view]
-    if v then v:Refresh(guild, r) end
+    if v and not UI.dead[S.view] then
+        UI.Try(S.view, function() v:Refresh(guild, r) end)
+    end
     -- l'export ouvert pendant un changement de langue : refait dans la nouvelle
     if exportFrame and exportFrame:IsShown() and exportFrame.lang ~= ns.Lang() then UI:Export() end
 end
@@ -2175,7 +2255,7 @@ function UI:ItemLoaded()
     C_Timer.After(0.5, function()
         itemPending = false
         local v = V[S.view]
-        if v and v.list and frame:IsShown() then v.list:Update() end
+        if v and v.list and not UI.dead[S.view] and frame:IsShown() then v.list:Update() end
     end)
 end
 
@@ -2219,6 +2299,8 @@ function UI:SetFilter(text) UI:Find(text) end
 -- retrait(s), %s fois, Exporter en CSV...) n'y sont pas répétées.
 -- ---------------------------------------------------------------------------
 ns.AddEN({
+    -- une vue qui casse (2.17.2, UI.DeadView)
+    ["Cet onglet n'a pas pu s'ouvrir à cause d'une erreur."] = "This tab couldn't open because of an error.",
     -- les actions (les mêmes clés que GBW.TYPE_LABEL de Core.lua : le même anglais)
     ["Dépôt"] = "Deposit",
     ["Retrait"] = "Withdrawal",
@@ -2437,8 +2519,6 @@ ns.AddEN({
     ["Loterie"] = "Lottery",
     ["Statistiques"] = "Statistics",
     ["Banque de guilde"] = "Guild bank",
-    ["Le thème Doré n'a pas pu s'ouvrir, la fenêtre reprend le thème Simple : %s"] =
-        "The Gold theme couldn't load, so the window uses the Simple theme: %s",
     ["%s membre : %s avec l'addon, %s sans"] = "%s member: %s with the addon, %s without",
     ["%s membres : %s avec l'addon, %s sans"] = "%s members: %s with the addon, %s without",
     ["partage coupé"] = "sharing off",
