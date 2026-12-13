@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.19.1
+
+Bug fix.
+
+Correctif de bug.
+
 ## 2.19.0
 
 Profession levels in Statistics and on each player's page (for members who have the addon), and recipes sorted by level like in the game.

@@ -17,8 +17,10 @@
 -- Messages (préfixe de la synchro, en privé seulement) :
 --   « R3 \t métier \t at \t lvl \t max \t i \t n \t morceau \t o »  le i-ème des n morceaux d'un métier
 --        (o, depuis la 2.19.0 : les recettes sont dans l'ordre du jeu ; une 2.18 ignore ce champ)
---   « Q3 \t métier.at,... »  la demande d'un officier, avec ce qu'il a déjà de nous (en base 36) : nous ne
---        lui envoyons que les métiers qu'il n'a pas, ou pas à la même date
+--   « Q3 \t métier.at,... \t métier,... »  la demande d'un officier, avec ce qu'il a déjà de nous (en base
+--        36) : nous ne lui envoyons que les métiers qu'il n'a pas, ou pas à la même date ; (2.19.1) le troisième
+--        champ nomme ceux qu'il a sans l'ordre du jeu : renvoyés s'il les a à la même date que nous et que les
+--        nôtres sont dans cet ordre (une 2.19.0 ou plus ancienne ignore ce champ)
 --   « M3 \t marque »  notre marque, à un officier qui vient de se connecter
 -- (un champ de plus à la fin, d'une version à venir, est ignoré)
 -- Notre marque (la somme des dates de nos métiers : elle change avec chacun d'eux) part avec notre présence
@@ -242,7 +244,9 @@ GBW.SendLow = function()
 end
 
 -- nos recettes d'un métier (ou de tous) à un officier ; have : ce qu'il a déjà de nous ([métier] = date)
-local function SendTo(name, skill, have)
+-- (2.19.1) want : les métiers qu'il a sans l'ordre du jeu ; renvoyés seulement si le nôtre l'a et qu'il a
+-- la même date que le sien (sans l'ordre, ou plus ancien que le sien, il le refuserait)
+local function SendTo(name, skill, have, want)
     local guild = Guild()
     local mine = guild and guild.recipes and guild.recipes[GBW.Me()]
     if not mine then return end
@@ -250,7 +254,7 @@ local function SendTo(name, skill, have)
     for id, e in pairs(mine) do
         local done = RS.sent[name .. "\t" .. tostring(id)]
         if (not skill or id == skill) and type(e) == "table" and e.v and type(e.at) == "number"
-            and not (have and have[id] and have[id] >= e.at)
+            and (not (have and have[id] and have[id] >= e.at) or (want and want[id] and e.o and have and have[id] == e.at))
             and not (done and done.at == e.at and now - done.t < RS.WAIT) then
             RS.Queue(name, RS.Messages(id, e), id, e.at)
         end
@@ -265,7 +269,8 @@ end
 
 -- (2.19.0) une entrée de ce joueur gardée sans l'ordre du jeu alors qu'il l'envoie : reçue quand nous
 -- étions encore en 2.18 (qui ne garde pas « o »), ou lue chez lui par une 2.18. Elle est redemandée (une
--- fois par session, Compare) : la marque ne change pas tant qu'il n'apprend rien
+-- fois par session, Compare ; 2.19.1 : nommée dans la demande, RS.OrderText) : la marque ne change pas
+-- tant qu'il n'apprend rien
 function RS.Unordered(guild, key, e)
     if not RS.Orders(guild, key) then return false end
     if e then return type(e) == "table" and not e.o end
@@ -275,18 +280,41 @@ function RS.Unordered(guild, key, e)
     return false
 end
 
--- ce qu'un officier a d'un joueur, pour sa demande : « métier.date,... » en base 36 (2.19.0 : sans une
--- entrée qu'il devrait avoir dans l'ordre du jeu, pour qu'elle revienne)
+-- ce qu'un officier a d'un joueur, pour sa demande : « métier.date,... » en base 36
 function RS.HaveText(guild, key)
     local out = {}
     for id, e in pairs(guild and guild.recipes and guild.recipes[key] or {}) do
-        if type(id) == "number" and type(e) == "table" and type(e.at) == "number" and #out < RS.PROFS
-            and not RS.Unordered(guild, key, e) then
+        if type(id) == "number" and type(e) == "table" and type(e.at) == "number" and #out < RS.PROFS then
             out[#out + 1] = B36(id) .. "." .. B36(e.at)
         end
     end
     table.sort(out)
     return table.concat(out, ",")
+end
+
+-- (2.19.1) les métiers de ce joueur gardés sans l'ordre du jeu alors qu'il l'envoie : « métier,... » en
+-- base 36, en troisième champ de la demande (une 2.19.0 ou plus ancienne l'ignore). En 2.19.0, la demande
+-- les taisait : il les renvoyait tous, même sans l'ordre, et chaque renvoi était refusé
+function RS.OrderText(guild, key)
+    local out = {}
+    for id, e in pairs(guild and guild.recipes and guild.recipes[key] or {}) do
+        if type(id) == "number" and #out < RS.PROFS and RS.Unordered(guild, key, e) then out[#out + 1] = B36(id) end
+    end
+    table.sort(out)
+    return table.concat(out, ",")
+end
+
+-- ce troisième champ lu : [métier] = true ; rien s'il manque ou ne tient pas
+function RS.Want(s)
+    if type(s) ~= "string" or s == "" or #s > 200 then return nil end
+    local want, n = {}, 0
+    for e in (s .. ","):gmatch("([^,]*),") do
+        local id = N36(e, 1e6)
+        n = n + 1
+        if not id or n > RS.PROFS then return nil end
+        want[id] = true
+    end
+    return want
 end
 
 -- la demande lue : [métier] = date ; rien si elle ne tient pas (vide : il n'a rien de nous)
@@ -340,7 +368,8 @@ local function Compare(sender, stamp)
     if same then RS.reorder[sender] = true end
     RS.asked[sender] = now
     RS.tries[sender] = (RS.tries[sender] or 0) + 1
-    RS.Queue(sender, { "Q3\t" .. RS.HaveText(guild, sender) }, "ask")
+    local order = RS.OrderText(guild, sender)
+    RS.Queue(sender, { "Q3\t" .. RS.HaveText(guild, sender) .. (order ~= "" and ("\t" .. order) or "") }, "ask")
 end
 
 -- Un officier dont nous entendons une nouvelle connexion (login, la marque de sa connexion dans sa
@@ -467,16 +496,20 @@ end
 -- le niveau d'un joueur dans un métier, et son plus haut possible (rien s'il ne le dit pas), s'il l'a
 -- partagé : sa présence (de moins de 30 jours), ou ses recettes (une 2.18 n'envoie que celles-ci, avec le
 -- niveau des métiers dont il a ouvert la fenêtre) ; le plus récent des deux
+-- (2.19.1) le plus récent des deux ; celui de la présence, vieux de plus de 30 jours, n'est oublié que si
+-- ses recettes ne disent aucun niveau (sinon un niveau plus ancien encore aurait pris sa place)
 function RS.Level(guild, key, skill)
     local e = guild and guild.plv and guild.plv[key]
-    local x = type(e) == "table" and type(e.s) == "table" and type(e.at) == "number"
-        and GetServerTime() - e.at <= RS.LVL_AGE and e.s[skill]
+    local x = type(e) == "table" and type(e.s) == "table" and type(e.at) == "number" and e.s[skill]
     local lvl, max, at
     if type(x) == "table" and Int(x.l, 1, RS.LVL_TOP) then lvl, max, at = x.l, Int(x.m, 1, RS.LVL_TOP), e.at end
     local r = guild and guild.recipes and guild.recipes[key]
     r = type(r) == "table" and r[skill]
-    if type(r) == "table" and Int(r.lvl, 1, RS.LVL_TOP) and (not lvl or (type(r.at) == "number" and r.at > at)) then
-        lvl, max = r.lvl, Int(r.max, 1, RS.LVL_TOP)
+    local rl = type(r) == "table" and Int(r.lvl, 1, RS.LVL_TOP)
+    if rl and (not lvl or (type(r.at) == "number" and r.at > at)) then
+        lvl, max = rl, Int(r.max, 1, RS.LVL_TOP)
+    elseif lvl and not rl and GetServerTime() - at > RS.LVL_AGE then
+        lvl, max = nil, nil
     end
     return lvl, (max and lvl and max >= lvl) and max or nil
 end
@@ -520,7 +553,7 @@ GBW.TakeRecipeMsg = function(sender, f, channel)
         local now = GetTime()
         if RS.answered[sender] and now - RS.answered[sender] < RS.WAIT then return end
         RS.answered[sender] = now
-        SendTo(sender, nil, have)
+        SendTo(sender, nil, have, RS.Want(f[3]))
         return
     end
     if not GBW.Viewer() or not GBW.InRoster(sender) then return end      -- (un joueur de la guilde seulement)
@@ -644,6 +677,19 @@ function RS.Fit(skill, cats)
     return nil
 end
 
+-- (2.19.1) une liste de recettes sans son ordre : ses catégories et, dans chacune, ses recettes triées
+function RS.SetOf(v)
+    local out = {}
+    for _, c in ipairs(RS.Unpack(v) or {}) do
+        local ids = {}
+        for _, id in ipairs(c.ids or {}) do ids[#ids + 1] = tostring(id) .. "=" .. tostring(c.made and c.made[id] or "") end
+        table.sort(ids)
+        out[#out + 1] = tostring(c.cat) .. ":" .. tostring(c.name) .. ":" .. table.concat(ids, ",")
+    end
+    table.sort(out)
+    return table.concat(out, "^")
+end
+
 -- La lecture finie : nos recettes gardées ; changées, elles partent aux officiers connectés. Une lecture
 -- sans aucune recette n'est pas crue (un métier appris en a toujours), ni une qui en a moins que ce que
 -- nous avions, tant qu'une lecture d'une autre ouverture de la fenêtre ne dit pas la même chose.
@@ -660,8 +706,9 @@ local function Done(skill, lvl, max, cats, show)
     local mine = guild.recipes[me] or {}
     local old = mine[skill]
     local now = GetServerTime()
-    -- (une entrée d'une 2.18, dans l'ordre des numéros, est refaite dans l'ordre du jeu)
-    local listChanged = not old or old.v ~= v or not old.o
+    -- (une entrée d'une 2.18, dans l'ordre des numéros, est refaite dans l'ordre du jeu ; 2.19.1 : la même
+    -- liste dans un autre ordre ne change rien, l'ordre gardé reste, rien ne repart)
+    local listChanged = not old or not old.o or (old.v ~= v and RS.SetOf(old.v) ~= RS.SetOf(v))
     local levelChanged = old and (old.lvl ~= lvl or old.max ~= max)
     if not listChanged and not levelChanged then RS.shrink[skill] = nil; return end
     if listChanged and old and n < Count(RS.Unpack(old.v)) then
