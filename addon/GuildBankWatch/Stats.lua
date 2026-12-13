@@ -264,7 +264,7 @@ end
 -- était ouverte), et redemandés tant que la liste est vide ; jamais deux essais à moins de 10 s. Chaque
 -- joueur retrouvé par son nom complet ; si aucun ne l'est (le jeu écrit le royaume autrement), par son nom
 -- sans royaume. snap.profs : les métiers ({ id, label }), snap.pmax : le plus haut niveau de métier de la
--- guilde ; rien quand le jeu n'a pas la liste des métiers ou ne l'a pas encore donnée
+-- guilde (0 : le jeu ne donne pas ces niveaux) ; rien quand le jeu n'a pas la liste des métiers ou ne l'a pas encore donnée
 function St.AddProf(snap)
     if type(GetNumGuildTradeSkill) ~= "function" or type(GetGuildTradeSkillInfo) ~= "function" then return end
     local c, now = St.prof, GetTime()
@@ -286,7 +286,11 @@ function St.AddProf(snap)
     end
     St.profWant = nil
     if not c then return end
-    snap.profs, snap.pmax = c.heads, c.max
+    -- (2.17.1) pmax 0 : le jeu ne donne pas les niveaux des métiers. WoW Forever les donne tous à 1 (vu le
+    -- 13/12/2026 chez un officier : 805 membres, chacun « niveau 1 » dans chaque métier) ; un plus haut
+    -- niveau de 1 dans toute la guilde n'en est pas un. Les niveaux sont alors tus partout : ni colonne des
+    -- plus hauts niveaux, ni « dont », ni niveau dans la liste et les bulles
+    snap.profs, snap.pmax = c.heads, (c.max > 1) and c.max or 0
     local names = {}
     for _, h in ipairs(c.heads) do names[h.id] = h.label end
     St.profName = names
@@ -303,13 +307,19 @@ function St.ProfLvl(p, id)
     return nil
 end
 
--- « Minage 247, Forge 172 » (le plus haut d'abord)
+-- « Minage 247, Forge 172 » (le plus haut d'abord) ; sans niveaux donnés par le jeu, « Forge, Minage »
 function St.ProfText(p)
+    local leveled = St.snap and (St.snap.pmax or 0) > 0
     local list = {}
-    for _, x in ipairs(p.prof or {}) do list[#list + 1] = x end
-    table.sort(list, function(a, b) return a.lvl > b.lvl end)
+    for _, x in ipairs(p.prof or {}) do
+        list[#list + 1] = { name = St.profName and St.profName[x.id] or "?", lvl = x.lvl }
+    end
+    table.sort(list, function(a, b)
+        if leveled and a.lvl ~= b.lvl then return a.lvl > b.lvl end
+        return a.name < b.name
+    end)
     local out = {}
-    for _, x in ipairs(list) do out[#out + 1] = (St.profName and St.profName[x.id] or "?") .. " " .. x.lvl end
+    for _, x in ipairs(list) do out[#out + 1] = leveled and (x.name .. " " .. x.lvl) or x.name end
     return table.concat(out, ", ")
 end
 
@@ -1278,9 +1288,13 @@ function St:Refresh(guild)
         if q == "" or W.Fold(p.name):find(q, 1, true) then rows[#rows + 1] = p end
     end
     -- (un métier choisi : la colonne du niveau dit celui du métier, plus large, son nom en titre, et se
-    -- trie sur lui ; le nom vient du jeu, dans la langue du client : posé tel quel)
-    local profCol = (part and part.mode == "profs") and part.id or nil
+    -- trie sur lui ; le nom vient du jeu, dans la langue du client : posé tel quel ; sans niveaux donnés
+    -- par le jeu, la colonne reste celle du niveau du joueur)
+    local profCol = (part and part.mode == "profs" and (snap.pmax or 0) > 0) and part.id or nil
     if profCol ~= St.profCol then
+        -- (un métier choisi quand le jeu ne donnait pas ses niveaux, qui les donne maintenant : la colonne
+        -- du niveau du joueur n'est plus là, le tri passe au niveau du métier)
+        if profCol and self.sort == "level" then self.sort, self.desc = "prof", true end
         St.profCol = profCol
         St.COLS[3].w = profCol and St.PROF_W or 66
         self.header.cells[3].field = profCol and "prof" or "level"
