@@ -85,7 +85,8 @@ local ADDON_MARK = "  |TInterface\\RaidFrame\\ReadyCheck-Ready:13:13:0:0|t"
 -- Toute la guilde lue d'un coup : { list, at, max (le plus haut niveau), noLast (le jeu ne donne pas
 -- la dernière connexion) } ; chaque membre : key, name, class (le nom affiché), file (la classe),
 -- rank (son nom), r (son numéro), lvl, on, h (heures pleines depuis sa dernière connexion, 0 en ligne),
--- prof (ses métiers, { { id, lvl } }, rien s'il n'en a pas) ; snap.profs, snap.pmax : voir St.AddProf
+-- prof (ses métiers, { { id, lvl } }, rien s'il n'en a pas) ; snap.profs, snap.pmax, snap.pknown : voir
+-- St.AddProf
 -- Le jeu donne la dernière connexion en années, mois, jours et heures arrondies vers le bas ; rien
 -- ou des zéros : moins d'1 h (comme la liste de guilde du jeu). Si aucun joueur hors ligne n'a de
 -- date, le jeu ne la donne pas : aucune n'est gardée (« moins d'1 h » pour tous serait faux).
@@ -299,6 +300,35 @@ function St.AddProf(snap)
     for _, p in ipairs(snap.list) do
         if byKey then p.prof = c.by[p.key] else p.prof = p.name and c.alt[p.name] or nil end
     end
+    -- (2.19.0) les niveaux que le jeu ne donne pas : ceux que chaque membre qui a l'addon partage
+    -- (RecipeShare.lua, RS.Level) ; 0 pour les autres, qui restent sans niveau. snap.pknown[métier] : le plus
+    -- haut niveau connu de ce métier (rien : aucun). Les plus hauts niveaux de la guilde (la colonne « Niveau
+    -- 300 », « dont N niveau 300 ») ne sont pas comptés : seuls ceux qui ont l'addon partagent leur niveau, le
+    -- compte serait trop bas (essayé puis retiré à la demande du chef le 13/12/2026)
+    snap.pknown = {}
+    if snap.pmax == 0 then
+        local guild = GBW:GetGuild()
+        local Level = ns.RS and ns.RS.Level
+        for _, p in ipairs(snap.list) do
+            if p.prof then
+                local own = {}
+                for i, x in ipairs(p.prof) do
+                    local l = Level and Level(guild, p.key, x.id) or 0
+                    own[i] = { id = x.id, lvl = l }
+                    if l > (snap.pknown[x.id] or 0) then snap.pknown[x.id] = l end
+                end
+                p.prof = own
+            end
+        end
+    end
+end
+
+-- le plus haut niveau du métier id dans la guilde : celui du jeu, sinon le plus haut connu (rien : aucun)
+function St.ProfTop(id)
+    local snap = St.snap
+    if not snap then return nil end
+    if (snap.pmax or 0) > 0 then return snap.pmax end
+    return snap.pknown and snap.pknown[id] or nil
 end
 
 -- le niveau de p dans le métier id (rien : il ne l'a pas)
@@ -307,19 +337,22 @@ function St.ProfLvl(p, id)
     return nil
 end
 
--- « Minage 247, Forge 172 » (le plus haut d'abord) ; sans niveaux donnés par le jeu, « Forge, Minage »
+-- « Minage 247, Forge 172 » (le plus haut d'abord) ; sans niveaux donnés par le jeu, « Forge, Minage », avec
+-- le niveau de ceux qu'il a partagés (2.19.0) : « Couture 300, Minage »
 function St.ProfText(p)
     local leveled = St.snap and (St.snap.pmax or 0) > 0
     local list = {}
     for _, x in ipairs(p.prof or {}) do
-        list[#list + 1] = { name = St.profName and St.profName[x.id] or "?", lvl = x.lvl }
+        -- (sans niveaux du jeu, ceux-ci sont les niveaux partagés ou 0 : St.AddProf a retiré les 1 du jeu)
+        local lvl = (leveled or x.lvl > 0) and x.lvl or 0
+        list[#list + 1] = { name = St.profName and St.profName[x.id] or "?", lvl = lvl }
     end
     table.sort(list, function(a, b)
-        if leveled and a.lvl ~= b.lvl then return a.lvl > b.lvl end
+        if a.lvl ~= b.lvl then return a.lvl > b.lvl end
         return a.name < b.name
     end)
     local out = {}
-    for _, x in ipairs(list) do out[#out + 1] = leveled and (x.name .. " " .. x.lvl) or x.name end
+    for _, x in ipairs(list) do out[#out + 1] = x.lvl > 0 and (x.name .. " " .. x.lvl) or x.name end
     return table.concat(out, ", ")
 end
 
@@ -608,7 +641,7 @@ function St.Fill(row, p)
     if St.profCol then
         local v = St.ProfLvl(p, St.profCol) or 0
         row.level:SetText(v > 0 and v or "")
-        W.Color(row.level, (St.snap and v == St.snap.pmax) and C.text or C.muted)
+        W.Color(row.level, (v > 0 and v == St.ProfTop(St.profCol)) and C.text or C.muted)
     else
         row.level:SetText(p.lvl > 0 and p.lvl or "")
         W.Color(row.level, (St.snap and p.lvl == St.snap.max) and C.text or C.muted)
@@ -1295,8 +1328,9 @@ function St:Refresh(guild)
     end
     -- (un métier choisi : la colonne du niveau dit celui du métier, plus large, son nom en titre, et se
     -- trie sur lui ; le nom vient du jeu, dans la langue du client : posé tel quel ; sans niveaux donnés
-    -- par le jeu, la colonne reste celle du niveau du joueur)
-    local profCol = (part and part.mode == "profs" and (snap.pmax or 0) > 0) and part.id or nil
+    -- par le jeu, ni partagés par un de ses joueurs (2.19.0), la colonne reste celle du niveau du joueur)
+    local profCol = (part and part.mode == "profs" and ((snap.pmax or 0) > 0
+        or (snap.pknown and (snap.pknown[part.id] or 0) > 0))) and part.id or nil
     if profCol ~= St.profCol then
         -- (un métier choisi quand le jeu ne donnait pas ses niveaux, qui les donne maintenant : la colonne
         -- du niveau du joueur n'est plus là, le tri passe au niveau du métier)
@@ -1315,6 +1349,8 @@ function St:Refresh(guild)
         local last = SORTERS.last
         table.sort(rows, function(a, b)
             local x, y = St.ProfLvl(a, profCol) or 0, St.ProfLvl(b, profCol) or 0
+            -- (2.19.0 : un niveau inconnu, 0, toujours après les autres)
+            if (x > 0) ~= (y > 0) then return x > 0 end
             if x ~= y then if desc then return x > y end return x < y end
             return last(a, b)
         end)

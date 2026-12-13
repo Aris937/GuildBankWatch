@@ -1,8 +1,9 @@
 -- Guild Bank Watch - Les recettes d'un joueur (2.18.0)
 --
 -- La page de métier d'un membre, ouverte d'un clic sur lui dans Statistiques > Métiers : ses métiers à
--- recettes en onglets, puis les recettes du métier choisi, rangées par catégorie comme dans le jeu (par
--- nom dans chacune), chacune une seule fois, deux par ligne, et une recherche. Les recettes viennent de
+-- recettes en onglets, puis les recettes du métier choisi, rangées par catégorie comme dans le jeu (dans
+-- chacune, depuis la 2.19.0, dans l'ordre de sa fenêtre : du plus haut niveau au plus bas ; par nom quand
+-- elles viennent d'une 2.18), chacune une seule fois, deux par ligne, et une recherche. Les recettes viennent de
 -- RecipeShare.lua (guild.recipes : chaque joueur qui a l'addon lit les siennes quand il ouvre sa fenêtre
 -- de métier, et les partage) ; sans elles, la page dit pourquoi et ce qu'il faut faire.
 
@@ -86,7 +87,7 @@ function R.CatName(cat)
 end
 
 -- un métier gardé, lu (fait une fois par entrée : une nouvelle réception remplace l'entrée) : { at, lvl,
--- max, cats, set = { [recette] = true } } ; rien s'il ne se lit pas
+-- max, cats, set = { [recette] = true }, o (dans l'ordre du jeu) } ; rien s'il ne se lit pas
 R.decoded = setmetatable({}, { __mode = "k" })
 function R.Entry(stored)
     if type(stored) ~= "table" then return nil end
@@ -94,7 +95,7 @@ function R.Entry(stored)
     if d == nil then
         local cats = ns.RS and ns.RS.Unpack(stored.v)
         if cats then
-            d = { at = stored.at, lvl = stored.lvl, max = stored.max, cats = cats, set = {} }
+            d = { at = stored.at, lvl = stored.lvl, max = stored.max, cats = cats, set = {}, o = stored.o == true }
             for _, c in ipairs(cats) do for _, id in ipairs(c.ids) do d.set[id] = true end end
         else
             d = false
@@ -169,7 +170,8 @@ function R.ProfName(id)
 end
 
 -- les lignes de la liste : { head, n } puis { recette, recette } ; chaque recette une seule fois (la
--- première catégorie qui la donne), par nom dans sa catégorie ; q : la recherche
+-- première catégorie qui la donne), dans l'ordre du jeu dans sa catégorie (par nom pour une 2.18), en deux
+-- colonnes lues de haut en bas ; q : la recherche
 local function ByName(a, b)
     if a.fold ~= b.fold then return a.fold < b.fold end
     return a.id < b.id
@@ -187,9 +189,11 @@ function R.Rows(e, q)
             end
         end
         if #list > 0 then
-            table.sort(list, ByName)
+            if not e.o then table.sort(list, ByName) end
             rows[#rows + 1] = { head = R.CatName(cat), n = #list }
-            for i = 1, #list, 2 do rows[#rows + 1] = { list[i], list[i + 1] } end
+            -- (2.19.0 : en colonnes, la gauche puis la droite, chacune de haut en bas, comme la liste du jeu)
+            local half = math.ceil(#list / 2)
+            for i = 1, half do rows[#rows + 1] = { list[i], list[i + half] } end
             shown = shown + #list
         end
     end
@@ -453,9 +457,11 @@ function R:Refresh(guild)
     W.Color(self.name, UI.ClassColor(p and p.file))
     self.meta:SetText(p and p.rank or "")
     local mine = guild.recipes and guild.recipes[key] or {}
+    -- (2.19.0 : le niveau partagé le plus récent, celui de sa présence ou de ses recettes, RS.Level ; aussi
+    -- pour un métier dont il n'a pas encore partagé les recettes)
     self.tabs:Set(profs, s.prof, function(id)
-        local e = type(mine[id]) == "table" and mine[id]
-        return e and e.lvl and (e.max and (e.lvl .. " / " .. e.max) or tostring(e.lvl)) or nil
+        local lvl, max = ns.RS.Level(guild, key, id)
+        return lvl and (max and (lvl .. " / " .. max) or tostring(lvl)) or nil
     end)
 
     local e = s.prof and R.Entry(mine[s.prof])

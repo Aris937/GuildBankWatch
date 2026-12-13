@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 2.19.0
+
+Profession levels in Statistics and on each player's page (for members who have the addon), and recipes sorted by level like in the game.
+
+Les niveaux des métiers dans les Statistiques et sur la page de chaque joueur (pour les membres qui ont l'addon), et les recettes triées par niveau comme dans le jeu.
+
 ## 2.18.2
 
 Urgent fix for blank tabs with the "Simple" theme.

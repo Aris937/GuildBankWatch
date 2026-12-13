@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.18.2"
+local VERSION = "2.19.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -2983,9 +2983,12 @@ local function SayPresent()
         local own = ("000000" .. (tostring({}):match("(%x+)%s*$") or "")):sub(-6)
         GBW.nonce = tostring(id):gsub("[^%w%-]", "") .. "." .. (GetServerTime() % 100000) .. "." .. own
     end
-    -- (2.18.0 : puis la date du dernier changement de nos recettes, RecipeShare.lua, vide sans recette)
+    -- (2.18.0 : puis la date du dernier changement de nos recettes, RecipeShare.lua, vide sans recette ;
+    -- 2.19.0 : puis les niveaux de nos métiers, RecipeShare.lua, absents si le jeu ne les donne pas)
+    local okL, levels = pcall(function() return GBW.LevelStamp and GBW.LevelStamp() end)
+    if not okL or type(levels) ~= "string" then levels = nil end
     sendQueue[#sendQueue + 1] = { msg = "P3" .. (s and TrustFields(s) or "\t\t\t") .. "\t" .. (GBW.SAID or VERSION) .. "\t" .. GBW.nonce
-        .. "\t" .. (GBW.RecipeStamp and GBW.RecipeStamp() or ""),
+        .. "\t" .. (GBW.RecipeStamp and GBW.RecipeStamp() or "") .. (levels and ("\t" .. levels) or ""),
         at = GetServerTime() }
     StartSender()
 end
@@ -3323,6 +3326,8 @@ local function OnAddonMessage(prefix, text, channel, sender)
             if GBW.ShareDraws then GBW.ShareDraws(s, (channel == "GUILD") and f[6] or nil) end
             -- ses recettes, s'il en a changé depuis ce que nous avons (RecipeShare.lua)
             if GBW.HeardRecipes then GBW.HeardRecipes(s, f[7], channel, f[6]) end
+            -- (2.19.0) les niveaux de ses métiers
+            if GBW.HeardLevels then GBW.HeardLevels(s, f[8], channel) end
         end
         if channel == "GUILD" then
             TakeTrust(s, f, f[1] == "P3")
