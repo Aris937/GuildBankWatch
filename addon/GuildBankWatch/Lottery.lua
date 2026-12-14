@@ -339,7 +339,7 @@ function L.ReadLog()
         local ttype, who, amount, y, mo, d, h = GetGuildBankMoneyTransaction(i)
         if ttype then
             -- (il y a tant d'heures ; les mois de 30 jours et les années de 365, comme Core)
-            out[#out + 1] = { t = ttype, w = who or "", a = amount or 0,
+            out[#out + 1] = { t = ttype, w = who or "", a = amount or 0, api = i,
                 o = (y or 0) * 8760 + (mo or 0) * 720 + (d or 0) * 24 + (h or 0) }
         end
     end
@@ -486,7 +486,7 @@ local function Wake(live)
     L.session = live.id
     mark = nil
     if live.stop then live.stop, live.after, live.reads, live.halt = nil, nil, nil, true end
-    if not L.snap and live.snap then L.snap, L.snapAt = Keep(live.snap), live.snapAt end
+    if not L.snap and live.snap then L.snap, L.snapAt, L.snapEv = Keep(live.snap), live.snapAt, 0 end
     if not live.pauseAt then live.pauseAt = live.seen or GetServerTime() end
 end
 
@@ -526,7 +526,10 @@ function L.OnMoneyLog(guild, qid)
         end
     end
     L.refused = 0
-    L.snap, L.snapAt = N, GetServerTime()
+    -- (l'instant de la lecture d'avant : un don apporté par celle-ci a été fait après lui, L.Take ; et son
+    -- événement, L.GiftLine)
+    L.prevAt, L.prevEv = L.snapAt, L.snapEv
+    L.snap, L.snapAt, L.snapEv = N, GetServerTime(), GBW.logEvent
     -- (le suivi d'après un tirage d'abord : un tirage fait par cette lecture ne la suit pas)
     if L.watch then L.Watch(guild, new, gap, qid) end
     if live then
@@ -570,8 +573,14 @@ function L.Take(guild, live, new, gap, qid)
                 live.unknown = true
             else
                 local key = GBW.Key(x.w)
-                live.ev[#live.ev + 1] = { k = key, a = x.a, w = w }
-                if not w then L.flash = { key = key, a = x.a, at = GetTime() } end
+                -- (depuis la 2.19.2, at : l'instant où il l'a lue, after : celui de la lecture d'avant, où il
+                -- n'était pas ; et la ligne d'archive de chaque don, pour la dire dans l'historique)
+                local e = { k = key, a = x.a, w = w, at = GetServerTime(), after = L.prevAt }
+                live.ev[#live.ev + 1] = e
+                if not w then
+                    L.flash = { key = key, a = x.a, at = GetTime() }
+                    L.GiftLine(e, x)
+                end
             end
         end
     end
@@ -584,6 +593,73 @@ function L.Take(guild, live, new, gap, qid)
         live.reads = live.reads + 1
         if live.reads >= 2 then return L.Finish(guild) end
     end
+end
+
+-- La ligne d'archive d'un don que cette lecture vient d'apporter (2.19.2) : celle que l'archive a donnée
+-- à la même place de la même réponse du jeu, lue dans le même événement (GBW.moneyNew, Core.lua), si
+-- elle est de ce joueur et de cette somme (u), et son heure dans l'archive (t). Seulement une ligne que
+-- cette lecture vient de créer avec cette ligne du journal même (fresh) : une ligne déjà là, la séquence
+-- l'a peut-être prise à tort pour elle, la copie d'une autre action venue par l'historique d'un autre
+-- officier (après une absence), ou, dans un journal qui se répète (deux joueurs qui donnent la même
+-- somme à tour de rôle), toute la lecture calée quelques lignes trop loin, sur la ligne d'un dépôt
+-- d'avant (pendant une pause ou l'ouverture) ; et rien ne les distingue ensuite. Sans elle, le don
+-- n'est pas dit : sa ligne déjà créée par une autre lecture (celle d'un autre officier devant la
+-- banque, ou une réponse du jeu à l'interface Blizzard) n'est pas dite. Core garde parfois une lecture
+-- le temps d'un historique : sa place est notée, et sa ligne prise quand elle est rangée (L.Late).
+-- Un journal identique au dernier rangé, ou au dernier gardé, n'est pas relu : Core donne la liste de
+-- celui-là (from, l'événement où il a été lu). Elle ne sert que lue depuis la lecture d'avant du jackpot
+-- (L.prevEv) : alors, le même journal à la ligne près, la place d'un don y tient une ligne arrivée après
+-- elle. Plus vieille, dans un journal qui se répète (deux joueurs qui donnent la même somme à tour de
+-- rôle), le journal a pu glisser d'un tour entier, et la place d'un don tenir un dépôt d'avant.
+local function Fill(g, key, l)
+    if l and l.fresh and l.u and l.t and l.type == "deposit" and l.a == g.a and l.who and GBW.Key(l.who) == key then
+        g.u, g.t = l.u, l.t
+    end
+end
+
+function L.GiftLine(e, x)
+    local got = GBW.moneyNew
+    if not got or got.ev ~= GBW.logEvent or not x.api then return end
+    if not (got.from and L.prevEv and got.from >= L.prevEv) then return end
+    if got.held then e.held, e.api = got.held, x.api; return end
+    Fill(e, e.k, got.list[x.api])
+end
+
+-- chacun des dons d'ici (ceux du jackpot en cours, puis ceux des tirages), avec la clé de son joueur
+local function EachGift(guild, f)
+    local live = L.Live(guild)
+    if Mine(live) then
+        for _, e in ipairs(live.ev) do if not e.w then f(e, e.k) end end
+    end
+    for _, dr in ipairs(guild and guild.lottery and guild.lottery.draws or {}) do
+        if dr.here and dr.gifts then
+            for _, g in ipairs(dr.gifts) do f(g, g.key) end
+        end
+    end
+end
+
+-- une lecture gardée par Core pendant un historique, rangée maintenant (list : la ligne d'archive de
+-- chacune de ses places)
+function L.Late(held, list)
+    local guild = GBW:GetGuild()
+    if not guild or not held then return end
+    EachGift(guild, function(g, key)
+        if g.held == held then
+            local api = g.api
+            g.held, g.api = nil, nil
+            Fill(g, key, list[api])
+        end
+    end)
+    L.ver = L.ver + 1
+end
+
+-- des copies d'une même ligne retirées de l'archive (Core) : un don sur l'une passe à celle gardée
+function L.Moved(guild, moved)
+    EachGift(guild, function(g)
+        local to = g.u and moved[g.u]
+        if to then g.u, g.t = to, nil end
+    end)
+    L.ver = L.ver + 1
 end
 
 -- la pause : le temps s'arrête ; une fin en cours attend la banque rouverte
@@ -789,6 +865,17 @@ function L.Finish(guild, late)
         rules = { dur = math.floor(live.dur + 0.5), price = live.price, all = live.all, part = live.part, announce = live.announce, look24 = live.look24 },
         n = res.n, tickets = res.tickets, pot = res.pot, each = res.each, winners = { { key = winner.key, prize = res.each } },
         players = players, flags = L.Flags(res, live), state = "ok", srev = now, done = 0, drev = now, here = true }
+    -- chacun de ses dons, avec l'instant où il l'a lu et sa ligne d'archive (pas pour un jackpot lancé
+    -- avant la 2.19.2, ses premiers dons sans cet instant) : l'historique dit les lignes données
+    -- pendant lui (L.GiftOf)
+    local gifts = {}
+    for _, e in ipairs(live.ev) do
+        if not e.w then
+            if not e.at then gifts = nil; break end
+            gifts[#gifts + 1] = { key = e.k, a = e.a, at = e.at, after = e.after, u = e.u, t = e.t, held = e.held, api = e.api }
+        end
+    end
+    if gifts then dr.gifts, dr.ng = gifts, #gifts end
     table.insert(d.draws, 1, dr)
     while #d.draws > L.KEEP do table.remove(d.draws) end
     -- les participants défilent jusqu'au gagnant (s'ils sont au moins deux) ; il n'est dit qu'à la fin
@@ -814,7 +901,10 @@ function L.Finish(guild, late)
         if GBW.QueryMoneySoon then GBW.QueryMoneySoon(0) end
     end
     L.ver = L.ver + 1
-    L.Changed(dr, L.Spins(dr) and L.InTime(guild, dr))
+    -- (ses dons avec ses participants, s'ils arrivent eux aussi avant la fin du défilement ; sinon
+    -- chacun les demande quand il en a besoin, L.AskGifts)
+    local spin = L.Spins(dr) and L.InTime(guild, dr)
+    L.Changed(dr, spin, spin and L.InTime(guild, dr, true))
     L.mode, L.shown = "result", dr.id
     if L.root and L.root:IsVisible() then C_Timer.After(0, function() UI:Refresh() end) end
     GBW.ScheduleRefresh()
@@ -1031,6 +1121,185 @@ function L.SetDone(guild, dr, done, now)
 end
 
 -- ---------------------------------------------------------------------------
+-- Les dons d'or faits pendant un jackpot, dits dans l'historique (2.19.2, UI.lua)
+-- ---------------------------------------------------------------------------
+-- Une ligne d'or de l'archive n'a pas l'heure de son don : elle a celle de la lecture qui l'a vue la
+-- première, moins les heures pleines que dit le jeu (le don est dans l'heure d'avant). L'heure seule ne
+-- dit donc pas si un dépôt a été fait pendant un jackpot, et une ligne qui manque à l'archive (un
+-- message perdu, un historique pas fini) laisserait croire qu'une autre est la sienne.
+-- Chez celui qui tire, chaque don a sa ligne d'archive (u), celle que la même réponse du jeu lui a
+-- donnée (L.GiftLine), et son heure dans l'archive (t), à la seconde. Les autres officiers reçoivent de
+-- chaque don son joueur, sa somme et cette heure : une ligne qui a les trois est cette ligne, venue
+-- jusqu'à eux telle que sa lecture l'a vue. Une autre ligne de ce joueur et de cette somme n'a cette
+-- heure à la seconde qu'en ayant été lue à la même seconde, à des heures pleines près, et cette lecture
+-- a vu aussi la ligne du don : elles sont alors deux. Une ligne n'est dite que s'il y a autant de lignes
+-- que de dons avec ce joueur, cette somme et cette heure, et celui qui tire ne donne pas l'heure d'un
+-- don qu'une autre de ses lignes a aussi. Une ligne que l'officier a lue lui-même, avant de recevoir
+-- celle d'un autre, a une autre heure : rien n'est dit.
+-- D'un tirage d'avant la 2.19.2, on ne sait que ce que chaque participant a donné ; seul celui qui l'a
+-- tiré a sûrement toutes ses lignes (il lisait le journal pendant) : chez lui, ses lignes sont celles
+-- qui sont dans tous les choix faisant cette somme parmi ses dépôts du lancement à une heure après le
+-- tirage, sauf près d'un trou signalé du journal de l'or ou avant le début de l'archive ; rien pour qui
+-- a retiré sans que le tirage le dise.
+-- Une ligne que deux jackpots disent : rien. Ni un don sans nom, ni un jackpot fini sans tirage, ni un
+-- tirage plus vieux que les 60 gardés.
+L.AFTER = 30             -- l'heure d'une ligne de don : au plus si tôt avant la lecture d'avant (la latence)
+L.LATE = 3840            -- (GBW.TOL) une ligne : au plus une heure après son don, et la latence
+
+local function EndOf(s, now) return s.t or now end            -- (le jackpot en cours n'a pas de fin)
+
+-- ses dons un à un (key, a ; chez celui qui l'a tiré u, t ; ailleurs t), s'ils sont tous là ; sinon nil
+local function GiftsOf(s)
+    local out = {}
+    if s.ev then
+        for _, e in ipairs(s.ev) do
+            if not e.w then
+                if not e.at then return nil end
+                out[#out + 1] = { key = e.k, a = e.a, at = e.at, after = e.after, u = e.u, t = e.t, ref = e }
+            end
+        end
+        return out
+    end
+    local g, n = s.gifts, s.ng
+    if not g or not n then return nil end
+    for k = 1, n do
+        if not g[k] then return nil end
+        out[k] = g[k]
+    end
+    return out
+end
+
+-- la ligne i est-elle un dépôt d'or de ce joueur et de cette somme, pas démenti
+local function Deposit(E, i, key, a)
+    local info = GBW.KT[E.kt[i]]
+    return info.kind == "money" and info.type == "deposit" and E.n[i] == a and E.v[i] ~= -1
+        and GBW.Key(E.who[i]) == key
+end
+
+-- La ligne d'archive d'un don, chez celui qui l'a tiré : celle de u, cherchée à son heure t, sinon du
+-- lancement à une heure après sa lecture ; nil si elle n'est plus là ou n'est pas ce don. Son heure
+-- est gardée (une copie retirée de l'archive l'a changée, L.Moved). Jamais une ligne datée d'avant le
+-- lancement, ni d'avant la lecture qui ne l'avait pas encore (after, à la latence près) : le don a été
+-- fait après elles, et l'heure d'une ligne n'est jamais avant celle de l'action (la lecture moins ses
+-- heures pleines). Core prend parfois, pour une ligne neuve du journal, une copie venue d'un autre
+-- officier par l'historique, celle d'une autre action (il croit la ligne déjà connue ; après une
+-- absence, un dépôt fait avant le lancement et lu par un autre officier juste après lui) : c'est elle
+-- que ce don aurait sinon (et à 30 s près, Fill la refuse aussi). Un don sans after (une version
+-- d'essai de la 2.19.2) : aucune.
+local function LineOf(E, g, key, s, now)
+    if not g.u then return nil end
+    local T, U = E.t, E.u
+    local function scan(lo, hi)
+        for i = GBW.LowerBound(T, lo), #T do
+            if T[i] > hi then return nil end
+            if U[i] == g.u then return i end
+        end
+        return nil
+    end
+    local i = g.t and scan(g.t, g.t)
+    if not i then i = scan(s.start, (g.at or EndOf(s, now)) + L.LATE) end
+    if not i or T[i] < s.start or not g.after or T[i] < g.after - L.AFTER or not Deposit(E, i, key, g.a) then return nil end
+    if (g.ref or g).t ~= T[i] then (g.ref or g).t = T[i] end
+    return i
+end
+
+-- les lignes d'archive de cette heure t, des dépôts de ce joueur et de cette somme
+local function LinesAt(E, key, a, t)
+    local T, out = E.t, {}
+    for i = GBW.LowerBound(T, t), #T do
+        if T[i] ~= t then break end
+        if Deposit(E, i, key, a) then out[#out + 1] = i end
+    end
+    return out
+end
+
+-- [u] = le jackpot pendant lequel ce don a été fait (false : deux le disent) ; et les tirages reçus dont
+-- les dons ne sont pas tous là, à demander à celui qui les a tirés
+local function FindGifts(guild)
+    local E, now = guild.E, GetServerTime()
+    local U = E.u
+    local mark, want = {}, {}
+    local function put(i, s)
+        local u, o = U[i], mark[U[i]]
+        if o == nil then mark[u] = s elseif o ~= s then mark[u] = false end
+    end
+    local spans = {}
+    for _, dr in ipairs(guild.lottery and guild.lottery.draws or {}) do
+        if dr.kind == "j" and dr.start and dr.t then spans[#spans + 1] = dr end
+    end
+    local live = L.Live(guild)
+    if Mine(live) and live.start and not live.opening then spans[#spans + 1] = live end
+    for _, s in ipairs(spans) do
+        local gifts, mine = GiftsOf(s), s.here or s.ev ~= nil
+        if gifts and mine then
+            -- chez celui qui l'a tiré : la ligne de chaque don
+            for _, g in ipairs(gifts) do
+                local i = LineOf(E, g, g.key, s, now)
+                if i then put(i, s) end
+            end
+        elseif gifts then
+            -- reçu : les lignes de l'heure de chaque don, autant qu'il y a de dons de ce joueur et de
+            -- cette somme à cette heure
+            local groups = {}
+            for _, g in ipairs(gifts) do
+                if g.t then
+                    local id = g.key .. "|" .. g.a .. "|" .. g.t
+                    local q = groups[id]
+                    if not q then q = { g = g, n = 0 }; groups[id] = q end
+                    q.n = q.n + 1
+                end
+            end
+            for _, q in pairs(groups) do
+                local lines = LinesAt(E, q.g.key, q.g.a, q.g.t)
+                if #lines == q.n then
+                    for _, i in ipairs(lines) do put(i, s) end
+                end
+            end
+        elseif mine then
+            -- un tirage d'avant la 2.19.2 (ses dons n'ont pas l'instant de leur lecture), chez celui qui
+            -- l'a tiré : rien. Dans son archive, la ligne d'un don se perd parfois sur la copie d'un
+            -- autre dépôt de la même somme (Core, après une absence) ; sans cet instant, rien ne les
+            -- distingue, et une autre ligne serait dite.
+        elseif s.ng then
+            want[#want + 1] = s
+        end
+    end
+    return mark, want
+end
+
+-- Ce don (la ligne i de l'archive) a-t-il été fait pendant un jackpot : le jackpot, ou rien ; et, sinon,
+-- un tirage reçu de son heure dont les dons, demandés à celui qui l'a tiré, pourraient le dire. Calculé
+-- pour toute l'archive une fois par changement.
+local giftKey, giftMark, giftWant = nil, {}, {}
+function L.GiftOf(guild, i)
+    local E = guild and guild.E
+    local u = E and E.u and E.u[i]
+    if not u then return nil end
+    local live = L.Live(guild)
+    local key = table.concat({ tostring(guild), L.ver, GBW.dataVersion, live and live.id or "",
+        live and live.ev and #live.ev or 0, live and live.opening and 1 or 0 }, "|")
+    if key ~= giftKey then
+        giftKey = key
+        giftMark, giftWant = FindGifts(guild)
+    end
+    local s = giftMark[u]
+    if s then return s end
+    local t = E.t[i]
+    for _, dr in ipairs(giftWant) do
+        if t >= dr.start and t <= dr.t + L.LATE then return nil, dr end
+    end
+    return nil
+end
+
+-- ce que l'infobulle de la ligne en dit
+function L.GiftText(s)
+    if s.ev then return Tf("Donné pendant le jackpot en cours, lancé par %s.", GBW.Short(s.by)) end
+    local when = W.Date("%d/%m à %H h %M", s.start)
+    if s.state == "x" then return Tf("Donné pendant le jackpot lancé par %s le %s, annulé depuis.", GBW.Short(s.by), when) end
+    return Tf("Donné pendant le jackpot lancé par %s le %s.", GBW.Short(s.by), when)
+end
+
+-- ---------------------------------------------------------------------------
 -- Le partage entre officiers : « D3 » en privé, des entrées séparées par ^, leurs champs par ~ ;
 -- les noms sans royaume (chaque client de WoW Forever a le sien), refaits à l'arrivée.
 -- Le jackpot (2.8.0 ou plus) :
@@ -1115,7 +1384,45 @@ local function Pack(out, tag, id, items)
     if #cur > 0 then out[#out + 1] = tag .. "~" .. id .. "~" .. table.concat(cur, ",") end
 end
 
-local function Entries(dr, withPlayers)
+-- Ses dons (2.19.2), en dernier : « G~id~premier~nombre~nom:somme:heure,... », l'heure de la ligne
+-- d'archive de chacun, ou 0 (sa ligne n'est plus là, ou une autre de ses lignes a la même heure, le même
+-- joueur et la même somme sans être un don à cette heure) ; le rang du premier don de l'entrée (reçue
+-- deux fois, elle ne compte qu'une fois). Seulement de celui qui l'a tiré.
+local function GiftEntries(out, dr)
+    local gifts = dr.kind == "j" and dr.here and dr.ng and dr.gifts
+    local guild = GBW:GetGuild()
+    if not gifts or not dr.start or not guild then return end
+    local E, now = guild.E, GetServerTime()
+    local at, count, alone = {}, {}, {}
+    for k, g in ipairs(gifts) do
+        local i = LineOf(E, g, g.key, dr, now)
+        if i then
+            at[k] = E.t[i]
+            local id = g.key .. "|" .. g.a .. "|" .. at[k]
+            count[id] = (count[id] or 0) + 1
+        end
+    end
+    for k, g in ipairs(gifts) do
+        if at[k] then
+            local id = g.key .. "|" .. g.a .. "|" .. at[k]
+            if alone[id] == nil then alone[id] = #LinesAt(E, g.key, g.a, at[k]) == count[id] end
+            if not alone[id] then at[k] = nil end
+        end
+    end
+    local cur, size, first = {}, 0, 1
+    for k, g in ipairs(gifts) do
+        local e = Base(g.key) .. ":" .. g.a .. ":" .. (at[k] or 0)
+        if size + #e + 1 > 140 and #cur > 0 then
+            out[#out + 1] = table.concat({ "G", dr.id, first, #gifts, table.concat(cur, ",") }, "~")
+            cur, size, first = {}, 0, k
+        end
+        cur[#cur + 1] = e
+        size = size + #e + 1
+    end
+    if #cur > 0 then out[#out + 1] = table.concat({ "G", dr.id, first, #gifts, table.concat(cur, ",") }, "~") end
+end
+
+local function Entries(dr, withPlayers, withGifts)
     local out
     if dr.kind == "j" then
         out = { table.concat({ "J", dr.id, dr.t, Base(dr.by), dr.state, dr.srev or 0, dr.done or 0, dr.drev or 0,
@@ -1142,6 +1449,9 @@ local function Entries(dr, withPlayers)
     local items = {}
     for _, o in ipairs(dr.out or {}) do if type(o) == "table" then items[#items + 1] = Base(o.key) .. ":" .. o.given end end
     Pack(out, "O", dr.id, items)
+    -- combien il garde de dons (2.19.2) : « K~id~nombre », toujours (qui ne les a pas sait les demander)
+    if dr.kind == "j" and dr.ng then out[#out + 1] = "K~" .. dr.id .. "~" .. dr.ng end
+    if withGifts then GiftEntries(out, dr) end
     return out
 end
 
@@ -1191,19 +1501,19 @@ end
 -- Les participants d'un tirage tout juste fait, envoyés avec lui seulement s'ils arrivent avant la fin du
 -- défilement chez chaque officier : un message d'addon par seconde, à chacun tour à tour (au-delà, ils
 -- tiendraient la file plus d'une minute, et ce qui suit, un nouveau jackpot compris, attendrait).
-function L.InTime(guild, dr)
+function L.InTime(guild, dr, withGifts)
     local n = 0
     for _, name in ipairs(GBW.OnlineViewers and GBW.OnlineViewers() or {}) do
         if L.Speaks(guild, name, true) then n = n + 1 end
     end
-    return n > 0 and (#L.Messages(Entries(dr, true)) + 1) * n * 1.1 <= L.ROLL - 3
+    return n > 0 and (#L.Messages(Entries(dr, true, withGifts)) + 1) * n * 1.1 <= L.ROLL - 3
 end
 
-function L.Share(list, to, withPlayers)
+function L.Share(list, to, withPlayers, withGifts)
     local old, jack = {}, {}
     for _, dr in ipairs(list) do
         local into = (dr.kind == "j") and jack or old
-        for _, e in ipairs(Entries(dr, withPlayers)) do into[#into + 1] = e end
+        for _, e in ipairs(Entries(dr, withPlayers, withGifts)) do into[#into + 1] = e end
     end
     local a = (#old > 0) and Post(old, to) or nil
     local b = (#jack > 0) and Post(jack, to, true) or nil
@@ -1239,9 +1549,9 @@ end
 local stamp, given, sent, heard, logins = 0, {}, {}, {}, {}
 
 -- un changement de chez nous (un tirage, un lot remis, un fait après le tirage), aux officiers connectés
-function L.Changed(dr, withPlayers)
+function L.Changed(dr, withPlayers, withGifts)
     stamp = stamp + 1
-    for _, name in ipairs(L.Share({ dr }, nil, withPlayers) or {}) do
+    for _, name in ipairs(L.Share({ dr }, nil, withPlayers, withGifts) or {}) do
         if given[name] == stamp - 1 then given[name] = stamp end
     end
 end
@@ -1280,6 +1590,26 @@ function L.Ask(guild, dr)
     if asked[dr.id] and GetTime() - asked[dr.id] < 300 then return end
     asked[dr.id] = GetTime()
     Post({ "R~" .. dr.id }, by)
+end
+
+-- Les dons d'un tirage reçu, demandés à celui qui l'a tiré quand l'historique en a besoin (« Q~id ») :
+-- s'il en garde (il le dit, K) et qu'il est en ligne ; une fois par session et par tirage, une demande
+-- toutes les 20 s au plus (la suivante, la vue redessinée à la fin de l'attente).
+local giftAsked, giftAskAt, giftLater = {}, nil, false
+function L.AskGifts(guild, dr)
+    if not guild or not dr or dr.here or dr.kind ~= "j" or not dr.ng or giftAsked[dr.id] or GiftsOf(dr) then return end
+    local by = dr.by
+    if by == GBW.Me() or not L.Speaks(guild, by, true) or not (GBW.Online and GBW.Online(by)) then return end
+    local wait = giftAskAt and 20 - (GetTime() - giftAskAt) or 0
+    if wait > 0 then
+        if not giftLater then
+            giftLater = true
+            C_Timer.After(wait + 0.1, function() giftLater = false; GBW.ScheduleRefresh() end)
+        end
+        return
+    end
+    if not Post({ "Q~" .. dr.id }, by) then return end
+    giftAsked[dr.id], giftAskAt = true, GetTime()
 end
 
 -- un nom reçu (sans royaume) : la clé de chez nous (jamais de codes du jeu, « | »)
@@ -1332,6 +1662,7 @@ function GBW.TakeDraws(sender, text)
     local byId = {}
     for _, dr in ipairs(d.draws) do byId[dr.id] = dr end
     local now, changed, replied, me, fresh, grown = GetServerTime(), false, false, GBW.Me(), {}, {}
+    local repliedQ = false
     local from = Base(sender)                     -- (qui envoie)
     for e in (text .. "^"):gmatch("([^%^]*)%^") do
         local f = Split(e, "~")
@@ -1444,6 +1775,46 @@ function GBW.TakeDraws(sender, text)
                         grown[dr] = true
                     end
                 end
+            end
+        elseif tag == "K" and #f == 3 and id then
+            -- combien un tirage garde de dons (2.19.2) : de celui qui l'a tiré seulement
+            local dr, total = byId[id], tonumber(f[3])
+            local source = dr and Base(dr.by) == from
+            if dr and source and dr.kind == "j" and not dr.here and total and total % 1 == 0 and total >= 1
+                and total <= 5000 and dr.ng == nil then
+                dr.ng = total
+                changed = true
+            end
+        elseif tag == "G" and #f == 5 and id then
+            -- des dons (2.19.2) : de celui qui a tiré seulement ; à leur rang, chacun une seule fois, tous du
+            -- même nombre ; l'heure de la ligne de chacun, du lancement à une heure après le tirage (0 : rien)
+            local dr, first, total = byId[id], tonumber(f[3]), tonumber(f[4])
+            local source = dr and Base(dr.by) == from
+            if dr and source and dr.kind == "j" and not dr.here and dr.start and dr.t and first and total
+                and first % 1 == 0 and total % 1 == 0 and first >= 1 and first <= total and total <= 5000
+                and (dr.ng == nil or dr.ng == total) then
+                dr.ng, dr.gifts = total, dr.gifts or {}
+                for j, x in ipairs(Split(f[5], ",")) do
+                    local name, a, t = x:match("^(.+):(%d+):(%d+)$")
+                    local key, k = KeyOf(name), first + j - 1
+                    a, t = tonumber(a), tonumber(t)
+                    if key and a and t and k <= total and a >= 1 and a <= 1e11 and not dr.gifts[k] then
+                        if t < dr.start or t > dr.t + L.LATE then t = nil end
+                        dr.gifts[k] = { key = key, a = a, t = t }
+                        changed = true
+                    end
+                end
+            end
+        elseif tag == "Q" and #f == 2 and id and not repliedQ then
+            -- ses dons (2.19.2), demandés pour l'historique : une demande par message, une réponse par
+            -- officier et par tirage toutes les 4 minutes
+            repliedQ = true
+            local dr, k = byId[id], sender .. "|Q|" .. id
+            if dr and dr.kind == "j" and dr.here and dr.ng and dr.gifts and not (answered[k] and GetTime() - answered[k] < 240) then
+                answered[k] = GetTime()
+                local out = { "K~" .. dr.id .. "~" .. dr.ng }
+                GiftEntries(out, dr)
+                Post(out, sender, true)
             end
         elseif tag == "R" and #f == 2 and id and not replied then
             -- une demande par message, une réponse par officier et par tirage toutes les 4 minutes
@@ -2978,6 +3349,10 @@ end
 -- L'anglais de chaque texte de la loterie (la clé : le texte français)
 -- ---------------------------------------------------------------------------
 ns.AddEN({
+    -- un don fait pendant un jackpot, dans l'infobulle de l'historique (2.19.2, L.GiftText)
+    ["Donné pendant le jackpot en cours, lancé par %s."] = "Given during the current jackpot, started by %s.",
+    ["Donné pendant le jackpot lancé par %s le %s."] = "Given during the jackpot %s started on %s.",
+    ["Donné pendant le jackpot lancé par %s le %s, annulé depuis."] = "Given during the jackpot %s started on %s, since cancelled.",
     -- les sommes, les durées
     ["%s po %s pa"] = "%sg %ss",
     ["%s po"] = "%sg",

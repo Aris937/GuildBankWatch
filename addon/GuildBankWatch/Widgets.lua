@@ -26,6 +26,7 @@ local C = {
     red    = { 0.94, 0.44, 0.44, 1 },
     orange = { 0.97, 0.64, 0.32, 1 },
     blue   = { 0.50, 0.69, 0.96, 1 },
+    lottery = { 1, 0.86, 0.24, 1 },       -- un don d'or fait pendant un jackpot (l'historique, 2.19.2)
     -- les couleurs que le thème Doré change (dans le thème Simple, celles de toujours)
     repair = { 0.97, 0.64, 0.32, 1 },     -- l'action Réparation
     tabBuy = { 0.50, 0.69, 0.96, 1 },     -- l'action Achat d'onglet

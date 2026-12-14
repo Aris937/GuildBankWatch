@@ -482,20 +482,27 @@ function A.Compute(guild, since, check)
     end
 
     -- 3. un joueur validé n'est jugé que sur ce qu'il a fait depuis la validation (s'il recommence,
-    -- il revient) : ses actions depuis, comptées à part
+    -- il revient) : ses actions depuis, comptées à part. Le journal de la banque ne date qu'à l'heure
+    -- près (une ligne lue « il y a 0 h » prend l'heure de la lecture) : une ligne ne compte que si son
+    -- heure la place sûrement après la validation, à plus de GBW.TOL. Jusqu'à la 2.19.1, des retraits
+    -- faits juste avant la validation et lus après le faisaient revenir sans rien de neuf, jusqu'à ce
+    -- qu'on retire et remette la validation.
     local since0, after = since or 0, {}
     local from
     for key in pairs(members) do
         local v = GBW.Verdict(guild, key)
-        if v and v.s == "ok" and v.t > since0 then
-            after[key] = v.t
-            if not from or v.t < from then from = v.t end
+        local t0 = v and v.s == "ok" and v.t + GBW.TOL
+        if t0 and t0 > since0 then
+            after[key] = t0
+            if not from or t0 < from then from = t0 end
         end
     end
     local shadows = {}
     if from then
+        -- (les dépôts des autres sont lus depuis SNIPE_WINDOW avant : un retrait compté peut
+        -- reprendre un objet déposé avant la validation ou dans l'heure qui la suit)
         local dep2 = {}
-        for i = GBW.LowerBound(T, from), last do
+        for i = GBW.LowerBound(T, math.max(from - SNIPE_WINDOW, since0)), last do
             if check and i % 256 == 0 then check() end
             local info = KTI[KT[i]]
             local kind, ttype, t = info.kind, info.type, T[i]
@@ -509,6 +516,21 @@ function A.Compute(guild, since, check)
                     if #d > 8 then table.remove(d, 1); table.remove(d, 1) end
                 end
                 local t0 = after[key]
+                -- (tout retrait reprend le dépôt d'un autre qu'il peut reprendre, compté ou non, comme
+                -- dans la partie 2 : sinon un retrait plus tardif d'un joueur validé le reprendrait une
+                -- seconde fois, une reprise qui n'a pas eu lieu)
+                local sniped = false
+                local d = kind == "item" and ttype == "withdraw" and id and dep2[id]
+                if d then
+                    for j = #d - 1, 1, -2 do
+                        local who, dt = d[j], d[j + 1]
+                        if who and who ~= key and t - dt <= SNIPE_WINDOW and t - dt >= -600 then
+                            d[j] = false
+                            sniped = true
+                            break
+                        end
+                    end
+                end
                 if t0 and t >= t0 then
                     local m = shadows[key]
                     if not m then m = NewMember(key); shadows[key] = m end
@@ -536,17 +558,7 @@ function A.Compute(guild, since, check)
                             m.sV = m.sV + v; m.sN = m.sN + 1
                         end
                         Withdrew(m, t, w == 1)
-                        local d = id and dep2[id]
-                        if d then
-                            for j = #d - 1, 1, -2 do
-                                local who, dt = d[j], d[j + 1]
-                                if who and who ~= key and t - dt <= SNIPE_WINDOW and t - dt >= -600 then
-                                    m.snipes = m.snipes + 1
-                                    d[j] = false
-                                    break
-                                end
-                            end
-                        end
+                        if sniped then m.snipes = m.snipes + 1 end
                     elseif ttype == "repair" then
                         m.repair = m.repair + v
                     elseif ttype == "withdrawForTab" then
@@ -574,7 +586,7 @@ function A.Compute(guild, since, check)
         if v and v.s == "ok" then
             -- validé : seul ce qu'il a fait depuis compte ; validé avant la période, toute la période
             local sh = shadows[m.key]
-            if v.t > since0 then
+            if after[m.key] then
                 if sh then Score(sh, refV, refN, guild, now) end
                 m.relapse = (sh and sh.level ~= "low") and sh or nil
             else

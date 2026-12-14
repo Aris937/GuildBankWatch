@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "2.19.1"
+local VERSION = "2.19.2"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -1002,6 +1002,8 @@ local function FixTwins(g)
             end
         end
         g.dedup = (g.dedup or 0) + dropped
+        -- (2.19.2) un don d'un jackpot sur une copie retirée passe à la ligne gardée (Lottery.lua)
+        if ns.L and ns.L.Moved then ns.L.Moved(g, moved) end
     end
     -- (les lignes d'historique qu'une série en cours gardait en attente : reçues sous une version
     -- d'avant, donc d'une version d'avant ; voir H.Resolve, la seconde déjà connue)
@@ -2090,6 +2092,7 @@ local function ProcessWindow(guild, bucket, W, own, tab, label, whole, fresh)
         if not found[i] then
             local _, u = AddEntry(guild, W[i].data)
             W[i].el.u, W[i].el.et = u, W[i].data.t
+            W[i].made = u          -- (2.19.2) la ligne que cette lecture a créée pour cette ligne du journal (TakeRead)
             added = added + 1
         end
     end
@@ -2241,7 +2244,7 @@ local function ReadMoney(scanTime, me)
             local o = Offset(y, mo, d, h)
             raw[#raw + 1] = table.concat({ ttype, who, tostring(amount), tostring(o) }, "~")
             W[#W + 1] = {
-                sig = MoneySig(ttype, who, amount), t = scanTime - o, o = o,
+                sig = MoneySig(ttype, who, amount), t = scanTime - o, o = o, api = i,
                 data = { t = scanTime - o, o = o, kind = "money", type = ttype, who = who,
                     amount = amount or 0, tabName = "Or", by = me },
             }
@@ -2260,6 +2263,35 @@ local function TakeRead(guild, r)
     local whole = (GuildBankWatchDB.apiOrder ~= nil or #W == 1) or "maybe"
     local added = ProcessWindow(guild, r.bucket, W, true, r.which, r.label, whole, r.fresh)
     visitAdded = visitAdded + added
+    -- (2.19.2) la ligne d'archive de chaque ligne de ce journal de l'or, par sa place dans la réponse du
+    -- jeu (api) : le jackpot, qui lit le même journal dans le même événement, y trouve celle de chacun
+    -- de ses dons (Lottery.lua, L.GiftLine). fresh : une ligne que cette lecture vient de créer avec cette
+    -- ligne du journal même ; sinon, la séquence l'a prise pour une ligne déjà là, peut-être à tort : une
+    -- copie venue par l'historique d'un autre (après une absence, celle d'une autre action de la même
+    -- somme), ou, dans un journal qui se répète (deux joueurs qui donnent la même somme à tour de rôle),
+    -- toute la lecture calée quelques lignes trop loin, sur la ligne d'un dépôt d'avant
+    if r.bucket == "money" then
+        local list = {}
+        for _, w in ipairs(W) do
+            if w.api and w.el and w.el.u and w.el.et and w.data then
+                list[w.api] = { who = w.data.who, type = w.data.type, a = w.data.amount, u = w.el.u, t = w.el.et,
+                    fresh = (w.made ~= nil and w.made == w.el.u) or nil }
+            end
+        end
+        -- (ev : l'événement où ce journal a été lu, pour qui le reprendra, GBW.MoneyLines)
+        GBW.moneyLast = { fp = r.fp, list = list, ev = r.ev }
+        -- (une lecture gardée le temps d'un historique, rangée maintenant : les dons qu'elle a apportés)
+        if r.held and ns.L and ns.L.Late then ns.L.Late(r.held, list) end
+    end
+end
+
+-- ce journal de l'or, lu à l'instant dans cet événement (OnLogUpdate), a sa ligne d'archive pour chaque
+-- place (GBW.moneyNew, lu par le jackpot) : celui que l'archive vient de ranger, ou le même que le
+-- dernier rangé (from : l'événement où celui-là a été lu ; dans un journal qui se répète, un journal
+-- identique peut avoir glissé depuis, et le jackpot ne le prend que lu depuis sa lecture d'avant)
+function GBW.MoneyLines(fp)
+    local last = GBW.moneyLast
+    if last and last.fp == fp then GBW.moneyNew = { ev = GBW.logEvent, list = last.list, from = last.ev } end
 end
 
 -- Le jeu donne le nom d'un joueur seulement une fois chargé : avant, il le laisse vide. Un journal
@@ -2286,9 +2318,11 @@ function GBW:ReadOne(which)
         bucket = "tab" .. which
         if label and not label:find("^Onglet %d+$") then guild.tabNames[which] = Clean(label, 40) end
     end
+    if which == "money" then GBW.moneyNew = nil end
     -- journal vide, ou identique à la dernière lecture (rien de neuf, ou cache périmé)
     if #W == 0 then return end
     if fp == guild.lastRaw[bucket] then
+        if which == "money" then GBW.MoneyLines(fp) end
         -- rien de neuf, mais le serveur vient de le redonner à notre demande : ce journal prouve
         -- encore ce que l'archive compte en trop (une fois par session et par journal ; la
         -- lecture d'avant la 2.5.1 ne nettoyait rien)
@@ -2336,11 +2370,27 @@ function GBW:ReadOne(which)
     nameWait[bucket], linkWait[bucket] = nil, nil
     -- (fresh : le serveur vient de répondre à notre demande pour cet onglet ; sinon ce journal
     -- est peut-être celui d'une réponse plus ancienne, gardée par le jeu)
-    local r = { which = which, bucket = bucket, W = W, fp = fp, label = label, fresh = (scanPending == which) }
+    local r = { which = which, bucket = bucket, W = W, fp = fp, label = label, fresh = (scanPending == which), ev = GBW.logEvent }
     -- L'historique d'un témoin est en train d'arriver : ce journal, lu à l'instant où il est
     -- arrivé (ses heures sont justes), est gardé tel quel et rangé à la fin du tour, dans l'ordre.
-    if ns.H and ns.H.HoldRead(r) then return end
+    local holding, kept = false, nil
+    if ns.H then holding, kept = ns.H.HoldRead(r) end
+    if holding then
+        -- (2.19.2) le jackpot note la place de ses dons dans ce journal : leur ligne quand il sera rangé
+        -- (le même journal déjà gardé : sa place dans celui-là)
+        if which == "money" then
+            if not (kept and kept.held) then
+                GBW.session = GBW.session or (GetServerTime() .. "." .. math.floor(GetTime() * 1000) % 1000000)
+                GBW.heldCount = (GBW.heldCount or 0) + 1
+                kept = kept or r
+                kept.held = GBW.session .. ":" .. GBW.heldCount
+            end
+            GBW.moneyNew = { ev = GBW.logEvent, held = kept.held, from = kept.ev }
+        end
+        return
+    end
     TakeRead(guild, r)
+    if which == "money" then GBW.MoneyLines(fp) end
 end
 
 -- un journal gardé pendant l'historique d'un témoin, rangé maintenant
@@ -2484,6 +2534,7 @@ end
 -- les onglets dont le contenu a changé : une donnée arrivée est ainsi lue tout de suite,
 -- jamais plus tard avec une heure faussée.
 local function OnLogUpdate()
+    GBW.logEvent = (GBW.logEvent or 0) + 1     -- (les lignes neuves de l'or de cette arrivée, voir ProcessWindow)
     local guild = GBW:GetGuild()
     if guild then
         local now = GetServerTime()
@@ -3498,6 +3549,9 @@ GBW:SetScript("OnEvent", function(self, event, ...)
             C_Timer.NewTicker(30, RemoteScan)
         end)
     elseif event == "PLAYER_LOGOUT" then
+        -- un historique reçu à moitié : le tour en cours s'arrête et range ce qu'il a apporté, avant
+        -- la sauvegarde (History.lua, H.OnLogout ; sans faire échouer le reste si quelque chose casse)
+        if ns.H and ns.H.OnLogout then pcall(ns.H.OnLogout) end
         -- l'historique part dans la sauvegarde en lignes compactes
         local db = GuildBankWatchDB
         db.charGuild = db.charGuild or {}

@@ -35,7 +35,7 @@ local DORE = {
     bg = hex("111113"), bar = hex("1a191c"), panel = hex("151517"), input = hex("0a0a0c"),
     btn = { 1, 1, 1, 0.05 }, zebra = hex("0e0e11"), hover = { 1, 0.82, 0, 0.08 }, line = hex("26262b"),
     text = hex("e8e8e8"), muted = hex("9d9da3"), faint = hex("85858b"), accent = hex("ffd100"),
-    green = hex("66d063"), red = hex("ff6b5b"), orange = hex("ffa040"), blue = hex("8fb8ff"),
+    green = hex("66d063"), red = hex("ff6b5b"), orange = hex("ffa040"), blue = hex("8fb8ff"), lottery = hex("ffe14d"),
     repair = hex("8fb8ff"), tabBuy = hex("c59bff"),
     edge = hex("3a3a3f"), focus = hex("a07d32"), track = { 1, 1, 1, 0.04 }, thumb = hex("5c4720"),
     menuEdge = hex("5c4720"),

@@ -256,7 +256,7 @@ end
 -- (des clés de traduction : traduites au moment de les montrer)
 local CHOICES = {
     { "ok", "Valider", "Validé", "Valider : vu, c'est normal",
-        "Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions d'après la validation.",
+        "Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près).",
         "Validé %s. Clic : annuler." },
     { "watch", "Surveiller", "Surveillé", "Surveillance accrue",
         "Toujours en tête de la liste des gualeux, même sans rien de suspect.",
@@ -462,6 +462,11 @@ local function HistEnter(row)
     else
         GameTooltip:SetText(a and (a[3] and Tr(a[3]) or (a[1] .. " d'or")) or (info.type .. " d'or"), 1, 1, 1)
         GameTooltip:AddLine(Tf("%s par %s, le %s", W.Money(E.n[i]), Who(key), W.When(E.t[i])), 0.8, 0.82, 0.86, true)
+        local s = info.type == "deposit" and ns.L and ns.L.GiftOf and ns.L.GiftOf(guild, i)
+        if s then
+            local c = C.lottery
+            GameTooltip:AddLine(ns.L.GiftText(s), c[1], c[2], c[3], true)
+        end
         GameTooltip:AddLine(Tr("Clic : fiche du joueur."), 0.55, 0.58, 0.64, true)
     end
     if E.v[i] == 1 and GBW.TrustCounts(guild, i) then
@@ -538,7 +543,16 @@ local function HistFill(row, i)
     W.Color(row.act, a and a[2] or C.text)
     if info.kind == "money" then
         row.icon:SetTexture(GOLD_ICON)
-        row.item:SetText(W.Money(E.n[i]))
+        -- un don fait pendant un jackpot (2.19.2) : dit après la somme, en jaune ; ses dons demandés à
+        -- celui qui l'a tiré quand ils pourraient le dire
+        local text = W.Money(E.n[i])
+        local L = info.type == "deposit" and ns.L
+        if L and L.GiftOf then
+            local s, want = L.GiftOf(guild, i)
+            if s then text = text .. "   " .. W.Hex(C.lottery) .. Tr("durant une loterie") .. "|r"
+            elseif want then L.AskGifts(guild, want) end
+        end
+        row.item:SetText(text)
         W.Color(row.item, C.text)
         row.qty:SetText("")
         row.tab:SetText(Tr("Or"))
@@ -2542,6 +2556,8 @@ function UI:SetFilter(text) UI:Find(text) end
 -- retrait(s), %s fois, Exporter en CSV...) n'y sont pas répétées.
 -- ---------------------------------------------------------------------------
 ns.AddEN({
+    -- un don d'or fait pendant un jackpot, dans l'historique (2.19.2)
+    ["durant une loterie"] = "during a lottery",
     -- une vue qui casse (2.17.2, UI.DeadView)
     ["Cet onglet n'a pas pu s'ouvrir à cause d'une erreur."] = "This tab couldn't open because of an error.",
     -- les actions (les mêmes clés que GBW.TYPE_LABEL de Core.lua : le même anglais)
@@ -2598,8 +2614,8 @@ ns.AddEN({
     ["Valider"] = "Approve",
     ["Surveiller"] = "Watch",
     ["Valider : vu, c'est normal"] = "Approve: seen, it's fine",
-    ["Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions d'après la validation."] =
-        "Takes them off the leech list. They only come back if they do it again: from now on, only what happens after the approval counts.",
+    ["Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près)."] =
+        "Takes them off the leech list. They only come back if they do it again: from now on, only what happens more than an hour after the approval counts (the bank log only gives times to the hour).",
     ["Surveillance accrue"] = "Close watch",
     ["Toujours en tête de la liste des gualeux, même sans rien de suspect."] =
         "Always at the top of the leech list, even with nothing suspicious.",
