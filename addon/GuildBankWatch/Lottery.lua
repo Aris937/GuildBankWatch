@@ -410,8 +410,10 @@ end
 -- Une réponse sûrement d'après le début de l'étape (stepAt) : aucune demande plus ancienne, d'un autre
 -- (l'interface Blizzard) ou des nôtres restée sans réponse, ni aucune demande d'un onglet d'objets ne
 -- peut encore arriver à sa place (Core).
+-- (3.0) l'ouverture : nos propres demandes déjà parties gênent 2 s au lieu de 8 tant que le serveur
+-- répond vite (Core, StrayBlocks)
 local function Sure(live)
-    return not (GBW.StrayBlocks and GBW.StrayBlocks(live.stepAt or 0))
+    return not (GBW.StrayBlocks and GBW.StrayBlocks(live.stepAt or 0, live.opening == true))
 end
 
 -- une étape attend des lectures sûres de l'or (l'ouverture, la fin, le suivi d'après le tirage) : Core
@@ -420,6 +422,9 @@ function L.Busy()
     local live, t = L.Live(GBW:GetGuild()), GetTime()
     -- (une ouverture ou une attente du suivi qui dure : les onglets d'objets rendus à Core au bout d'une minute)
     if Mine(live) and ((live.opening and t - (live.stepAt or 0) < 60) or live.stop) then return true end
+    -- (3.0) « Lancer le jackpot ? » à l'écran : les onglets d'objets attendent déjà (30 s au plus), pour
+    -- qu'aucune relecture des onglets ne soit en cours au clic
+    if not live and L.askAt and t - L.askAt < 30 and L.ask and L.ask:IsShown() then return true end
     return L.watch ~= nil and L.watch.after ~= nil and t - (L.watch.stepAt or 0) < 60
 end
 
@@ -441,7 +446,7 @@ end
 
 -- Lancer : le jackpot s'ouvre à la seconde réponse du serveur à des demandes faites après le clic
 -- (voir plus haut) ; rien de ce qui s'est passé avant ne compte. L'annonce et le temps partent à
--- l'ouverture.
+-- l'ouverture (3.0 : environ une seconde après le clic, voir Sure).
 function L.Start(guild)
     if not L.CanStart(guild) then return end
     local d = L.Data(guild)
@@ -451,7 +456,7 @@ function L.Start(guild)
         announce = r.announce, look24 = r.look24, run = 0, ev = {}, seen = now,
         opening = true, after = GBW.moneyAsked or 0, reads = 0, stepAt = GetTime(), clicked = now }
     d.live = live
-    L.session, mark, L.empty = live.id, nil, nil
+    L.session, mark, L.empty, L.askAt = live.id, nil, nil, nil
     L.Notice(live)
     L.Arm()
     if GBW.HoldTabs then GBW.HoldTabs() end
@@ -2511,6 +2516,8 @@ function L:AskStart()
     self.ask.dur = L.Data(guild).jrules.dur
     self:AskText()
     self.ask:Show()
+    L.askAt = GetTime()
+    if GBW.HoldTabs then GBW.HoldTabs() end
 end
 function L:AskText()
     local m = Minutes(self.ask.dur)
@@ -3117,7 +3124,7 @@ function L:LiveTick(guild, live, res)
     local stopping = live.stop and mine
     local head = Tr(stopping and "Tirage au sort" or (paused and "En pause" or (live.opening and "Ouverture" or "Fin dans")))
     c[1].label:SetText(T.dore and head or W.Upper(head))
-    c[1].value:SetText(stopping and Tr("Imminent") or Clock(left))
+    c[1].value:SetText(stopping and Tr("Imminent") or ((live.opening and not paused) and Tr("Imminente") or Clock(left)))
     W.Color(c[1].value, stopping and (T.dore and T.GOLD or C.accent) or ((paused or live.opening) and C.muted or (T.dore and T.WHITE or C.text)))
     local steps = mine and not live.stop and not live.opening
     Show(c[1].less, steps)
@@ -3537,6 +3544,7 @@ ns.AddEN({
     ["En pause"] = "Paused",
     ["Ouverture"] = "Opening",
     ["Imminent"] = "Any second",
+    ["Imminente"] = "Any second",
     ["Tirage au sort en cours"] = "Drawing the winner",
     ["tout pour le gagnant"] = "all to the winner",
     ["%s %% pour le gagnant"] = "%s%% to the winner",

@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.0.0
+
+Important bug fixes, including duplicates.
+
+Correctifs de bugs importants, dont les doublons.
+
 ## 2.19.2
 
 New: in the history, a gold deposit made during a jackpot now says "during a lottery", in yellow (for jackpots from this version on). Fixes: a validated player no longer comes back in Leeches on their own, and a large history arrives much faster and in full, with no duplicate lines after a /reload.

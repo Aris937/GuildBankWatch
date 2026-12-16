@@ -64,6 +64,7 @@ local SAME_WAIT    = 3600
 local SEND_EVERY   = 1.2
 local IDLE_LIMIT   = 45      -- secondes sans nouvelles de l'envoyeur : l'envoi est coupé
 local SCAN_BUDGET  = 8000    -- lignes parcourues au plus par message préparé
+local FORCE_BUDGET = 20000   -- (3.0) lignes parcourues au plus par message pour les voisines (H.Next)
 local MAX_PAYLOAD  = 238
 local FAR          = 4000000000
 local SEED_LINES   = 25      -- la fin de séquence envoyée : un journal plein
@@ -82,9 +83,74 @@ local lastWitnessOffer = -1000
 local settled = false
 local busyTries = 0
 local waitSince                  -- depuis quand on attend l'officier du tour d'avant (cette session)
+-- (3.0) un repère par officier : ceux qui nous ont servis cette session (une fois chacun), la
+-- suite des demandes après une série finie (looping), la dernière relance sur la demande d'un autre
+local servedNow, looping, lookedAt = {}, false, -1000
+-- (3.0) doubt[officier] : un doute sur une ligne qu'il tient (voir H.Doubt) ; il est redemandé une fois
+local doubt, doubted = {}, {}
+local DOUBT_WAIT, DOUBT_MAX, DOUBT_KEEP = 20, 3, 600
+local LOOK_AFTER = 240           -- un autre officier vient de demander : on demande à notre tour après lui
+local LOOK_GAP   = 600
 -- ce que la réception a ignoré depuis la connexion : back, des lignes renvoyées ; twice, des messages
 -- arrivés deux fois ; again, des lignes en plus à une seconde déjà connue (voir OnLines, Resolve)
 H.count = { back = 0, twice = 0, again = 0 }
+-- (3.0) Ce que chaque officier nous a envoyé cette session et que nous tenons tel quel (même seconde,
+-- même confiance), par guilde : key[numéro de ligne] = (seconde * 4 + confiance + 1) * 2^20 + un bit par
+-- officier qui nous l'a envoyée ainsi (bit[officier], 20 par session), since[officier] = la première
+-- fois. Il l'a : notre envoi vers lui ne le lui renvoie pas, tant que la ligne n'a pas changé (voir
+-- H.Next). Seulement tant qu'il est dans la même session (since, et l'heure de son lancement dite dans
+-- A, voir H.OnAccept) : un jeu qui plante ne sauve rien, il n'aurait plus ces lignes.
+-- Un nombre par ligne pour toute la guilde : un nouvel officier reçoit toute l'archive de chaque
+-- officier connecté, et deux tables par officier coûtaient des dizaines de Mo.
+-- Ce qui se note pendant que nous envoyons à ce même officier attend la fin de l'envoi (pend) : les
+-- lignes à envoyer d'une même seconde ne doivent pas changer d'un message à l'autre, voir s.skipped.
+local gaveBy = setmetatable({}, { __mode = "k" })
+H.gave, H.gaveBits = gaveBy, 20
+local function GaveOf(guild, make)
+    local all = gaveBy[guild]
+    if not all and make then
+        all = { key = {}, bit = {}, since = {}, pend = {}, n = 0, used = 0 }
+        gaveBy[guild] = all
+    end
+    return all
+end
+local function GaveNote(all, k, u, key)
+    local c, bit = all.key[u], 2 ^ k
+    if c and math.floor(c / 1048576) == key then
+        if math.floor(c / bit) % 2 == 0 then all.key[u] = c + bit end
+    elseif c or all.n < 200000 then
+        if not c then all.n = all.n + 1 end
+        all.key[u] = key * 1048576 + bit
+    end
+end
+local function GaveFlush(all, from)
+    local q, k = all.pend[from], all.bit[from]
+    if not q then return end
+    all.pend[from] = nil
+    if k then
+        for x = 1, #q, 2 do GaveNote(all, k, q[x], q[x + 1]) end
+    end
+end
+local function Gave(guild, from, u, t, v, rd, cf, p)
+    if not from or not u or t ~= p[1] or v ~= p[8] or (rd or false) ~= (p[9] or false)
+        or (cf or false) ~= (p[10] or false) then return end
+    local all = GaveOf(guild, true)
+    local k = all.bit[from]
+    if not k then
+        -- (plus de bit libre : tout repart de rien, ce qui ne fait que renvoyer des lignes)
+        if all.used >= H.gaveBits then all.key, all.bit, all.since, all.pend, all.n, all.used = {}, {}, {}, {}, 0, 0 end
+        k = all.used
+        all.used, all.bit[from], all.since[from] = k + 1, k, GetServerTime()
+    end
+    if serving and serving.to == from then
+        local q = all.pend[from]
+        if not q then q = {}; all.pend[from] = q end
+        q[#q + 1], q[#q + 2] = u, t * 4 + v + 1
+    else
+        GaveFlush(all, from)
+        GaveNote(all, k, u, t * 4 + v + 1)
+    end
+end
 
 -- ---------------------------------------------------------------------------
 -- Petites aides
@@ -127,30 +193,184 @@ local function Send(msg, channel, target)
     return GBW.SendOk(res), res
 end
 
+local wakeAt
 local function Wake(delay)
     local token = {}
-    wakeToken = token
-    C_Timer.After(delay, function() if wakeToken == token then H.Ask() end end)
+    wakeToken, wakeAt = token, GetTime() + delay
+    C_Timer.After(delay, function() if wakeToken == token then wakeAt = nil; H.Ask() end end)
+end
+
+-- (3.0) Le résumé de nos lignes récentes : DG_N tranches de DG_STEP secondes à partir de w, pour chacune
+-- « nombre.somme.somme » (vide sans ligne). La somme est celle d'une empreinte de chaque ligne (53 bits,
+-- en deux restes), sans ordre : deux officiers qui tiennent les mêmes lignes dans une tranche ont le même
+-- résumé. Une ligne : son heure, son action, son joueur, son objet, son nombre, son onglet, et sa
+-- confiance (non vérifiée avec son témoin, vérifiée par des membres, vérifiée par un officier), et si elle
+-- est datée au jour ou au mois près. Pas les noms des deux témoins d'une ligne vérifiée par des membres,
+-- qui diffèrent d'un officier à l'autre sans que rien ne manque à personne ; le témoin d'une ligne non
+-- vérifiée compte : deux officiers qui la tiennent de deux membres la vérifient en se l'envoyant.
+-- Renvoie aussi la place de la première ligne de la fenêtre.
+local DG_STEP, DG_N = 14400, 10
+local dgMemo, dgSize = {}, 0
+function H.Digest(guild, w)
+    local E = guild.E
+    local T, V, KT, WHO, ID, N, TAB, EX, CF, RD, U = E.t, E.v, E.kt, E.who, E.id, E.n, E.tab, E.ex, E.cf, E.rd, E.u
+    local coarse = guild.coarse
+    local lo = GBW.LowerBound(T, w)
+    local cnt, sa, sb = {}, {}, {}
+    for i = lo, #T do
+        local v = V[i]
+        if v ~= -1 then
+            local k = math.floor((T[i] - w) / DG_STEP)
+            if k >= DG_N then k = DG_N - 1 end
+            local tab = TAB[i]
+            local c = coarse and U[i] and coarse[U[i]]
+            local key = T[i] .. "~" .. KT[i] .. "~" .. WHO[i] .. "~" .. (ID[i] or "") .. "~" .. (N[i] or 0) .. "~"
+                .. (tab and tostring(tab) or "") .. "~" .. (EX[i] or "") .. "~" .. ((v == 1 and ("1" .. (RD[i] or ""))) or (CF[i] and "w") or "2")
+                .. ((c == 2 and "~m") or (c == 1 and "~d") or "")
+            local x = dgMemo[key]
+            if not x then
+                local a, b = 7, 11
+                for c = 1, #key do
+                    local ch = key:byte(c)
+                    a = (a * 131 + ch) % 2147483647
+                    b = (b * 137 + ch) % 4194301
+                end
+                -- (mêlée : une somme de polynômes est linéaire, et deux lignes d'une tranche qui échangent
+                -- leur état, le dernier caractère, donnaient la même somme ; les produits restent exacts,
+                -- sous 2^53)
+                local a2 = (a * (b + 1)) % 2147483647
+                local b2 = (b * (a % 1048573 + 1) + a % 4093) % 4194301
+                x = a2 * 4194304 + b2
+                if dgSize >= 30000 then dgMemo, dgSize = {}, 0 end
+                dgMemo[key], dgSize = x, dgSize + 1
+            end
+            cnt[k] = (cnt[k] or 0) + 1
+            sa[k] = ((sa[k] or 0) + math.floor(x / 4194304)) % 2147483647
+            sb[k] = ((sb[k] or 0) + x % 4194304) % 4194301
+        end
+    end
+    local out = {}
+    for k = 0, DG_N - 1 do
+        out[k + 1] = cnt[k] and (B36(cnt[k]) .. "." .. B36(sa[k]) .. "." .. B36(sb[k])) or ""
+    end
+    return out, lo
+end
+
+-- ce qu'une offre ou un « occupé » ajoute pour un officier de cette version : la fenêtre et son résumé,
+-- puis la dernière fois qu'une ligne plus ancienne que la fenêtre est entrée chez nous ou y a changé
+-- (q : la demande, qui garde le résumé envoyé, voir H.OnAccept)
+function H.OfferMore(guild, q)
+    local w = math.floor(GetServerTime() / DG_STEP) * DG_STEP - (DG_N - 1) * DG_STEP
+    local dg, lo = H.Digest(guild, w)
+    local E = guild.E
+    local AT, U, AG, late = E.at, E.u, guild.again, 0
+    for i = 1, lo - 1 do
+        local x = AT[i]
+        if x and x > late then late = x end
+        local g = AG and AG[U[i]]
+        if g and g > late then late = g end
+    end
+    local more = "\t" .. B36(w) .. ";" .. table.concat(dg, ";") .. "\t" .. B36(late)
+    if #more > 200 then return "" end
+    if q then q.dw, q.dg = w, dg end
+    return more
+end
+
+-- Le résumé reçu d'un officier (dg, late : les deux champs de H.OfferMore), comparé au nôtre sur sa
+-- fenêtre. Renvoie : rien pour nous (toutes ses tranches sont les nôtres, et rien de plus ancien n'est
+-- entré chez lui depuis notre repère mark), les tranches identiques (un bit chacune), la fenêtre.
+function H.Level(guild, mark, dg, late, cache)
+    late = N36(late or "")
+    if not dg or dg == "" or not late then return false end
+    local p = Split(dg, ";")
+    local w, now = N36(p[1]), GetServerTime()
+    if not w or #p ~= DG_N + 1 or w % DG_STEP ~= 0 or w > now or w < now - 3 * 86400 then return false end
+    local mine = cache and cache[w]
+    if not mine then
+        mine = H.Digest(guild, w)
+        if cache then cache[w] = mine end
+    end
+    local mask, all = 0, true
+    for k = 1, DG_N do
+        if mine[k] == p[k + 1] then mask = mask + 2 ^ (k - 1) else all = false end
+    end
+    return all and late <= mark, mask, w
 end
 
 -- une ligne de l'archive, en texte court
-local function Encode(E, i)
+local function Encode(E, i, guild)
+    local c = guild and guild.coarse and E.u[i] and guild.coarse[E.u[i]]
+    -- (3.0, h : sûrement datée à l'heure près. Entrée dans l'archive moins d'un jour après son heure,
+    -- aucune lecture n'a pu la dater au jour près ; ou reçue avec cette marque, GBW.MarkFine. Sans
+    -- marque : inconnu, celui qui la reçoit juge d'après son âge, voir H.Resolve.)
+    if not c and guild then
+        local at, t = E.at[i], E.t[i]
+        if (at and at >= t and at - t < 86400) or GBW.IsFine(guild, E.u[i]) then c = 0 end
+    end
     local id, tab, ex = E.id[i], E.tab[i], E.ex[i]
-    return B36(E.t[i]) .. "~" .. E.kt[i] .. "~" .. E.who[i] .. "~" .. (id and B36(id) or "") .. "~"
+    local line = B36(E.t[i]) .. "~" .. E.kt[i] .. "~" .. E.who[i] .. "~" .. (id and B36(id) or "") .. "~"
         .. B36(E.n[i] or 0) .. "~" .. (tab and tostring(tab) or "") .. "~" .. (ex or "") .. "~"
         .. (E.v[i] or 2) .. "~" .. (E.rd[i] or "") .. "~" .. (E.cf[i] or "")
+        .. "~" .. (E.u[i] and B36(E.u[i]) or "")
+    -- (3.0, d ou m : lue à un jour ou plus, datée au jour près, ou au mois près ; voir H.Resolve.
+    -- Jamais au prix de la ligne : une ligne que la marque ferait dépasser d'un message part sans.)
+    if c and #line + 3 <= MAX_PAYLOAD - 8 then line = line .. ((c == 2 and "~m") or (c == 1 and "~d") or "~h") end
+    return line
 end
 
--- une ligne reçue : { t, kt, who, id, n, tab, ex, v, rd, cf }
+-- une ligne reçue : { t, kt, who, id, n, tab, ex, v, rd, cf, su = son numéro chez celui qui l'envoie }
 local function Decode(line)
     local f = Split(line, "~")
     local t, kt = N36(f[1]), f[2]
     if not t or not kt or kt == "" or #f < 7 then return nil end
     local v = tonumber(f[8] or "") or 2
     if v ~= 1 then v = 2 end
-    return { t, kt, f[3] or "", N36(f[4]) or false, N36(f[5]) or 0, tonumber(f[6]) or false,
+    local p = { t, kt, f[3] or "", N36(f[4]) or false, N36(f[5]) or 0, tonumber(f[6]) or false,
         (f[7] ~= "" and f[7]) or false, v, (f[9] and f[9] ~= "") and f[9] or false,
         (f[10] and f[10] ~= "") and f[10] or false }
+    p.su = N36(f[11])
+    p.coarse = (f[12] == "d" and 1) or (f[12] == "m" and 2) or nil
+    p.fine = (f[12] == "h") or nil
+    return p
+end
+
+-- (3.0) Les lignes d'archive que les lignes d'un officier ont prises dans cette série, par leur
+-- numéro chez lui (su). Une ligne à laquelle il a donné depuis une heure plus tôt (GBW.Retime) lui
+-- repart avec cette heure, parfois dans la même série : sa copie était déjà prise par son premier
+-- envoi (claims), elle entrait une seconde fois et l'historique la répandait.
+local function SuOf(s, from)
+    s.su = s.su or {}
+    local m = s.su[from or "?"]
+    if not m then m = {}; s.su[from or "?"] = m end
+    return m
+end
+-- la ligne d'archive u, que cette ligne d'heure t a déjà prise (la même action : à moins d'une heure)
+local function Took(E, u, t)
+    if not u then return nil end
+    local T, U, TOL = E.t, E.u, GBW.TOL
+    local i, last = GBW.LowerBound(T, t - 2 * TOL), #T
+    while i <= last and T[i] <= t + 2 * TOL do
+        if U[i] == u then return E.v[i] ~= -1 and i or nil end
+        i = i + 1
+    end
+    return nil
+end
+
+-- (3.0) Les lignes en attente d'une série, par officier et par leur numéro chez lui : une ligne
+-- qu'il renvoie pendant que son premier envoi attend encore est la même ligne (deux lignes en attente
+-- d'un même officier sont sinon deux actions, et entrent toutes les deux). Refait quand la liste a
+-- changé ailleurs (H.Resolve la remplace) ; jamais écrit dans la sauvegarde.
+H.waitSets = setmetatable({}, { __mode = "k" })
+function H.Waiting(pending)
+    local w = H.waitSets[pending]
+    if not w or w.n ~= #pending then
+        w = { n = #pending, set = {} }
+        for _, q in ipairs(pending) do
+            if q.su then w.set[tostring(q.from) .. "~" .. q.su] = true end
+        end
+        H.waitSets[pending] = w
+    end
+    return w
 end
 
 -- Les lignes de l'archive déjà prises dans cette série par les lignes de cet officier : deux lignes
@@ -204,9 +424,25 @@ end
 
 -- La ligne déjà là est confirmée par ce que dit un officier. Un témoin qui envoie son
 -- historique ne confirme rien : il relaie peut-être ce qu'un autre lui a dit.
-local function Confirm(guild, j, p)
+-- (3.0) les heures plus tôt à prendre, rangées entre deux messages, jamais pendant un envoi
+local retimes, retimesFrom = {}, {}
+function H.ApplyRetimes()
+    if serving or not next(retimes) then return end
+    local guild = GBW:GetGuild()
+    local list, from = retimes, retimesFrom
+    retimes, retimesFrom = {}, {}
+    if guild then GBW.Retime(guild, list, from) end
+end
+local function Confirm0(guild, j, p)
     if not p.trusted then return end
     local E = guild.E
+    -- (3.0) l'heure la plus tôt qu'un officier donne à cette action est la plus juste
+    if p[1] and p[1] < E.t[j] and E.u[j] then
+        local u = E.u[j]
+        if not retimes[u] or p[1] < retimes[u] then retimes[u] = p[1] end
+        retimesFrom[u] = E.t[j]
+        C_Timer.After(0, H.ApplyRetimes)
+    end
     local rd = E.rd[j]
     if p[8] == 2 and p[10] and E.v[j] == 1 and rd and rd:sub(1, 1) == "*" then
         -- notre ligne n'est que relayée, l'officier la tient vérifiée par deux témoins : elle prend
@@ -216,8 +452,19 @@ local function Confirm(guild, j, p)
         GBW.ScheduleRefresh()
         return
     end
-    if p[8] == 2 then GBW.Verify(guild, j, p[10] or nil)           -- p[10] : vérifiée par deux témoins seulement
+    if p[8] == 2 and p[10] then
+        -- vérifiée chez lui par deux témoins (p[9] et p[10]) : par celui des deux qui n'est pas le nôtre
+        -- (3.0 ; avant, p[10] seul, refusé par Verify quand c'était notre témoin)
+        local by = p[10]
+        if by == rd then by = p[9] end
+        if by and by ~= rd and by:sub(1, 1) ~= "*" then GBW.Verify(guild, j, by) end
+    elseif p[8] == 2 then GBW.Verify(guild, j, nil)
     elseif p[9] and p[9]:sub(1, 1) ~= "*" then GBW.Verify(guild, j, p[9]) end  -- un officier la tient d'un témoin
+end
+local function Confirm(guild, j, p)
+    Confirm0(guild, j, p)
+    local E = guild.E
+    if p.trusted then Gave(guild, p.from, E.u[j], E.t[j], E.v[j], E.rd[j], E.cf[j], p) end
 end
 
 -- Venue d'un officier, une ligne garde sa confiance. Venue d'un témoin, elle entre non
@@ -230,6 +477,13 @@ local function Insert(guild, p)
     local name = false
     if id and C_Item and C_Item.GetItemNameByID then name = C_Item.GetItemNameByID(id) or false end
     local u = GBW.StoreRaw(guild, t, kt, who, id, n, tab, name, ex, GetServerTime(), v, rd, cf)
+    if p.coarse then
+        guild.coarse = guild.coarse or {}
+        guild.coarse[u] = p.coarse
+    elseif p.fine and GetServerTime() - t >= 86400 then
+        GBW.MarkFine(guild, u)
+    end
+    if p.trusted then Gave(guild, p.from, u, t, v, rd, cf, p) end
     local info = GBW.KT[kt]
     if v == 2 and info.type ~= "move" then      -- pour le futur script Discord, s'il est activé
         local money = info.kind == "money"
@@ -324,6 +578,61 @@ local function CheckFailed()
     CheckLater(math.min(CHECK_RETRY * 2 ^ (checkFails - 1), CHECK_MAX))
 end
 -- une fois par session, quand notre rattrapage est fini ; après une attente propre à chaque joueur
+-- (3.0) Notre demande à notre tour, après celle d'un officier qui vient d'arriver : quatre minutes
+-- après (son rattrapage fini, il répond), dix minutes au moins après notre précédente, une seule à la
+-- fois ; une série en cours finit d'abord (sa suite redemande à tous, lui compris).
+-- (ceux qui ont dit « pn » et n'ont encore répondu à aucune de nos demandes : encore en rattrapage, ils
+-- ne proposent rien, et leur dernière demande d'arrivée peut se perdre ; redemandés LOOK_TRIES fois au plus)
+H.fresh = true
+H.newcomers = {}
+-- (3.0) Un doute sur ce que tient un officier : deux actions identiques d'un même joueur à moins d'une
+-- heure ne se distinguent pas d'une seule lue deux fois par leurs heures. Une ligne neuve qu'il vient de
+-- lire a pris chez nous la ligne vérifiée d'une action identique plus ancienne (Core.lua, ProcessWindow),
+-- ou une de ses lignes d'historique a pris la ligne qu'une lecture reçue pendant la série venait de créer
+-- (H.Resolve) : s'il tient deux lignes là où nous en tenons une, son prochain envoi apporte celle qui nous
+-- manque (entrée chez lui après son repère) avec ses voisines. Il est redemandé une fois, après la série en
+-- cours s'il y en a une, même s'il nous a déjà servis cette session ; DOUBT_MAX fois par heure au plus.
+function H.Doubt(who)
+    if not who or who == GBW.Me() or not GBW.IsTrusted(who) or not GBW.IsTrusted(GBW.Me()) then return end
+    local now = GetTime()
+    -- (déjà à redemander ; s'il n'a pas répondu, absent ou occupé, une demande de plus après DOUBT_KEEP)
+    if doubt[who] and (req or now - doubt[who] < DOUBT_KEEP) then return end
+    local d = doubted[who]
+    if not d or now - d.at >= 3600 then d = { at = now, n = 0 }; doubted[who] = d end
+    if d.n >= DOUBT_MAX then return end
+    d.n = d.n + 1
+    doubt[who] = now
+    H.count.doubt = (H.count.doubt or 0) + 1
+    if not req and settled and not (wakeAt and wakeAt - now <= DOUBT_WAIT) then
+        looping = true
+        Wake(DOUBT_WAIT)
+    end
+end
+local LOOK_TRIES = 4
+function H.LookSoon()
+    if H.lookDue then return end
+    H.lookDue = true
+    -- (pas tous à la même seconde : il ne sert qu'un officier à la fois, les autres redemandaient)
+    local me, spread = GBW.Me(), 0
+    for i = 1, #me do spread = (spread * 31 + me:byte(i)) % 90 end
+    C_Timer.After(math.max(LOOK_AFTER, lookedAt + LOOK_GAP - GetTime()) + spread, H.Look)
+end
+function H.Look()
+    if req then C_Timer.After(60, H.Look); return end
+    H.lookDue = false
+    lookedAt = GetTime()
+    if not settled then return end
+    looping = true
+    H.Ask()
+    C_Timer.After(OFFER_WAIT + 4, function()
+        local again = false
+        for who, left in pairs(H.newcomers) do
+            if left > 1 then H.newcomers[who] = left - 1; again = true else H.newcomers[who] = nil end
+        end
+        if again then H.LookSoon() end
+    end)
+end
+
 -- (tous les officiers ne demandent pas la leur à la même minute le jour de la mise à jour)
 local function CheckStart()
     if checkStarted then return end
@@ -337,7 +646,12 @@ SendAsk = function(my, witnesses)
     local s = my.series
     -- (« c » : une vérification ; seuls les officiers y répondent, avec le nombre de leurs lignes vérifiées)
     Send(table.concat({ "Q", my.id, B36(s.since), B36(s.older), B36(s.below), B36(s.skip or 0),
-        witnesses and "1" or "0", s.recheck and "c" or "", s.recheck and B36(math.max(0, s.floor)) or "", "r" }, "\t"), "GUILD")
+        witnesses and "1" or "0", s.recheck and "c" or "", s.recheck and B36(math.max(0, s.floor)) or "", "r",
+        s.recheck and "" or (H.fresh and "pn" or "p") }, "\t"), "GUILD")
+    -- (pn : nous venons d'arriver, ce que nous avons lu seuls manque peut-être aux autres, qui demandent
+    -- à leur tour, voir H.OnAsk ; jusqu'à notre première demande une fois à jour, pas après : nos
+    -- demandes suivantes relançaient les leurs, qui relançaient les nôtres, sans fin)
+    if settled and not s.recheck then H.fresh = false end
     C_Timer.After(OFFER_WAIT, function() if req == my then H.Choose() end end)
 end
 
@@ -353,6 +667,12 @@ function H.Ask()
     local guild = GBW:GetGuild()
     if not guild then Wake(30); return end
     local hs = guild.hist
+    -- (3.0) le repère d'un officier qui ne nous a encore jamais servis : celui de toute la guilde
+    -- au premier lancement de cette version (ce qui précède est tel qu'avant)
+    -- (une archive vide : ce que chaque officier recevra après notre arrivée ; l'archive entière
+    -- vient du premier qui nous sert)
+    if hs.base == nil then hs.base = hs.synced or ((#guild.E.t == 0) and (GetServerTime() - 120)) or 0 end
+    hs.from = hs.from or {}
     local s = hs.series
     if s then H.Upgrade(guild, s) end
     if not s then
@@ -371,9 +691,30 @@ end
 -- le plus haut, puis la plus grande archive. D'un tour à l'autre, le même (voir plus bas).
 function H.Choose()
     local best, bo
+    local hs0, s0 = req.guild.hist, req.series
+    local dgCache
     for who, o in pairs(req.offers) do
         local better
-        if not bo then better = true
+        -- (3.0) un officier de cette version dont l'archive n'a pas changé depuis son repère n'a rien
+        -- de neuf pour nous, ni un officier qui nous a déjà servis cette session (sauf pour finir sa série)
+        -- (ni des lignes plus anciennes que notre plus ancienne : un nouvel officier reçoit tout du premier)
+        -- (un officier d'avant, sans repère, nous sert lui aussi une fois par session)
+        -- ((3.0) sauf celui sur qui un doute attend, voir H.Doubt ; sans rien de neuf, le doute tombe)
+        local nothing = o.maxAt and o.maxAt <= ((hs0.from and hs0.from[who]) or hs0.base or 0) and (o.oldest or 0) >= s0.older
+        -- (3.0) ni un officier dont les lignes récentes sont les nôtres, sans rien de plus ancien entré
+        -- chez lui depuis son repère (H.Level) ; les tranches identiques lui seront dites s'il nous sert
+        o.eq = nil
+        if o.trusted and o.maxAt and o.dg and not s0.recheck then
+            dgCache = dgCache or {}
+            local level, mask, w = H.Level(req.guild, (hs0.from and hs0.from[who]) or hs0.base or 0, o.dg, o.late, dgCache)
+            if level and (o.oldest or 0) >= s0.older then nothing = true end
+            if mask and mask > 0 then o.eq = B36(w) .. "." .. B36(mask) end
+        end
+        if nothing then doubt[who] = nil end
+        if o.trusted and not s0.recheck and who ~= s0.server
+            and (nothing or (servedNow[who] and not doubt[who])) then
+            better = false
+        elseif not bo then better = true
         elseif o.trusted ~= bo.trusted then better = o.trusted
         elseif not o.trusted and o.rank ~= bo.rank then better = o.rank < bo.rank
         elseif o.n ~= bo.n then better = o.n > bo.n
@@ -409,6 +750,23 @@ function H.Choose()
         Wake(SAME_RETRY)
         return
     end
+    -- (3.0) la suite des demandes : plus personne n'a rien de neuf pour nous. Seulement pour une
+    -- série pas commencée (rien reçu, pas de reprise) : une série commencée, qu'un autre officier a
+    -- interrompue (sa demande relance la suite, voir H.OnAsk), se finit ; jetée, ses lignes en
+    -- attente et son point de reprise étaient perdus, et plus rien n'était demandé de la session
+    -- (pas devant un officier occupé qui a du neuf : il sert quelqu'un, on réessaie, voir plus bas ; un
+    -- officier qui vient d'arriver ne sert qu'un officier à la fois, les autres renonçaient ici pour
+    -- toute la session et ce qu'il avait lu seul ne leur arrivait jamais)
+    -- Seulement un officier qui dit ce qu'il a avec « occupé » (busyNew) : une 2.19.2 ne le dit pas et sert
+    -- d'une traite, parfois des heures ; on ne l'attend pas ici, comme avant.)
+    if not best and looping and not s0.recheck and not req.busyNew then
+        looping = false
+        if (s0.rounds or 0) == 0 and not (s0.below and s0.below < FAR) and not (s0.pending and #s0.pending > 0) then
+            if hs0.series == s0 then hs0.series = nil end
+            req = nil
+            return
+        end
+    end
     if not best then
         -- des officiers sont là, mais servent déjà quelqu'un : on réessaie bientôt
         if req.busy and busyTries < BUSY_TRIES then
@@ -417,7 +775,8 @@ function H.Choose()
             Wake(RETRY_BUSY)
             return
         end
-        if req.phase == 0 then
+        -- (la suite des demandes, devant des officiers occupés : on les attend, pas de témoins)
+        if req.phase == 0 and not (looping and req.busyNew) then
             req.phase = 1
             SendAsk(req, true)
             return
@@ -449,7 +808,7 @@ function H.Choose()
     -- elles seront reconnues à ce qu'elles sont ; voir Resume et OnLines)
     local e = req.series.edges and req.series.edges[best]
     if e and e.at == req.series.below then
-        req.drop = {}
+        req.drop, req.dropAt = {}, e.at
         for line, k in pairs(e.n) do req.drop[line] = k end
     end
     -- Un témoin n'envoie pas de séquences : pendant le premier tour qu'il nous envoie (les lignes
@@ -457,7 +816,55 @@ function H.Choose()
     req.holdAll = (not req.trusted) and (req.series.rounds or 0) == 0
     -- (r : nous le comptons comme officier, et attendrons son « occupé » entre deux tours ; pour un
     -- témoin à nos yeux, qui se croit officier chez lui, pas de tours : son « occupé » n'est pas lu)
-    Send("A\t" .. req.id .. (req.trusted and "\tr" or ""), "WHISPER", best)
+    -- (3.0) Un autre officier que celui qui servait cette série, et qui ne l'a jamais servie, la
+    -- reprend d'en haut (FAR) : ses heures d'une même action diffèrent d'une heure au plus de celles
+    -- du premier, et une action que le premier datait sous la coupure et lui au-dessus n'était
+    -- envoyée par personne. Ce que le premier a déjà envoyé est reconnu ici (Resolve). Une version
+    -- d'avant ignore ce champ.
+    local over = ""
+    local mine = req.series.by and req.series.by[best]
+    -- (Jamais servie : ni ligne d'archive prise, ni seconde atteinte. Un officier dont le tour, coupé,
+    -- n'avait laissé que des lignes en attente n'en a pris aucune : redemandé d'en haut à son retour,
+    -- il renvoyait tout, et ses lignes entraient une seconde fois.)
+    if prev and best ~= prev and not req.series.recheck and req.series.below and req.series.below < FAR
+        and not (mine and next(mine)) and not (req.series.reach and req.series.reach[best]) then
+        over = "\t" .. B36(FAR)
+    end
+    -- (3.0) qui sert cette série depuis le haut, seul : son repère avancera à la fin (un officier
+    -- d'avant ignore la reprise d'en haut, il sert depuis la coupure)
+    if (over ~= "" and bo.maxAt) or not req.series.below or req.series.below >= FAR then s.top = best
+    elseif s.top ~= best then s.top = nil end
+    -- (3.0) Un officier qui revient sur cette série après qu'un autre l'a reprise d'en haut et
+    -- remontée : il nous a déjà tout envoyé au-dessus de sa plus basse seconde (reach, voir Resume).
+    -- Celui de cette version reprend là ; un officier d'avant repart de la coupure de la série, et
+    -- ce qu'il envoie au-dessus est reconnu comme déjà reçu (il le renvoyait, et ses lignes, qui ne
+    -- reprennent pas les copies qu'elles ont déjà prises, entraient une seconde fois). Ce qui est
+    -- entré chez lui depuis arrive plus tard, et vient avec la série suivante.
+    local r = req.series.reach and req.series.reach[best]
+    if over == "" and not req.series.recheck and r and req.series.below and r.at < req.series.below then
+        req.above, req.drop, req.dropAt = r.at, {}, r.at
+        for line, k in pairs(r.n) do req.drop[line] = k end
+        if bo.maxAt then over = "\t" .. B36(r.at) end
+    end
+    if bo.maxAt and bo.trusted and not s.recheck then
+        -- (3.0) son repère à lui : il envoie ce qui est entré chez lui depuis
+        local mark = (hs0.from and hs0.from[best]) or hs0.base or 0
+        s.marks = s.marks or {}
+        s.marks[best] = mark
+        -- (son doute tombe quand il sert une série depuis le haut : ses tours suivants ne font que descendre)
+        if (s.rounds or 0) == 0 and not (s.below and s.below < FAR) then doubt[best] = nil end
+        -- (3.0) les onglets dont nous avons déjà le nom (un bit chacun) : il ne les renvoie pas
+        local named = 0
+        for tab in pairs(req.guild.tabNames) do
+            if type(tab) == "number" and tab >= 1 and tab <= 30 and tab % 1 == 0 then named = named + 2 ^ tab end
+        end
+        Send("A\t" .. req.id .. "\t" .. (req.trusted and "r" or "") .. "\t" .. over:sub(2) .. "\t" .. B36(math.max(0, mark))
+            .. "\t" .. B36(bootAt) .. "\t" .. (bo.eq or "") .. "\t" .. B36(named), "WHISPER", best)
+    else
+        -- ((3.0) une version d'avant ne dit pas ce qu'elle a : son doute tombe dès qu'elle sert)
+        doubt[best] = nil
+        Send("A\t" .. req.id .. (req.trusted and "\tr" or (over ~= "" and "\t" or "")) .. over, "WHISPER", best)
+    end
     H.Watch(req)
 end
 
@@ -472,9 +879,16 @@ end
 -- les morceaux de synchro de confiance reçus pendant ce temps sont mis de côté, puis rejoués
 -- dans l'ordre une fois les séquences en place (sinon leurs lignes d'ancrage passeraient pour
 -- neuves). Pendant le premier tour d'un témoin, tous les morceaux attendent la fin du tour.
+-- (3.0) Sauf aux tours suivants d'une série dont un tour a déjà reçu toutes ses fins de séquence
+-- d'un officier, cette session (seededNow) : nos séquences sont à jour depuis. Mis de côté là, le
+-- morceau d'une action lue entre notre demande et sa réponse était rejoué après des fins de séquence
+-- qui la tenaient déjà : il n'ajoutait rien, et sa ligne d'archive, au-dessus de la reprise du tour,
+-- n'était pas envoyée non plus. L'action restait sans ligne chez nous.
+local seededNow = setmetatable({}, { __mode = "k" })
 function H.Hold(sender, c)
     if not req or not req.from then return false end
-    if req.holdAll or (c.trusted and not req.seeded) then
+    if req.holdAll or (c.trusted and not req.seeded
+        and not (req.trusted and req.series and seededNow[req.series])) then
         req.held = req.held or {}
         req.held[#req.held + 1] = { sender, c }
         return true
@@ -503,6 +917,8 @@ end
 -- final : le tour est fini et rangé, tout ce qui attendait est rejoué, dans l'ordre d'arrivée
 local function Release(final)
     if not req then return end
+    -- (les fins de séquence d'un officier sont toutes arrivées : la première ligne, ou la fin du tour)
+    if not final and req.trusted and not req.holdAll and req.series then seededNow[req.series] = true end
     req.seeded = true
     if req.holdAll and not final then return end
     req.holdAll = false
@@ -532,6 +948,12 @@ local function Resume(s, at, from, n)
         if e.at ~= at then edges[who] = nil end
     end
     local old = edges[from]
+    -- (3.0) la plus basse seconde atteinte par cet officier dans cette série, et ce qu'il y a
+    -- envoyé (reach) : un officier qui revient après qu'un autre a repris la série d'en haut reprend
+    -- là, voir H.Choose
+    local reach = s.reach or {}
+    local r = reach[from]
+    if not old and r and r.at == at then old = r end
     if old then
         -- (même seconde, même officier : n ne compte que les lignes que ce tour a gardées, celles
         -- qu'il a écartées sont déjà dans old.n ; une ligne déjà reçue le reste, même si ses renvois
@@ -539,8 +961,9 @@ local function Resume(s, at, from, n)
         for line, k in pairs(old.n) do n[line] = (n[line] or 0) + k end
     end
     edges[from] = { at = at, n = n }
+    if not r or at <= r.at then reach[from] = edges[from] end
     if at ~= s.below then s.skip = 0 end
-    s.edges, s.below = edges, at
+    s.edges, s.below, s.reach = edges, at, reach
 end
 
 -- Ce qui dit quelle ligne c'est, d'un envoi à l'autre (voir H.OnLines) : sa confiance, à la fin,
@@ -721,7 +1144,9 @@ function H.OnLines(payload)
         -- qu'elle a déjà été reçue. (Elles viennent en tête du tour : l'officier envoie de la plus
         -- récente à la plus ancienne, rien au-dessus de cette seconde.)
         local known = false
-        if not again and p and req.drop and p[1] == s.below then
+        if not again and p and req.above and p[1] > req.above then
+            known = true                  -- (3.0) déjà reçue de lui dans cette série, voir H.Choose
+        elseif not again and p and req.drop and p[1] == (req.dropAt or s.below) then
             local k = req.drop[line]
             if k then
                 req.drop[line] = (k > 1) and k - 1 or nil
@@ -738,7 +1163,8 @@ function H.OnLines(payload)
         -- repart de cette seconde, voir Resume ; les lignes écartées ci-dessus y sont déjà comptées)
         if p then
             local t = p[1]
-            if not req.lowest or t < req.lowest then req.lowest, req.edge = t, {} end
+            if not req.lowest or t < req.lowest then req.lowest, req.edge, req.atLow = t, {}, 0 end
+            if t == req.lowest then req.atLow = (req.atLow or 0) + 1 end
             if not known and t == req.lowest then req.edge[line] = (req.edge[line] or 0) + 1 end
         end
         if known then
@@ -747,7 +1173,8 @@ function H.OnLines(payload)
         end
         -- les trous d'un témoin ne disent rien de notre archive : seuls ceux d'un officier passent
         -- (une ligne "Inconnu" d'une ancienne version est le doublon d'une ligne nommée : ignorée)
-        if p and p[3] ~= "Inconnu" and (req.trusted or GBW.KT[p[2]].kind ~= "gap") then
+        -- ((3.0) sauf un « Dépôt auto », qui n'a jamais de nom)
+        if p and (p[3] ~= "Inconnu" or GBW.KT[p[2]].type == "depositSummary") and (req.trusted or GBW.KT[p[2]].kind ~= "gap") then
             -- (old : envoyée par une version d'avant la 2.9.1, dont les messages n'ont pas de numéro)
             p.trusted, p.from, p.old = req.trusted, req.from, (not req.no) or nil
             -- (deux copies à la même seconde, deux actions identiques lues ensemble : laquelle
@@ -755,9 +1182,29 @@ function H.OnLines(payload)
             -- (une ligne d'objet sans son objet, venue d'une archive d'avant la 2.5.2, n'entre
             -- pas : l'archive n'en garde aucune, voir Same dans Core.lua)
             if not BlankLine(p) then
-                local j = Find(E, p, claims, 0)
-                if j and Twin(E, j, claims) then claims[E.u[j]] = nil; j = nil end
-                if j then Confirm(guild, j, p) else s.pending[#s.pending + 1] = p end
+                local took = p.su and SuOf(s, req.from)
+                local same = took and Took(E, took[p.su], p[1])
+                if same then
+                    -- (3.0) une ligne que cet officier nous a déjà donnée dans cette série
+                    Confirm(guild, same, p)
+                else
+                    local j = Find(E, p, claims, 0)
+                    if j and Twin(E, j, claims) then claims[E.u[j]] = nil; j = nil end
+                    if j then
+                        if took then took[p.su] = E.u[j] end
+                        Confirm(guild, j, p)
+                    else
+                        local w = H.Waiting(s.pending)
+                        local key = p.su and (tostring(p.from) .. "~" .. p.su)
+                        if key and w.set[key] then
+                            H.count.back = H.count.back + 1      -- (la même ligne, renvoyée)
+                        else
+                            if key then w.set[key] = true end
+                            s.pending[#s.pending + 1] = p
+                            w.n = #s.pending
+                        end
+                    end
+                end
             end
         end
     end
@@ -776,15 +1223,50 @@ function H.Resolve(guild, s, claims, all)
     -- par ligne confondait deux actions identiques à moins d'une heure avec une seule copie.
     -- (par officier qui envoie, dans l'ordre où ils ont envoyé : ce que le premier apporte entre
     -- dans l'archive avant que les lignes du suivant ne lui soient comparées)
-    local groups, order = {}, {}
+    -- ((3.0) Une ligne ne prend qu'une copie à TOL près : deux lignes à plus de 2 * TOL l'une de
+    -- l'autre ne se disputent jamais une copie. Les lignes d'une action sont coupées en suites où deux
+    -- voisines sont à 2 * TOL au plus ; une suite n'est rangée que si sa plus ancienne ligne est à 2 * TOL
+    -- au-dessus de la plus ancienne reçue (les lignes arrivent de la plus récente à la plus ancienne :
+    -- toutes celles qui peuvent prendre une de ses copies sont là), ou à la fin de la série. Jusqu'ici,
+    -- une ligne était rangée dès TOL au-dessus : les plus récentes d'une suite prenaient seules les copies
+    -- des plus anciennes, restées en attente, qui entraient ensuite une seconde fois.)
+    local byKey, keyOrder = {}, {}
     for _, p in ipairs(pending) do
-        if all or p[1] - GBW.TOL >= floor then
-            local key = table.concat({ tostring(p.from), p[2], p[3], tostring(p[4]), tostring(p[5]), tostring(p[6]), GBW.MovesOf(p[7]) }, "|")
-            local g = groups[key]
-            if not g then g = {}; groups[key] = g; order[#order + 1] = g end
-            g[#g + 1] = p
+        local key = table.concat({ tostring(p.from), p[2], p[3], tostring(p[4]), tostring(p[5]), tostring(p[6]), GBW.MovesOf(p[7]) }, "|")
+        local l = byKey[key]
+        if not l then l = {}; byKey[key] = l; keyOrder[#keyOrder + 1] = key end
+        l[#l + 1] = p
+    end
+    local groups, order, W2 = {}, {}, 2 * GBW.TOL
+    for _, key in ipairs(keyOrder) do
+        local l, ok = byKey[key], {}
+        if all then
+            for x = 1, #l do ok[x] = true end
         else
-            keep[#keep + 1] = p
+            local idx = {}
+            for x = 1, #l do idx[x] = x end
+            table.sort(idx, function(a, b)
+                if l[a][1] ~= l[b][1] then return l[a][1] < l[b][1] end
+                return a < b
+            end)
+            local a = 1
+            while a <= #idx do
+                local b = a
+                while b < #idx and l[idx[b + 1]][1] - l[idx[b]][1] <= W2 do b = b + 1 end
+                if l[idx[a]][1] - W2 >= floor then
+                    for z = a, b do ok[idx[z]] = true end
+                end
+                a = b + 1
+            end
+        end
+        for x = 1, #l do
+            if ok[x] then
+                local g = groups[key]
+                if not g then g = {}; groups[key] = g; order[#order + 1] = g end
+                g[#g + 1] = l[x]
+            else
+                keep[#keep + 1] = l[x]
+            end
         end
     end
     s.pending = keep
@@ -870,10 +1352,72 @@ function H.Resolve(guild, s, claims, all)
         for y = 1, #targets do TT[y] = targets[y].t end
         -- (une copie n'est la même action que si la ligne tient à moins d'une heure de toutes
         -- les heures que nos lectures lui connaissent, GBW.Fits)
+        -- (3.0) Une ligne et une ligne de séquence sans ligne d'archive à la même seconde : la même
+        -- ligne (une fin de séquence porte l'heure de la ligne d'archive de l'officier). Elles vont
+        -- ensemble, d'abord et seulement ensemble : au plus grand nombre de paires, une action identique
+        -- une heure plus tôt prenait cette place, et la ligne prenait la copie de l'action identique
+        -- d'après, qui n'avait alors plus de ligne à elle.
+        local exact, exactOf = {}, {}
+        for x = 1, #TP do
+            for y = 1, #TT do
+                if not targets[y].c and not exactOf[y] and TT[y] == TP[x] then
+                    exact[x], exactOf[y] = y, x
+                    break
+                end
+            end
+        end
         local pair = GBW.Assign(TP, TT, function(x, y)
+            if exact[x] then return exact[x] == y end
+            if exactOf[y] then return false end
             local c = targets[y].c
             return not c or GBW.Fits(span, U[c], T[c], TP[x])
         end)
+        -- (3.0) Ce que nos séquences de confiance couvrent : une ligne dont toute l'heure possible
+        -- (une heure autour) tient entre la première et la dernière ligne d'un même segment est une
+        -- action que ce segment montre. Rapprochée par l'heure seule, elle pouvait rester seule
+        -- pendant qu'une ligne hors de notre couverture prenait la cible qui lui convenait : elles
+        -- échangent, et la ligne hors couverture est une action que nous n'avons pas vue.
+        local cover
+        if plain then
+            local segs = {}
+            for _, sg in ipairs(guild.seq[bucket] or {}) do
+                local n = #sg
+                if n > 1 then
+                    local b1, b2 = sg[1].t, sg[n].t
+                    if b1 > b2 then b1, b2 = b2, b1 end
+                    segs[#segs + 1] = { b1, b2, sg }
+                end
+            end
+            if #segs > 0 then
+                cover = function(t)
+                    for _, z in ipairs(segs) do
+                        if z[1] <= t - TOL and z[2] >= t + TOL then return z[3] end
+                    end
+                end
+            end
+        end
+        if cover then
+            for x = 1, #g do
+                if not pair[x] and cover(TP[x]) then
+                    local best, bd
+                    for y = 1, #g do
+                        local yy = pair[y]
+                        if yy and not cover(TP[y]) then
+                            local dt = math.abs(TT[yy] - TP[x])
+                            local c = targets[yy].c
+                            if dt <= TOL and (not c or GBW.Fits(span, U[c], T[c], TP[x])) and (not bd or dt < bd) then
+                                best, bd = y, dt
+                            end
+                        end
+                    end
+                    if best then
+                        pair[x], pair[best] = pair[best], nil
+                        H.count.swap = (H.count.swap or 0) + 1
+                    end
+                end
+            end
+        end
+        local sigx = plain and GBW.SigOf(p1[2], p1[3], p1[4], false, p1[5])
         -- Devant une version d'avant la 2.9.1, une seconde exacte déjà connue ne grossit pas. Son
         -- archive a pu garder des doubles exacts de ses propres échanges (chez un officier, le
         -- 30/11/2026, 60 lignes déjà connues entrées une seconde fois en un seul tour, à la même
@@ -891,8 +1435,22 @@ function H.Resolve(guild, s, claims, all)
         for x = 1, #g do
             local c = pair[x] and targets[pair[x]].c
             if c then
+                -- (3.0) une ligne vérifiée née d'une lecture reçue de cet officier cette session, prise
+                -- à une autre heure par une de ses lignes : s'il en tient deux, il les renvoie à sa
+                -- prochaine demande, voir H.Doubt
+                -- (seulement la ligne d'une lecture de cet officier lui-même, GBW.madeBy : celle de notre
+                -- propre lecture, ou de celle d'un autre, prise par sa ligne plus ancienne de la même
+                -- action, c'est l'ordinaire d'une arrivée)
+                if T[c] ~= TP[x] and V[c] == 2 and not s.recheck and not born[U[c]]
+                    and GBW.madeBy and GBW.madeBy[U[c]] == g[x].from then
+                    H.Doubt(g[x].from)
+                end
                 claims[U[c]] = true
+                if g[x].su then SuOf(s, g[x].from)[g[x].su] = U[c] end
                 Confirm(guild, c, g[x])                   -- (ne décale aucun numéro de l'archive)
+                -- (3.0) la ligne de la fin de séquence de l'officier qui tient cette ligne chez lui
+                -- (même seconde, même sorte) tient désormais notre copie
+                if sigx then GBW.LinkTo(guild, bucket, sigx, g[x][1], U[c], T[c]) end
             else
                 local t = g[x][1]
                 local had = false
@@ -912,6 +1470,50 @@ function H.Resolve(guild, s, claims, all)
                         known[t] = had
                     end
                 end
+                -- (3.0) seule et couverte par un segment de nos séquences de confiance, alors que
+                -- chaque action de cette sorte qu'il montre à l'heure près tient déjà sa ligne
+                -- d'archive : une action déjà là, datée autrement. Elle entrait en double, puis
+                -- l'historique la répandait chez tous les officiers. (Comptées comme Same les compte :
+                -- un élément lu sans son objet, ou d'un joueur inconnu, peut être cette action, et il
+                -- n'a pas de ligne.)
+                if not had and cover and not pair[x] then
+                    local sg = cover(t)
+                    -- Une ligne que l'officier dit datée au jour près, ou au mois près (lue à un jour ou
+                    -- plus, coarse, voir Encode) : son action a pu avoir lieu jusqu'à un jour avant, ou
+                    -- 31, peut-être avant le début du segment. Le segment doit montrer tout ce temps, et
+                    -- les actions de cette sorte y sont comptées. (Comptée à l'heure près, elle était
+                    -- jetée : une action perdue, que la 2.19.2 gardait.)
+                    -- Une ligne sans aucune marque (d'une 2.19.2, ou d'avant la mise à jour) : inconnu.
+                    -- À un jour ou plus, elle a pu être lue un jour après : jugée datée au jour près. À
+                    -- moins d'un jour, et avec la marque h, elle est datée à l'heure près. (Pas au mois
+                    -- près, même à 28 jours : le segment ne montrerait jamais 31 jours et la garde ne
+                    -- servirait plus pour aucune vieille ligne sans marque, dont presque toutes sont la
+                    -- même action lue un jour plus tard. Le doublon d'abord : reste le cas d'une ligne
+                    -- sans marque vraiment lue à 28 jours ou plus, jugée au jour près.)
+                    local back = TOL
+                    local coarse = g[x].coarse
+                    if not coarse and not g[x].fine and GetServerTime() - t >= 86400 then coarse = 1 end
+                    if sg and coarse then
+                        back = GBW.Granularity(coarse == 2 and 28 * 86400 or 86400) + 2 * GBW.SLACK
+                        if math.min(sg[1].t, sg[#sg].t) > t - back then sg = nil end
+                    end
+                    if sg then
+                        local k, linked = 0, 0
+                        for q = 1, #sg do
+                            local el = sg[q]
+                            -- (une ligne de séquence datée au jour près est cette action jusqu'à un jour après)
+                            if GBW.SameSig(el.sig, sigx) and el.t >= t - back
+                                and el.t <= t + math.max(TOL, GBW.Granularity(el.o) + 2 * GBW.SLACK) then
+                                k = k + 1
+                                if el.u then linked = linked + 1 end
+                            end
+                        end
+                        if k > 0 and linked == k then
+                            had = true
+                            H.count.guard = (H.count.guard or 0) + 1
+                        end
+                    end
+                end
                 if had then
                     H.count.again = H.count.again + 1
                 else
@@ -923,6 +1525,7 @@ function H.Resolve(guild, s, claims, all)
             for _, p in ipairs(toInsert) do
                 local u = Insert(guild, p)
                 claims[u] = true                  -- pas reprise par une ligne suivante du même officier
+                if p.su then SuOf(s, p.from)[p.su] = u end
                 born[u] = true
                 added = added + 1
             end
@@ -1009,6 +1612,17 @@ function H.OnEnd(status, lastT)
     elseif status == "all" then
         settled, busyTries = true, 0
         guild.hist.synced = s.start - 120
+        -- (3.0) son repère avance s'il a servi toute la série depuis le haut, à partir du sien (un
+        -- officier d'avant envoie depuis since : seulement s'il n'est pas plus récent que son repère)
+        local hs = guild.hist
+        hs.from = hs.from or {}
+        if s.top == from then
+            local mark = s.marks and s.marks[from]
+            if mark or s.since <= ((hs.from[from]) or hs.base or 0) then hs.from[from] = s.start - 120 end
+        end
+        servedNow[from] = true
+        looping = true
+        Wake(NEXT_ROUND)                     -- (3.0) puis le suivant qui a du neuf pour nous
         guild.hist.series = nil              -- la série est finie : ses mémoires aussi
         if got >= 20 then
             GBW.Print(ns.Tf("%s lignes d'historique reçues de %s. Tape |cffffff00/gbw|r pour les voir.", GBW.Num(got), GBW.Short(from)))
@@ -1036,6 +1650,14 @@ function H.OnAsk(sender, f)
     -- part encore vers lui est perdu, et il nous attendrait pour garder le même officier)
     if serving and serving.to == sender and serving.id ~= f[2] then H.StopServing() end
     local trusted = GBW.IsTrusted(GBW.Me())
+    -- (3.0) un officier de cette version qui demande vient d'arriver ou de lire : ce qu'il a lu seul
+    -- nous manque peut-être ; on demande à notre tour après son rattrapage (une fois toutes les dix minutes)
+    -- (pn : seulement ses demandes d'arrivée, voir SendAsk)
+    if trusted and settled and f[11] == "pn" and GBW.IsTrusted(sender) then
+        servedNow[sender] = nil
+        H.newcomers[sender] = LOOK_TRIES
+        H.LookSoon()
+    end
     if not trusted and f[7] ~= "1" then return end              -- les officiers d'abord
     if trusted and not settled then return end                  -- notre propre rattrapage n'est pas fini
     -- (en instance, on n'envoie rien, voir H.Serve : ni offre ni « occupé », comme parti ; sinon,
@@ -1047,19 +1669,31 @@ function H.OnAsk(sender, f)
     local since, older, below, skip = N36(f[3]), N36(f[4]), N36(f[5]), N36(f[6]) or 0
     if not since or not older or not below or not f[2] then return end
     local E = guild.E
-    if (E.maxAt or 0) <= since and E.t[1] >= older then return end    -- rien à lui donner
+    -- (3.0, p : il garde un repère par officier, le nôtre peut être plus ancien que since : on
+    -- propose toujours, avec l'heure où notre archive a changé pour la dernière fois)
+    local per = f[11] == "p" or f[11] == "pn"
+    if not per and (E.maxAt or 0) <= since and E.t[1] >= older then return end    -- rien à lui donner
     for who, q in pairs(asked) do
         if GetTime() - q.at > 120 then asked[who] = nil end
     end
     asked[sender] = { id = f[2], since = since, older = older, below = below, skip = skip, at = GetTime(),
         rounds = f[10] == "r" }
+    -- ((3.0) d'officier à officier, hors vérification : le résumé de nos lignes récentes, voir H.Digest)
+    local function more()
+        if not trusted or f[8] == "c" or not GBW.IsTrusted(sender) or not asked[sender] then return "" end
+        return H.OfferMore(guild, asked[sender])
+    end
     if serving then
         -- occupé à servir un autre : on le dit, pour que celui-ci réessaie bientôt au lieu de
         -- prendre pour source un officier qui n'a pas tout. r : il peut nous attendre, même quand
         -- celui qu'on sert reçoit tout en un seul tour (une version d'avant, le temps que tous
         -- passent à la 2.19.2) : une attente d'une heure au plus, plutôt qu'un autre officier au
         -- milieu de sa série, qui peut perdre des lignes pour de bon (voir H.Choose)
-        if trusted then Send("B\t" .. f[2] .. "\tr", "WHISPER", sender) end
+        -- ((3.0) à une demande de cette version, ce que notre offre aurait dit : il ne nous attend
+        -- pas si nous n'avons rien de neuf pour lui, voir H.OnMessage, B)
+        if trusted then
+            Send("B\t" .. f[2] .. "\tr" .. (per and ("\t" .. B36(E.maxAt or 0) .. "\t" .. B36(E.t[1]) .. more()) or ""), "WHISPER", sender)
+        end
         return
     end
     if not trusted then lastWitnessOffer = GetTime() end
@@ -1080,10 +1714,12 @@ function H.OnAsk(sender, f)
         if serving then
             -- (un autre nous a pris entre-temps : on le dit, comme plus haut, sinon celui-ci nous
             -- croirait partis et prendrait un autre officier au milieu de sa série, voir H.Choose)
-            if trusted then Send("B\t" .. f[2] .. "\tr", "WHISPER", sender) end
+            if trusted then
+                Send("B\t" .. f[2] .. "\tr" .. (per and ("\t" .. B36(E.maxAt or 0) .. "\t" .. B36(E.t[1]) .. more()) or ""), "WHISPER", sender)
+            end
             return
         end
-        Send("O\t" .. f[2] .. "\t" .. B36(size), "WHISPER", sender)
+        Send("O\t" .. f[2] .. "\t" .. B36(size) .. (per and ("\t" .. B36(E.maxAt or 0) .. "\t" .. B36(E.t[1]) .. more()) or ""), "WHISPER", sender)
     end)
 end
 
@@ -1096,21 +1732,54 @@ function H.OnAccept(sender, f)
         return
     end
     asked[sender] = nil
-    local s = { to = sender, id = q.id, since = q.since, older = q.older, below = q.below, guild = guild,
+    -- (3.0) ce qu'il nous a envoyé ne lui est épargné que s'il est dans la même session qu'alors (ce
+    -- qui se note pendant l'envoi attend sa fin, voir Gave)
+    local gv
+    do
+        local all, boot = GaveOf(guild), N36(f[6] or "")
+        if all and all.bit[sender] then
+            if boot and boot < all.since[sender] then
+                GaveFlush(all, sender)
+                gv = { key = all.key, bit = all.bit[sender] }
+            else
+                all.bit[sender], all.since[sender], all.pend[sender] = nil, nil, nil
+            end
+        end
+    end
+    local s = { to = sender, gave = gv, id = q.id, since = N36(f[5] or "") or q.since, older = q.older, below = N36(f[4] or "") or q.below, guild = guild,
         -- (des tours seulement d'un officier, et pour qui le compte comme tel (r dans A) : lui dit
         -- « occupé », celui qui reçoit peut l'attendre ; un témoin, qui ne le dit pas, ou un officier
         -- que l'autre prend pour un témoin (rangs de confiance différents), envoie tout en un seul tour)
         check = q.check, floor = q.floor, rounds = q.rounds and f[3] == "r" and GBW.IsTrusted(GBW.Me()),
-        skip = q.skip, skipped = 0, tie = 0, cursor = #guild.E.t, sent = 0, fails = 0, names = {}, no = 0,
+        skip = (not N36(f[4] or "") or N36(f[4]) == q.below) and q.skip or 0, skipped = 0, tie = 0, cursor = #guild.E.t, sent = 0, fails = 0, names = {}, no = 0,
         -- (la place de l'envoi, dès maintenant : les noms d'onglets et les fins de séquence partent
         -- d'abord, pendant des dizaines de secondes où l'archive bouge déjà ; voir H.Next)
         at = guild.E.t[#guild.E.t], done = {} }
+    -- (3.0) les tranches récentes où il tient les mêmes lignes que nous (f[7], voir H.Choose) : gardées
+    -- seulement pour la fenêtre que nous lui avons résumée, et si la tranche est encore telle quelle
+    if q.dw and q.dg and not q.check then
+        local w, mask = (f[7] or ""):match("^(%w+)%.(%w+)$")
+        w, mask = N36(w), N36(mask)
+        if w and mask and w == q.dw then
+            local now, eq, any = H.Digest(guild, w), {}, false
+            for k = 1, DG_N do
+                if math.floor(mask / 2 ^ (k - 1)) % 2 == 1 and now[k] == q.dg[k] then eq[k - 1], any = true, true end
+            end
+            if any then s.eq, s.eqW, s.eqAt = eq, w, GetServerTime() end
+        end
+    end
     -- (chaque message de l'envoi porte son numéro, à la fin : arrivé deux fois, il n'est lu qu'une fois)
     local function numbered(msg)
         s.no = s.no + 1
         return msg .. "\t" .. B36(s.no)
     end
-    for tab, name in pairs(guild.tabNames) do s.names[#s.names + 1] = "N\t" .. q.id .. "\t" .. tab .. "\t" .. name end
+    -- ((3.0) sauf les noms d'onglets qu'il a déjà, f[8] ; il ne prend que ceux qui lui manquent)
+    local named = N36(f[8] or "")
+    for tab, name in pairs(guild.tabNames) do
+        if not (named and type(tab) == "number" and tab >= 1 and tab <= 30 and math.floor(named / 2 ^ tab) % 2 == 1) then
+            s.names[#s.names + 1] = "N\t" .. q.id .. "\t" .. tab .. "\t" .. name
+        end
+    end
     if GBW.IsTrusted(GBW.Me()) then      -- les séquences ne servent qu'à ceux qui nous font confiance
         local buckets = {}
         for bucket in pairs(guild.seq) do buckets[#buckets + 1] = bucket end
@@ -1122,14 +1791,23 @@ function H.OnAccept(sender, f)
                 s.names[#s.names + 1] = numbered("S\t" .. q.id .. "\t" .. bucket .. "\t" .. (last and "1" or "0") .. "\t" .. table.concat(parts, "^"))
                 parts, size = {}, 0
             end
+            local late = -math.huge
             for k, el in ipairs(tail) do
                 -- (l'heure de la ligne d'archive que l'élément tient : celui qui reçoit la reconnaît
                 -- à la seconde près quand elle lui arrive par l'historique)
                 -- (seulement si cette heure est bien celle de l'action : à plus d'une heure de la
                 -- lecture, la ligne tient par erreur celle d'une action identique, et une seule
                 -- heure fausse empêcherait toute la fin de séquence de se recoller chez l'autre)
+                -- ((3.0) à la précision de la lecture près, pas à TOL, et sans remonter le temps
+                -- plus qu'une lecture ne le permet : sinon celui qui la reçoit la laisse de côté)
                 local at = el.et
-                if not at or math.abs(at - el.t) > GBW.TOL then at = el.t end
+                local room = GBW.Granularity(el.o) + GBW.SLACK
+                -- ((3.0) et jamais à une heure entière ou plus de l'heure de sa propre lecture : deux
+                -- lectures d'une même ligne ne diffèrent jamais d'autant, et celui qui reçoit recolle
+                -- toutes les lectures suivantes sur cette heure ; une ligne tenue de plus loin, dans la
+                -- marge de latence, est celle d'une action identique plus ancienne)
+                if not at or math.abs(at - el.t) >= GBW.Granularity(el.o) or at < late then at = el.t end
+                if at - room > late then late = at - room end
                 local item = B36(at) .. "~" .. B36(el.o or 0) .. "~" .. el.sig:gsub("|", "~")
                 if size + #item + 1 > MAX_PAYLOAD - #bucket - 4 then flush(false) end
                 parts[#parts + 1] = item
@@ -1150,7 +1828,14 @@ end
 
 function H.StopServing()
     if serving and serving.ticker then serving.ticker:Cancel() end
+    local was = serving
     serving = nil
+    -- ((3.0) ce qu'il nous a envoyé pendant que nous lui envoyions est noté maintenant, voir Gave)
+    if was and was.guild and was.to then
+        local all = GaveOf(was.guild)
+        if all then GaveFlush(all, was.to) end
+    end
+    if next(retimes) then C_Timer.After(0, H.ApplyRetimes) end
 end
 
 -- la ligne d'heure t et de numéro u vient d'être vue par cet envoi (envoyée, ou pas à envoyer)
@@ -1164,6 +1849,78 @@ function H.Next(s)
     if #s.names > 0 then return table.remove(s.names, 1), false end
     local E = s.guild.E
     local T, AT, V, U = E.t, E.at, E.v, E.u
+    -- ((3.0) une ligne proposée à nouveau, guild.again : voir GBW.Retime)
+    local AG = s.guild.again or {}
+    -- (3.0) pas ce qu'il nous a lui-même envoyé cette session et que nous tenons tel quel, voir gaveBy
+    -- (noté avant cet envoi, et la ligne pas proposée à nouveau depuis)
+    local gv = (not s.check) and s.gave or nil
+    local gk, gbit = gv and gv.key, gv and 2 ^ gv.bit
+    local eq, eqW, eqAt = (not s.check) and s.eq or nil, s.eqW, s.eqAt
+    local function due(i)
+        local u = U[i]
+        if not (AT[i] > s.since or (AG[u] or 0) > s.since) then return false end
+        -- (3.0) ni une ligne d'une tranche récente où il tient les mêmes lignes que nous (s.eq, voir
+        -- H.OnAccept), entrée et inchangée avant que nous l'ayons constaté
+        if eq and T[i] >= eqW and AT[i] < eqAt and (AG[u] or 0) < eqAt then
+            local k = math.floor((T[i] - eqW) / DG_STEP)
+            if eq[(k >= DG_N) and (DG_N - 1) or k] then return false end
+        end
+        if not gv then return true end
+        -- (une ligne proposée à nouveau, guild.again, a changé de seconde ou de confiance : sa clé aussi)
+        local c = gk[u]
+        return not (c and math.floor(c / 1048576) == T[i] * 4 + V[i] + 1 and math.floor(c / gbit) % 2 == 1)
+    end
+    -- (3.0) une ligne part avec ses voisines identiques (même sorte d'action à moins de deux heures),
+    -- même entrées avant since : seule, celui qui reçoit la rapprochait de la copie de l'autre action.
+    -- Deux passages sur l'archive, en montant puis en descendant, gardent pour chaque sorte d'action
+    -- l'heure de la dernière ligne à envoyer rencontrée ; par tranches de FORCE_BUDGET lignes, coupées
+    -- entre deux secondes et reprises à l'heure (l'archive peut changer entre deux) : faits d'un coup,
+    -- ils figeaient le jeu une seconde sur une grande archive, à chaque tour.
+    if not s.check and (s.since > 0 or gv or eq) and not s.forced then
+        if not s.force then s.force, s.fUp, s.fDown = {}, {}, {} end
+        local KT, WHO, ID, N, TAB, W2 = E.kt, E.who, E.id, E.n, E.tab, 2 * GBW.TOL
+        local function get(m, i)
+            local a = m[KT[i]]; if not a then return nil end
+            a = a[WHO[i]]; if not a then return nil end
+            a = a[ID[i]]; if not a then return nil end
+            a = a[N[i]]; if not a then return nil end
+            return a[TAB[i]]
+        end
+        local function put(m, i)
+            local a = m[KT[i]]; if not a then a = {}; m[KT[i]] = a end
+            local b = a[WHO[i]]; if not b then b = {}; a[WHO[i]] = b end
+            local c = b[ID[i]]; if not c then c = {}; b[ID[i]] = c end
+            local e = c[N[i]]; if not e then e = {}; c[N[i]] = e end
+            e[TAB[i]] = T[i]
+        end
+        local budget = FORCE_BUDGET
+        if not s.fUpDone then
+            local i, last = s.fUpT and GBW.UpperBound(T, s.fUpT) or 1, #T
+            while i <= last do
+                if budget <= 0 and T[i] ~= s.fUpT then return nil, false end
+                if due(i) and V[i] ~= -1 then
+                    put(s.fUp, i)
+                else
+                    local lt = get(s.fUp, i)
+                    if lt and T[i] - lt <= W2 then s.force[U[i]] = true end
+                end
+                s.fUpT, budget, i = T[i], budget - 1, i + 1
+            end
+            s.fUpDone = true
+        end
+        local i = s.fDownT and (GBW.LowerBound(T, s.fDownT) - 1) or #T
+        while i >= 1 do
+            if budget <= 0 and T[i] ~= s.fDownT then return nil, false end
+            if due(i) and V[i] ~= -1 then
+                put(s.fDown, i)
+            else
+                local nt = get(s.fDown, i)
+                if nt and nt - T[i] <= W2 then s.force[U[i]] = true end
+            end
+            s.fDownT, budget, i = T[i], budget - 1, i - 1
+        end
+        s.forced, s.fUp, s.fDown = true, nil, nil
+    end
     -- Notre place dans l'archive : l'heure de la dernière ligne vue (s.at) et les numéros des lignes
     -- de cette seconde déjà vues (s.done), jamais une position. L'archive bouge pendant l'envoi,
     -- qui dure des minutes : une ligne qui entre plus bas décalait la position (une ligne sautée),
@@ -1179,10 +1936,10 @@ function H.Next(s)
         if s.check and t < s.floor then s.cursor = 0; break end
         if t == s.at and s.done[U[i]] then
             s.cursor = i - 1                                       -- déjà vue : on passe
-        elseif t <= s.below and V[i] ~= -1 and (AT[i] > s.since or t < s.older) and (not s.check or V[i] == 2) then
+        elseif t <= s.below and V[i] ~= -1 and (due(i) or t < s.older or (s.force and s.force[U[i]])) and (not s.check or V[i] == 2) then
             if t == s.below and s.skipped < s.skip then
                 -- déjà reçue au tour d'avant (une ligne trop longue pour partir n'y était pas : pas comptée)
-                if #Encode(E, i) + 1 <= MAX_PAYLOAD - 8 then s.skipped = s.skipped + 1 end
+                if #Encode(E, i, s.guild) + 1 <= MAX_PAYLOAD - 8 then s.skipped = s.skipped + 1 end
                 s.cursor = i - 1
                 H.Seen(s, t, U[i])
             else
@@ -1197,7 +1954,7 @@ function H.Next(s)
                     s.full = true
                     break
                 end
-                local line = Encode(E, i)
+                local line = Encode(E, i, s.guild)
                 if size > 0 and size + #line + 1 > MAX_PAYLOAD - 8 then break end      -- (8 : le numéro du message)
                 if #line + 1 <= MAX_PAYLOAD - 8 then
                     parts[#parts + 1] = line
@@ -1224,7 +1981,8 @@ function H.Next(s)
     if s.full then
         -- (tout est parti jusqu'à la seconde s.lastT comprise : le tour suivant demande ce qui est
         -- en dessous, une version d'avant comme la nôtre)
-        return "E\t" .. s.id .. "\tmore\t" .. B36(s.lastT - 1) .. "\t0", true
+        -- ((3.0) avec le nombre de lignes de cette seconde : le dernier message perdu se voit)
+        return "E\t" .. s.id .. "\tmore\t" .. B36(s.lastT - 1) .. "\t" .. B36(s.tie), true
     end
     return nil, false                     -- la recherche continue au prochain tour
 end
@@ -1262,12 +2020,27 @@ function H.OnMessage(text, channel, sender)
     if kind == "A" then
         H.OnAccept(sender, f)
     elseif kind == "B" then
+        H.newcomers[sender] = nil            -- (il répond : à jour, il sert quelqu'un)
         if req and not req.from and f[2] == req.id and GBW.IsTrusted(sender) then
-            req.busy = true
-            req.busyFrom = req.busyFrom or {}
-            req.busyFrom[sender] = f[3] == "r"
+            -- (3.0) occupé, mais rien de neuf pour nous (la règle de H.Choose) : pas attendu
+            local s0, hs0, maxAt, oldest = req.series, req.guild.hist, N36(f[4] or ""), N36(f[5] or "")
+            -- (servi d'en haut cette session : rien de neuf non plus, qu'il dise ou non ce qu'il a ; une
+            -- 2.19.2 ne le dit pas)
+            local mark0 = (hs0.from and hs0.from[sender]) or hs0.base or 0
+            local idle = not s0.recheck and sender ~= s0.server
+                and ((servedNow[sender] and not doubt[sender])
+                    or (maxAt and maxAt <= mark0 and (oldest or 0) >= s0.older)
+                    -- ((3.0) ou ses lignes récentes sont les nôtres, voir H.Level)
+                    or (maxAt and f[6] and (oldest or 0) >= s0.older and (H.Level(req.guild, mark0, f[6], f[7]))))
+            if not idle then
+                req.busy = true
+                if maxAt then req.busyNew = true end
+                req.busyFrom = req.busyFrom or {}
+                req.busyFrom[sender] = f[3] == "r"
+            end
         end
     elseif kind == "O" then
+        H.newcomers[sender] = nil            -- (il répond : à jour)
         if req and not req.from and f[2] == req.id then
             local trusted = GBW.IsTrusted(sender)
             local check = req.series.recheck
@@ -1278,7 +2051,8 @@ function H.OnMessage(text, channel, sender)
             elseif check and (not vers or vers == "old") then
                 -- (une vérification ne se demande qu'à un addon qui a dit sa version : 2.5.2 ou plus)
             elseif trusted or req.phase == 1 then
-                req.offers[sender] = { n = N36(f[3]) or 0, trusted = trusted, rank = GBW.RankOf(sender) or 99 }
+                req.offers[sender] = { n = N36(f[3]) or 0, trusted = trusted, rank = GBW.RankOf(sender) or 99,
+                    maxAt = N36(f[4] or ""), oldest = N36(f[5] or ""), dg = f[6], late = f[7] }
             end
         end
     elseif req and req.from == sender and f[2] == req.id then
@@ -1291,9 +2065,17 @@ function H.OnMessage(text, channel, sender)
                 H.count.twice = H.count.twice + 1
                 return
             end
+            -- (3.0) un numéro qui saute : un message perdu en route ; le tour s'arrête là et reprend
+            -- sous la plus ancienne ligne reçue
+            if no > (req.no or 0) + 1 then
+                H.count.lost = (H.count.lost or 0) + 1
+                H.Cut()
+                return
+            end
             req.no = no
         end
         if kind == "L" and f[3] then
+            req.sawL = true
             Release()
             H.OnLines(f[3])
         elseif kind == "S" and f[3] and f[5] then
@@ -1302,6 +2084,21 @@ function H.OnMessage(text, channel, sender)
             local tab = tonumber(f[3])
             if tab and f[4] and f[4] ~= "" and not req.guild.tabNames[tab] then req.guild.tabNames[tab] = f[4] end
         elseif kind == "E" then
+            -- (3.0) les dernières lignes du tour ne sont pas arrivées : la fin de tour dit la seconde
+            -- de la dernière ligne envoyée et leur nombre (all), ou la seconde juste en dessous (more)
+            local last, tie = N36(f[4] or ""), N36(f[5] or "") or 0
+            local lost = req.no and last and ((f[3] == "all" and tie > 0 and (req.lowest ~= last or (req.atLow or 0) < tie))
+                or (f[3] == "more" and ((req.lowest ~= last and req.lowest ~= last + 1)
+                    or (req.lowest == last + 1 and tie > 0 and (req.atLow or 0) < tie))))
+            -- (aucun message de lignes n'est arrivé, et la fin de tour en compte : le seul message d'un
+            -- tour sans fin de séquence, perdu, ne laissait aucun numéro à comparer, le tour passait
+            -- pour complet et ses lignes ne revenaient jamais)
+            if not req.sawL and last and tie > 0 then lost = true end
+            if lost then
+                H.count.lost = (H.count.lost or 0) + 1
+                H.Cut()
+                return
+            end
             Release()
             H.OnEnd(f[3], f[4])
         elseif kind == "X" then
