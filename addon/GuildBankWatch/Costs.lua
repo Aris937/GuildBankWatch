@@ -377,11 +377,18 @@ function Co.Card(parent, i)
     else
         c = CreateFrame("Frame", nil, parent)
         c:SetHeight(UI.V.gold.CARD_H)
-        c.bg = W.Rect(c, C.panel)
-        c.bg:SetAllPoints()
-        c.pick = W.Rect(c, { C.accent[1], C.accent[2], C.accent[3], 0.09 }, "BORDER")
-        c.pick:SetAllPoints()
-        c.edge = W.Border(c, { C.accent[1], C.accent[2], C.accent[3], 0.5 })
+        if W.Poli() then
+            -- (thème Simple poli : la carte arrondie en dégradé, le voile doré de la carte choisie aussi)
+            c.bg, c.edge = W.Panel(c, C.panel, C.cardEdge, 8)
+            c.pick = W.Sh.Box(c, { r = 8, sub = 1, fill = { C.accent[1], C.accent[2], C.accent[3], 0.09 } }).fill
+            c.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM)
+        else
+            c.bg = W.Rect(c, C.panel)
+            c.bg:SetAllPoints()
+            c.pick = W.Rect(c, { C.accent[1], C.accent[2], C.accent[3], 0.09 }, "BORDER")
+            c.pick:SetAllPoints()
+            c.edge = W.Border(c, { C.accent[1], C.accent[2], C.accent[3], 0.5 })
+        end
         c.label = W.Text(c, F.tiny, C.faint)
         c.label:SetPoint("TOPLEFT", 12, -10)
         c.label:SetPoint("TOPRIGHT", -10, -10)
@@ -399,7 +406,9 @@ function Co.Card(parent, i)
     hit:SetAllPoints()
     hit:SetScript("OnClick", function() Co:Pick(m.key) end)
     hit:SetScript("OnEnter", function()
-        if T.dore then c.edge:SetColor(T.FRAME_GOLD) else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
+        if T.dore then c.edge:SetColor(T.FRAME_GOLD)
+        elseif c.bg.Shade and W.Poli() then c.bg:Shade(W.CARD_HOT_TOP, W.CARD_HOT_BOTTOM)
+        else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
         W.Tip(hit, function(tt)
             tt:SetText(Tr(m.title), 1, 1, 1)
             if c.exact then tt:AddLine(c.exact, 1, 1, 1) end
@@ -424,7 +433,7 @@ function Co:PaintCard(c)
         c.edge:SetColor(on and T.FRAME_GOLD or T.CARD_EDGE)
         W.Color(c.label, on and T.GOLD or T.GOLD_DIM)
     else
-        W.Paint(c.bg, C.panel)
+        if c.bg.Shade and W.Poli() then c.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM) else W.Paint(c.bg, C.panel) end
         c.edge:SetColor(on and { C.accent[1], C.accent[2], C.accent[3], 0.5 } or C.cardEdge)
         W.Color(c.label, on and C.accent or C.faint)
     end
@@ -494,8 +503,17 @@ end
 -- clignote en passant d'une barre à l'autre), la barre pousse du bas
 function Co.Bar(host)
     local b = CreateFrame("Button", nil, host)
-    b.fill = W.Rect(b, C.accent, "ARTWORK", 1)
-    b.fill:SetHeight(1)
+    if W.Poli() then
+        -- (thème Simple poli : une barre au haut arrondi ; le reste du code la place et la peint comme une texture)
+        local bar = CreateFrame("Frame", nil, b)
+        bar:SetHeight(1)
+        local fill = W.Sh.Box(bar, { r = 2, corners = "top", layer = "ARTWORK", sub = 1, fill = C.accent }).fill
+        function bar:SetColorTexture(r, g, bb, a) fill:SetColorTexture(r, g, bb, a) end
+        b.fill = bar
+    else
+        b.fill = W.Rect(b, C.accent, "ARTWORK", 1)
+        b.fill:SetHeight(1)
+    end
     b.dot = T.Disc(b, 5, GAP_COLOR, "OVERLAY")
     b.dot:Hide()
     b.cur, b.wait = 0, 0
@@ -551,6 +569,7 @@ function Co:Build(parent)
         self.header:SetPoint("TOPRIGHT", 0, 0)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", 0, 0)
+        W.Backdrop(self.host, self.header, self.list)
     end
     self.empty = W.Text(self.host, F.body, T.EMPTY, "CENTER")
     self.empty:SetPoint("CENTER", self.list, "CENTER", 0, 0)
@@ -565,9 +584,8 @@ function Co:Build(parent)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 0)
     else
         panel = CreateFrame("Frame", nil, root)
-        panel.bg = W.Rect(panel, C.panel)
-        panel.bg:SetAllPoints()
-        panel.edge = W.Border(panel, C.cardEdge)
+        panel.bg, panel.edge = W.Panel(panel, C.panel, C.cardEdge, 8)
+        if W.Poli() then panel.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM) end
         panel:SetPoint("TOPRIGHT", -PAD, top)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 8)
     end
@@ -636,8 +654,7 @@ function Co:Build(parent)
     self.topLabel = W.Text(self.chart, F.tiny, C.faint)
     self.topLabel:SetPoint("BOTTOMLEFT", self.plot, "TOPLEFT", 0, 2)
     self.unread = CreateFrame("Frame", nil, self.plot)
-    self.unread.bg = W.Rect(self.unread, { 1, 1, 1, 0.035 })
-    self.unread.bg:SetAllPoints()
+    self.unread.bg = W.Panel(self.unread, { 1, 1, 1, 0.035 }, nil, 4)
     self.unread.text = W.Text(self.unread, F.tiny, C.faint, "CENTER")
     self.unread.text:SetPoint("CENTER", 0, 0)
     W.Label(self.unread.text, "pas d'archive")

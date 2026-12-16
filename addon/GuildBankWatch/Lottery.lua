@@ -53,6 +53,7 @@ function L.Data(guild)
     local d = guild.lottery
     if not d then d = {}; guild.lottery = d end
     d.draws = d.draws or {}
+    d.book = d.book or {}               -- (3.1.0) le registre du total des loteries, L.Book
     d.rules, d.out = nil, nil            -- (les règles de la loterie d'avant, qui n'existe plus)
     d.jrules = d.jrules or {}
     for k, v in pairs(L.JDEFAULT) do if d.jrules[k] == nil then d.jrules[k] = v end end
@@ -882,6 +883,7 @@ function L.Finish(guild, late)
     end
     if gifts then dr.gifts, dr.ng = gifts, #gifts end
     table.insert(d.draws, 1, dr)
+    L.Book(d)
     while #d.draws > L.KEEP do table.remove(d.draws) end
     -- les participants défilent jusqu'au gagnant (s'ils sont au moins deux) ; il n'est dit qu'à la fin
     if L.Spins(dr) then
@@ -1020,6 +1022,154 @@ function L.Draws(guild)
     for _, dr in ipairs(L.Data(guild).draws) do if #dr.winners > 0 then out[#out + 1] = dr end end
     return out
 end
+
+-- ---------------------------------------------------------------------------
+-- Le total des loteries depuis le début (3.1.0)
+-- ---------------------------------------------------------------------------
+-- Chaque tirage qui a un gagnant laisse une ligne dans d.book, que rien n'efface (le tirage, lui, sort
+-- des 60 gardés) : [id] = { a = ses lots en pc, r = la révision de son état, x = annulé }. Le total : les
+-- lignes qui ne sont pas annulées. Un tirage gardé ici fait foi pour sa ligne (ses lots, son état).
+-- Les officiers s'échangent les autres : à chaque présence entendue, après nos tirages, le résumé de
+-- notre registre période par période (30 jours de tirages, « Y~période~lignes~empreinte ») ; une période
+-- qui n'est pas la même chez l'autre : il demande ses lignes (« Z~période », une fois pour ce résumé) et
+-- redit le sien ; la réponse : ses lignes (« T~id~lots~révision~état »). Une ligne reçue n'entre que pour
+-- un tirage qu'on n'a pas (L.Book, BookIn plus bas). Une version d'avant ignore ces messages.
+L.BOOK_MAX = 5000         -- lignes reçues au plus (celles des tirages gardés ici entrent toujours)
+L.MONTH = 30 * 86400      -- une période du résumé
+
+local function BookSize(d)
+    local n = 0
+    for _ in pairs(d.book) do n = n + 1 end
+    return n
+end
+
+-- les gagnants qu'un tirage doit avoir : le jackpot un seul ; la loterie d'avant jusqu'à trois
+local function Want(dr)
+    if dr.kind == "j" then return 1 end
+    return math.max(1, math.min(3, dr.rules and dr.rules.winners or 3, dr.n or 3))
+end
+
+-- Les tirages gardés, au registre. Un tirage qui a tous ses gagnants fait foi pour ses lots ; à un
+-- tirage de la loterie d'avant à qui il en manque (un message perdu, un tirage reçu de nouveau en
+-- morceaux juste avant de sortir des 60 gardés), ses lots ne font jamais baisser la ligne, et la ligne
+-- garde ce qu'ils peuvent valoir au plus (c) : une ligne plus grande, reçue d'un autre officier, y entre.
+-- Son état : le plus récent (à révision égale, l'annulation), comme pour les tirages.
+function L.Book(d)
+    local book = d.book
+    for _, dr in ipairs(d.draws) do
+        if #dr.winners > 0 and dr.each then
+            local whole = #dr.winners >= Want(dr)
+            local a, r, x = math.floor(dr.each * #dr.winners + 0.5), dr.srev or 0, (dr.state == "x") or nil
+            local cap = (not whole) and math.floor(dr.each * Want(dr) + 0.5) or nil
+            local e = book[dr.id]
+            if not e then book[dr.id] = { a = a, r = r, x = x, c = cap }
+            else
+                if whole then e.a, e.c = a, nil
+                else
+                    if a > e.a then e.a = a end
+                    if not e.c or cap > e.c then e.c = cap end
+                end
+                if r > e.r or (r == e.r and x and not e.x) then e.r, e.x = r, x end
+            end
+        end
+    end
+end
+
+-- Une ligne reçue d'un officier (held : le tirage, si on l'a ; c : ce qu'il peut valoir au plus, s'il était
+-- incomplet chez lui) ; vrai si le registre a changé. Pour un tirage qu'on a : des lots plus grands s'il
+-- lui manque des gagnants (jusqu'à ce qu'il peut valoir), et son état plus récent, posé sur le tirage même
+-- comme par un tirage reçu (L.Book le reprend). Pour un autre : nouvelle (s'il reste de la place, avec son
+-- c), ou son état plus récent ; ses lots ne changent plus une fois connus, sauf pour monter jusqu'à ce que
+-- ce tirage incomplet peut valoir (c).
+local function BookIn(d, id, a, r, x, held, c)
+    local e = d.book[id]
+    if held then
+        local changed = false
+        local cap = held.each and math.floor(held.each * Want(held) + 0.5) or 0
+        if e and #held.winners < Want(held) and a > e.a and a <= cap then e.a, changed = a, true end
+        local hr = held.srev or 0
+        if r > hr or (r == hr and x and held.state ~= "x") then
+            held.state, held.srev, held.sby, changed = x and "x" or "ok", r, nil, true
+        end
+        return changed
+    end
+    if not e then
+        if BookSize(d) >= L.BOOK_MAX then return false end
+        d.book[id] = { a = a, r = r, x = x or nil, c = (c and c > a) and c or nil }
+        return true
+    end
+    local changed = false
+    if e.c and a > e.a and a <= e.c then e.a, changed = a, true end
+    if r > e.r or (r == e.r and x and not e.x) then
+        if e.r ~= r or (e.x or false) ~= (x or false) then changed = true end
+        e.r, e.x = r, x or nil
+    end
+    return changed
+end
+
+-- ce que la guilde a fait gagner grâce aux loteries depuis le début (pc)
+function L.Total(guild)
+    local d = L.Data(guild)
+    L.Book(d)
+    local sum = 0
+    for _, e in pairs(d.book) do if not e.x then sum = sum + e.a end end
+    return sum
+end
+
+-- le résumé du registre par période : [période] = { lignes, empreinte } (la somme d'une empreinte de
+-- chaque ligne, sans ordre)
+local function Hash(s)
+    local h = 5381
+    for i = 1, #s do h = (h * 33 + s:byte(i)) % 4294967296 end
+    return h
+end
+local function MonthOf(id) return math.floor((tonumber(id:match("^(%d+)")) or 0) / L.MONTH) end
+local function Months(d)
+    L.Book(d)
+    local out = {}
+    for id, e in pairs(d.book) do
+        local k = MonthOf(id)
+        local m = out[k]
+        if not m then m = { 0, 0 }; out[k] = m end
+        m[1] = m[1] + 1
+        m[2] = (m[2] + Hash(id .. ":" .. string.format("%.0f", e.a) .. ":" .. (e.x and "x" or "ok"))) % 4294967296
+    end
+    return out
+end
+local function Sig(m) return string.format("%.0f~%.0f", m[1], m[2]) end
+
+-- tout le registre en un mot (pour ne redire le nôtre que s'il a changé)
+function L.DigestKey(d)
+    local n, h = 0, 0
+    for k, m in pairs(Months(d)) do n = n + m[1]; h = (h + m[2] * 31 + k) % 4294967296 end
+    return string.format("%.0f~%.0f", n, h)
+end
+
+-- nos résumés de période, en entrées « Y »
+function L.MonthEntries(d)
+    local out = {}
+    for k, m in pairs(Months(d)) do out[#out + 1] = string.format("Y~%.0f~", k) .. Sig(m) end
+    table.sort(out)
+    return out
+end
+
+-- les lignes de ces périodes (toutes, sans months), en entrées « T »
+function L.BookEntries(d, months)
+    L.Book(d)
+    local ids = {}
+    for id in pairs(d.book) do if not months or months[MonthOf(id)] then ids[#ids + 1] = id end end
+    table.sort(ids)
+    local out = {}
+    for _, id in ipairs(ids) do
+        local e = d.book[id]
+        local f = { "T", id, string.format("%.0f", e.a), string.format("%.0f", e.r), e.x and "x" or "ok" }
+        -- (ce que la ligne peut encore valoir, si elle vient d'un tirage incomplet : l'autre la laissera monter)
+        if e.c and e.c > e.a then f[6] = string.format("%.0f", e.c) end
+        out[#out + 1] = table.concat(f, "~")
+    end
+    return out
+end
+L.BookIn, L.BookSize, L.Months, L.Sig = BookIn, BookSize, Months, Sig
 
 -- (loterie d'avant) les chances de chacun d'être parmi les k gagnants (k au plus 3), tirés sans
 -- remise selon leurs tickets ; exact jusqu'à EXACT_MAX participants pour 3 gagnants, approché au-delà
@@ -1552,6 +1702,13 @@ end
 -- reçus) ; given[nom] le dernier qu'il a reçu, quand il avait déjà tous ceux d'avant. logins[nom] : la
 -- marque de sa connexion, dans sa présence.
 local stamp, given, sent, heard, logins = 0, {}, {}, {}, {}
+-- (3.1.0) le résumé de notre registre dit à chaque officier, et ses périodes déjà demandées
+local told, pulled = {}, {}
+-- notre résumé, à un officier
+local function SayBook(d, name)
+    told[name] = L.DigestKey(d)
+    Post(L.MonthEntries(d), name, true)
+end
 
 -- un changement de chez nous (un tirage, un lot remis, un fait après le tirage), aux officiers connectés
 function L.Changed(dr, withPlayers, withGifts)
@@ -1583,8 +1740,9 @@ function GBW.ShareDraws(name, login)
     for _, dr in ipairs(L.Draws(guild)) do
         if #list < L.SHARE_ALL and (jack or dr.kind ~= "j") then list[#list + 1] = dr end
     end
-    if #list == 0 then return end
-    if L.Share(list, name) then sent[name], given[name] = now, stamp end
+    if #list > 0 and L.Share(list, name) then sent[name], given[name] = now, stamp end
+    -- (3.1.0) après nos tirages (qu'ils arrivent d'abord), le résumé de notre registre du total
+    if back then SayBook(L.Data(guild), name) end
 end
 
 -- les participants d'un tirage qu'on n'a pas : demandés à celui qui l'a tiré, s'il est là
@@ -1668,6 +1826,7 @@ function GBW.TakeDraws(sender, text)
     for _, dr in ipairs(d.draws) do byId[dr.id] = dr end
     local now, changed, replied, me, fresh, grown = GetServerTime(), false, false, GBW.Me(), {}, {}
     local repliedQ = false
+    local theirs, asked = nil, nil                  -- (3.1.0) ses résumés de période ; les périodes qu'il demande
     local from = Base(sender)                     -- (qui envoie)
     for e in (text .. "^"):gmatch("([^%^]*)%^") do
         local f = Split(e, "~")
@@ -1829,7 +1988,55 @@ function GBW.TakeDraws(sender, text)
                 answered[k] = GetTime()
                 Post(Entries(dr, true), sender, dr.kind == "j")
             end
+        elseif tag == "Y" and #f == 4 then
+            -- (3.1.0) le résumé d'une période du registre du total d'un officier
+            local k, n, h = tonumber(f[2]), tonumber(f[3]), tonumber(f[4])
+            if k and n and h and k % 1 == 0 and n % 1 == 0 and h % 1 == 0 and k >= 0 and k < 1e6 and n >= 1
+                and n <= L.BOOK_MAX and h >= 0 and h < 4294967296 then
+                theirs = theirs or {}
+                theirs[k] = L.Sig({ n, h })
+            end
+        elseif tag == "Z" and #f == 2 then
+            -- (3.1.0) les lignes d'une période, demandées
+            local k = tonumber(f[2])
+            if k and k % 1 == 0 and k >= 0 and k < 1e6 then asked = asked or {}; asked[k] = true end
+        elseif tag == "T" and (#f == 5 or #f == 6) and id then
+            -- (3.1.0) une ligne du registre : ses lots, la révision de son état, son état ; l'heure du tirage
+            -- est dans son id
+            local a, r, t = tonumber(f[3]), tonumber(f[4]), tonumber(id:match("^(%d+)%."))
+            local c = f[6] and tonumber(f[6])
+            if a and r and t and a % 1 == 0 and r % 1 == 0 and a >= 1 and a <= 1e11 and (f[5] == "ok" or f[5] == "x")
+                and t >= 1500000000 and t <= now + 300 and r >= t - 300 and r <= now + 300
+                and (f[6] == nil or (c and c % 1 == 0 and c > a and c <= 1e11))
+                and BookIn(d, id, a, r, f[5] == "x", byId[id], c) then
+                changed = true
+            end
         end
+    end
+    -- (3.1.0) le registre du total : les lignes des périodes demandées (chacune une fois par minute au plus,
+    -- à chacun) ; les périodes d'un résumé qui ne sont pas les nôtres : demandées (une fois pour ce résumé ;
+    -- pas quand le registre est plein), et notre résumé redit (une fois tant qu'il ne change pas). Rien ne
+    -- se renvoie sans fin.
+    if asked then
+        local months, any = {}, false
+        for k in pairs(asked) do
+            local key = sender .. "|Z|" .. k
+            if not (answered[key] and GetTime() - answered[key] < 60) then answered[key], months[k], any = GetTime(), true, true end
+        end
+        if any then Post(L.BookEntries(d, months), sender, true) end
+    end
+    if theirs then
+        local mine, want, differ = L.Months(d), {}, false
+        for k, sig in pairs(theirs) do
+            if not mine[k] or L.Sig(mine[k]) ~= sig then
+                differ = true
+                local key = sender .. "|" .. k
+                if pulled[key] ~= sig then pulled[key] = sig; want[#want + 1] = string.format("Z~%.0f", k) end
+            end
+        end
+        table.sort(want)
+        if #want > 0 and L.BookSize(d) < L.BOOK_MAX then Post(want, sender, true) end
+        if differ and told[sender] ~= L.DigestKey(d) then SayBook(d, sender) end
     end
     -- un tirage reçu qui compte une partie des dons d'un des nôtres (tirés sans se connaître) : on le dit
     for _, y in ipairs(fresh) do
@@ -1843,6 +2050,7 @@ function GBW.TakeDraws(sender, text)
     end
     if changed then
         table.sort(d.draws, function(a, b) if a.t ~= b.t then return a.t > b.t end return a.id > b.id end)
+        L.Book(d)
         while #d.draws > L.KEEP do table.remove(d.draws) end
         L.ver = L.ver + 1
         -- un jackpot qui vient d'être tiré chez un autre officier, quand on regarde le jackpot : le même
@@ -1907,16 +2115,19 @@ function L.Seg(parent, items, onPick)
         -- chaque pastille à la largeur de son texte, les unes après les autres (un texte changé par la vue,
         -- un compte, est remis par son rafraîchissement)
         function g:Fit()
-            local x = 0
+            local gap = W.ChipGap()
+            local x = W.Poli() and 2 or 0
             for _, b in ipairs(self.order) do
                 b:SetLabel(Tr(b.segText, b.segCtx))
                 b:ClearAllPoints()
                 b:SetPoint("LEFT", self, "LEFT", x, 0)
-                x = x + (b:GetWidth() or 40) + 4
+                x = x + (b:GetWidth() or 40) + gap
             end
-            self:SetWidth(math.max(1, x - 4))
+            -- (thème Simple poli : les deux unités de marge du fond groupé, des deux côtés)
+            self:SetWidth(math.max(1, x - gap + (W.Poli() and 2 or 0)))
         end
         g:Fit()
+        W.ChipGroup(g, g.order)
         fits[#fits + 1] = g
     end
     function g:Set(key) for k, b in pairs(self.buttons) do b:SetActive(k == key) end end
@@ -1927,12 +2138,25 @@ end
 function L.Radio(parent, label, onClick)
     local b = CreateFrame("Button", nil, parent)
     b:SetHeight(18)
-    b.ring = T.Disc(b, 14, C.edge, "ARTWORK", 0)
-    b.ring:SetPoint("LEFT", 0, 0)
-    b.hole = T.Disc(b, 12, C.input, "ARTWORK", 1)
-    b.hole:SetPoint("CENTER", b.ring, "CENTER", 0, 0)
-    b.dot = T.Disc(b, 6, C.accent, "ARTWORK", 2)
-    b.dot:SetPoint("CENTER", b.ring, "CENTER", 0, 0)
+    if W.Poli() then
+        -- (thème Simple poli : le creux, l'anneau de deux pixels par-dessus, le point au milieu ; le point
+        -- de la même parité que l'anneau, pour tomber pile au centre)
+        b.hole = W.Sh.Tex(b, "disc", 14, C.input, "ARTWORK", 0)
+        b.hole:SetPoint("LEFT", 0, 0)
+        b.ring = W.Sh.Tex(b, "ring2", 14, C.edge, "ARTWORK", 1)
+        b.ring:SetPoint("CENTER", b.hole, "CENTER", 0, 0)
+        b.dot = W.Sh.Tex(b, "disc", 6, C.accent, "ARTWORK", 2)
+        b.dot:Match(b.ring)
+        b.dot:SetPoint("CENTER", b.hole, "CENTER", 0, 0)
+        b.off = { 1, 1, 1, 0.22 }
+    else
+        b.ring = T.Disc(b, 14, C.edge, "ARTWORK", 0)
+        b.ring:SetPoint("LEFT", 0, 0)
+        b.hole = T.Disc(b, 12, C.input, "ARTWORK", 1)
+        b.hole:SetPoint("CENTER", b.ring, "CENTER", 0, 0)
+        b.dot = T.Disc(b, 6, C.accent, "ARTWORK", 2)
+        b.dot:SetPoint("CENTER", b.ring, "CENTER", 0, 0)
+    end
     b.label = W.Text(b, F.small, C.text)
     b.label:SetPoint("LEFT", b.ring, "RIGHT", 7, 0)
     W.Label(b.label, label)
@@ -1943,7 +2167,7 @@ function L.Radio(parent, label, onClick)
     function b:SetOn(on)
         if on then self.dot:Show() else self.dot:Hide() end
         W.Color(self.label, on and C.text or C.muted)
-        local c = on and C.accent or C.edge
+        local c = on and C.accent or self.off or C.edge
         self.ring:SetVertexColor(c[1], c[2], c[3], c[4] or 1)
     end
     return b
@@ -1956,12 +2180,21 @@ function L.Check(parent, label, onClick, tip)
     b.box = CreateFrame("Frame", nil, b)
     b.box:SetSize(13, 13)
     b.box:SetPoint("LEFT", 0, 0)
-    b.box.bg = W.Rect(b.box, C.input)
-    b.box.bg:SetAllPoints()
-    b.box.edge = W.Border(b.box, C.edge)
-    b.fill = W.Rect(b.box, C.accent, "ARTWORK")
-    b.fill:SetPoint("TOPLEFT", 3, -3)
-    b.fill:SetPoint("BOTTOMRIGHT", -3, 3)
+    if W.Poli() then
+        b.box:SetSize(14, 14)
+        b.box.bg, b.box.edge = W.Panel(b.box, C.input, { 1, 1, 1, 0.22 }, 4)
+        b.fill = W.Sh.Tex(b.box, "check", 10, { 0.10, 0.08, 0.03, 1 }, "OVERLAY")
+        b.fill:Match(14)
+        b.fill:SetPoint("CENTER", 0, 0)
+        b.poli = true
+    else
+        b.box.bg = W.Rect(b.box, C.input)
+        b.box.bg:SetAllPoints()
+        b.box.edge = W.Border(b.box, C.edge)
+        b.fill = W.Rect(b.box, C.accent, "ARTWORK")
+        b.fill:SetPoint("TOPLEFT", 3, -3)
+        b.fill:SetPoint("BOTTOMRIGHT", -3, 3)
+    end
     b.label = W.Text(b, F.small, C.text)
     b.label:SetPoint("LEFT", b.box, "RIGHT", 7, 0)
     W.Label(b.label, label)
@@ -1975,7 +2208,12 @@ function L.Check(parent, label, onClick, tip)
     end
     function b:SetOn(on)
         if on then self.fill:Show() else self.fill:Hide() end
-        self.box.edge:SetColor(on and C.accent or C.edge)
+        if self.poli then
+            self.box.bg:SetColor(on and C.accent or C.input)
+            self.box.edge:SetColor(on and C.accent or { 1, 1, 1, 0.22 })
+        else
+            self.box.edge:SetColor(on and C.accent or C.edge)
+        end
         W.Color(self.label, on and C.text or C.muted)
     end
     return b
@@ -1989,9 +2227,7 @@ L.Number = Number
 function L.Num(parent, w, onChange)
     local box = CreateFrame("Frame", nil, parent)
     box:SetSize(w, 22)
-    box.bg = W.Rect(box, C.input)
-    box.bg:SetAllPoints()
-    box.edge = W.Border(box, C.edge)
+    box.bg, box.edge = W.Panel(box, C.input, C.edge, 5)
     local e = CreateFrame("EditBox", nil, box)
     e:SetPoint("TOPLEFT", 4, 0)
     e:SetPoint("BOTTOMRIGHT", -6, 0)
@@ -2056,9 +2292,8 @@ end
 function L.Box(parent)
     local b = CreateFrame("Frame", nil, parent)
     if T.dore then T.CardBox(b) else
-        b.bg = W.Rect(b, C.panel)
-        b.bg:SetAllPoints()
-        b.edge = W.Border(b, C.cardEdge)
+        b.bg, b.edge = W.Panel(b, C.panel, C.cardEdge, 8)
+        if b.bg.Shade and W.Poli() then b.bg:Shade({ 0.098, 0.110, 0.130, 1 }, { 0.086, 0.094, 0.114, 1 }) end
     end
     return b
 end
@@ -2067,8 +2302,7 @@ end
 local function Pill(parent)
     local p = CreateFrame("Frame", nil, parent)
     p:SetHeight(22)
-    p.bg = W.Rect(p, C.btn)
-    p.bg:SetAllPoints()
+    p.bg, p.edge = W.Panel(p, C.btn, W.Poli() and C.btnEdge or nil, 99)
     p.dot = T.Disc(p, 8, C.green, "ARTWORK")
     p.dot:SetPoint("LEFT", 10, 0)
     p.text = W.Text(p, F.small, C.text)
@@ -2078,6 +2312,7 @@ local function Pill(parent)
         W.Color(self.text, c)
         self.dot:SetVertexColor(c[1], c[2], c[3], 1)
         self.bg:SetColorTexture(c[1], c[2], c[3], 0.12)
+        if self.edge then self.edge:SetColor({ c[1], c[2], c[3], 0.24 }) end
         self:SetWidth(math.floor(10 + 8 + 7 + (self.text:GetStringWidth() or 60) + 12))
     end
     return p
@@ -2116,10 +2351,17 @@ function L.Make(row)
     row.tickets = W.Text(row, F.body, C.text, "RIGHT")
     row.chance = W.Text(row, F.body, C.text, "RIGHT")
     row.why = W.Text(row, F.small, C.faint, "RIGHT")
-    row.bar = W.Rect(row, C.accent, "ARTWORK")
-    row.bar:SetHeight(6)
-    row.glow = W.Rect(row, { C.green[1], C.green[2], C.green[3], 0.10 }, "BACKGROUND", 1)
-    row.glow:SetAllPoints()
+    if W.Poli() then
+        row.bar = CreateFrame("Frame", nil, row)
+        row.bar:SetHeight(6)
+        W.Sh.Box(row.bar, { r = 99, layer = "ARTWORK", fill = C.accent })
+        row.glow = W.Sh.Box(row, { r = 4, inset = { 4, 0, 0, 0 }, sub = 1, fill = { C.green[1], C.green[2], C.green[3], 0.10 } }).fill
+    else
+        row.bar = W.Rect(row, C.accent, "ARTWORK")
+        row.bar:SetHeight(6)
+        row.glow = W.Rect(row, { C.green[1], C.green[2], C.green[3], 0.10 }, "BACKGROUND", 1)
+        row.glow:SetAllPoints()
+    end
     row.glow:Hide()
     row:SetScript("OnEnter", function(self) self.hl:Show() end)
     row:SetScript("OnLeave", function(self) self.hl:Hide() end)
@@ -2254,6 +2496,7 @@ local function Table(parent, cols, rowH, make, fill)
         t.header:SetPoint("TOPRIGHT", 0, 0)
         t.list:SetPoint("TOPLEFT", t.header, "BOTTOMLEFT", 0, -2)
         t.list:SetPoint("BOTTOMRIGHT", 0, 0)
+        W.Backdrop(t.host, t.header, t.list)
     end
     t.empty = W.Text(t.host, F.body, T.EMPTY, "CENTER")
     t.empty:SetPoint("CENTER", t.list, "CENTER", 0, 0)
@@ -2298,9 +2541,7 @@ function L:Build(parent)
 
     -- les faits du journal (retraits pendant le jackpot ou avant, pertes) : trois lignes au plus, toutes au survol
     local flags = CreateFrame("Frame", nil, root)
-    flags.bg = W.Rect(flags, { C.orange[1], C.orange[2], C.orange[3], 0.08 })
-    flags.bg:SetAllPoints()
-    flags.edge = W.Border(flags, { C.orange[1], C.orange[2], C.orange[3], 0.35 })
+    flags.bg, flags.edge = W.Panel(flags, { C.orange[1], C.orange[2], C.orange[3], 0.08 }, { C.orange[1], C.orange[2], C.orange[3], 0.35 }, 8)
     flags.lines = {}
     for i = 1, 3 do
         local mark_ = T.Disc(flags, 12, C.orange, "ARTWORK")
@@ -2349,6 +2590,101 @@ function L:Build(parent)
     -- les tirages passés
     self.past = Table(root, L.PAST, 26, L.PastMake, L.PastFill)
     self.pastSum = W.Text(root, F.small, C.muted)
+    self:BuildTotal(root)
+end
+
+-- (3.1.0) Le bandeau du total, en haut des tirages passés : « Depuis le début, la guilde a fait gagner
+-- 12 117 [pièce d'or] grâce aux loteries », la somme en grand, sa pièce, le tout centré, chaque texte sur la
+-- même ligne de base. Thème Simple : un cadre teinté d'or (arrondi, poli) ; Doré : le cadre doré fin des
+-- cartes, un reflet en haut, un trait qui s'efface et un losange de chaque côté.
+L.COIN = "Interface\\MoneyFrame\\UI-GoldIcon"
+-- un trait d'un pixel qui s'efface vers l'extérieur (thème Doré)
+local function Fade(parent, from, to)
+    local t = parent:CreateTexture(nil, "ARTWORK")
+    T.ShadeH(t, from, to)
+    t:SetSize(46, 1)
+    return t
+end
+
+function L:BuildTotal(root)
+    local b = CreateFrame("Frame", nil, root)
+    local dore = T.dore
+    b:SetHeight(dore and 50 or 46)
+    if dore then
+        b.bg = W.Rect(b, { 0.071, 0.071, 0.078, 1 })
+        b.bg:SetAllPoints()
+        T.Shade(b.bg, { 0.106, 0.102, 0.110, 1 }, { 0.071, 0.071, 0.078, 1 })
+        b.edge = W.Border(b, T.FRAME_DARK)
+        local shine = W.Rect(b, { 1, 0.82, 0, 0.06 }, "BORDER", 1)
+        shine:SetPoint("TOPLEFT", 1, -1)
+        shine:SetPoint("TOPRIGHT", -1, -1)
+        shine:SetHeight(1)
+    else
+        local a = C.accent
+        local top, bottom = { a[1], a[2], a[3], 0.10 }, { a[1], a[2], a[3], 0.045 }
+        b.bg, b.edge = W.Panel(b, top, { a[1], a[2], a[3], 0.24 }, 8)
+        if b.bg.Shade then b.bg:Shade(top, bottom) else T.Shade(b.bg, top, bottom) end
+    end
+    b.inner = CreateFrame("Frame", nil, b)
+    local soft = dore and { 0.902, 0.882, 0.839, 1 } or { 0.788, 0.808, 0.843, 1 }
+    b.pre = W.Text(b.inner, F.body, soft)
+    -- (la somme dans la police des chiffres des cartes, aux chiffres alignés, dans les deux thèmes)
+    b.num = W.Text(b.inner, F.num, dore and T.GOLD or C.accent)
+    b.coin = b.inner:CreateTexture(nil, "ARTWORK")
+    b.coin:SetTexture(L.COIN)
+    b.coin:SetSize(16, 16)
+    b.coin:SetPoint("LEFT", b.num, "RIGHT", 5, 0)
+    b.post = W.Text(b.inner, F.body, soft)
+    if dore then
+        local dim, clear = T.GOLD_DIM, { T.GOLD_DIM[1], T.GOLD_DIM[2], T.GOLD_DIM[3], 0 }
+        local strong = { dim[1], dim[2], dim[3], 0.65 }
+        -- (les losanges et les traits au milieu de la phrase, pas de la somme, plus grande)
+        b.dl = T.Icon(b, "Diamond", 7, dim)
+        b.dl:SetPoint("RIGHT", b.pre, "LEFT", -10, 0)
+        b.dr = T.Icon(b, "Diamond", 7, dim)
+        b.dr:SetPoint("LEFT", b.post, "RIGHT", 10, 0)
+        b.ll = Fade(b, clear, strong)
+        b.ll:SetPoint("RIGHT", b.dl, "LEFT", -10, 0)
+        b.lr = Fade(b, strong, clear)
+        b.lr:SetPoint("LEFT", b.dr, "RIGHT", 10, 0)
+    end
+    -- la phrase centrée au pixel : sa place refaite quand le bandeau change de largeur
+    function b:Center()
+        local w = self:GetWidth() or 0
+        self.inner:ClearAllPoints()
+        self.inner:SetPoint("LEFT", self, "LEFT", math.floor(math.max(0, w - (self.wide or 0)) / 2), 0)
+    end
+    b:HookScript("OnSizeChanged", function(self) self:Center() end)   -- (HookScript : SetScript ôterait celui des coins)
+    b:Hide()
+    self.total = b
+end
+
+-- le bandeau rempli pour ce total (pc) ; la place qu'il prend au-dessus de la liste (0 : caché, tant que la
+-- guilde n'a rien fait gagner)
+function L:FillTotal(total)
+    local b = self.total
+    local g = math.floor((total or 0) / 10000)
+    if g < 1 then b:Hide(); return 0 end
+    b.pre:SetText(Tr("Depuis le début, la guilde a fait gagner"))
+    b.num:SetText(W.Group(g))
+    b.post:SetText(Tr("grâce aux loteries"))
+    local gap = T.dore and 8 or 7
+    local wp = math.ceil(b.pre:GetStringWidth() or 0)
+    local wn = math.ceil(b.num:GetStringWidth() or 0)
+    local wq = math.ceil(b.post:GetStringWidth() or 0)
+    local h = math.ceil(b.num:GetStringHeight() or 20)
+    -- (les petits textes sur la ligne de base du grand : leur bas plus haut de la différence des jambages)
+    local _, big = b.num:GetFont()
+    local _, small = b.pre:GetFont()
+    local lift = math.floor(((big or 20) - (small or 13)) * 0.2 + 0.5)
+    b.wide = wp + gap + wn + 5 + 16 + gap + wq
+    b.inner:SetSize(b.wide, h)
+    b.pre:SetPoint("BOTTOMLEFT", b.inner, "BOTTOMLEFT", 0, lift)
+    b.num:SetPoint("BOTTOMLEFT", b.inner, "BOTTOMLEFT", wp + gap, 0)
+    b.post:SetPoint("BOTTOMLEFT", b.inner, "BOTTOMLEFT", wp + gap + wn + 5 + 16 + gap, lift)
+    b:Center()
+    b:Show()
+    return b:GetHeight() + (T.dore and 8 or 10)
 end
 
 -- avant le jackpot : ses règles, chacune un choix de celui qui lance
@@ -2364,10 +2700,18 @@ function L:BuildSetup(root)
     self.lastNote:SetPoint("TOPRIGHT", -14, -11)
     self.lastNote:SetPoint("LEFT", title, "RIGHT", 20, 0)
     if self.lastNote.SetWordWrap then self.lastNote:SetWordWrap(false) end
-    local rule = W.Rect(sh, T.dore and T.HEAD_LINE or C.line, "BORDER")
-    rule:SetPoint("TOPLEFT", 1, -32)
-    rule:SetPoint("TOPRIGHT", -1, -32)
-    rule:SetHeight(1)
+    if W.Poli() then
+        local band = CreateFrame("Frame", nil, sh)
+        band:SetPoint("TOPLEFT")
+        band:SetPoint("TOPRIGHT")
+        band:SetHeight(32)
+        W.Sh.Box(sh, { at = band, r = 8, corners = "top", sub = 1, fill = { 1, 1, 1, 0.025 } })
+    else
+        local rule = W.Rect(sh, T.dore and T.HEAD_LINE or C.line, "BORDER")
+        rule:SetPoint("TOPLEFT", 1, -32)
+        rule:SetPoint("TOPRIGHT", -1, -32)
+        rule:SetHeight(1)
+    end
     local cols, Q = {}, {}
     for x = 1, 2 do
         cols[x] = CreateFrame("Frame", nil, sh)
@@ -2458,10 +2802,18 @@ function L:BuildSetup(root)
     self.summary = W.Text(sh, F.small, C.muted)
     self.summary:SetPoint("BOTTOMLEFT", 14, 62)
     self.summary:SetPoint("RIGHT", sh, "RIGHT", -14, 0)
-    local fline = W.Rect(sh, T.dore and T.HEAD_LINE or C.line, "BORDER")
-    fline:SetPoint("BOTTOMLEFT", 1, 52)
-    fline:SetPoint("BOTTOMRIGHT", -1, 52)
-    fline:SetHeight(1)
+    if W.Poli() then
+        local band = CreateFrame("Frame", nil, sh)
+        band:SetPoint("BOTTOMLEFT")
+        band:SetPoint("BOTTOMRIGHT")
+        band:SetHeight(52)
+        W.Sh.Box(sh, { at = band, r = 8, corners = "bottom", sub = 1, fill = { 1, 1, 1, 0.025 } })
+    else
+        local fline = W.Rect(sh, T.dore and T.HEAD_LINE or C.line, "BORDER")
+        fline:SetPoint("BOTTOMLEFT", 1, 52)
+        fline:SetPoint("BOTTOMRIGHT", -1, 52)
+        fline:SetHeight(1)
+    end
     self.launch = W.Button(sh, "Lancer le jackpot", function() L:AskStart() end,
         { h = T.dore and 32 or 28, red = true, font = T.dore and F.card or F.body, pad = 40 })
     self.launch:SetPoint("BOTTOMRIGHT", -12, 10)
@@ -2480,11 +2832,16 @@ function L:BuildSetup(root)
     ask:SetAllPoints()
     ask:SetFrameLevel(sh:GetFrameLevel() + 20)
     ask:EnableMouse(true)
-    ask.veil = W.Rect(ask, { 0, 0, 0, 0.72 })
-    ask.veil:SetAllPoints()
+    if W.Poli() then
+        ask.veil = W.Sh.Box(ask, { r = 8, fill = { 0, 0, 0, 0.72 } }).fill
+    else
+        ask.veil = W.Rect(ask, { 0, 0, 0, 0.72 })
+        ask.veil:SetAllPoints()
+    end
     local box = L.Box(ask)
     box:SetSize(470, 128)
     box:SetPoint("CENTER", 0, 10)
+    if W.Poli() then box.shadow = W.Sh.Shadow(box, 8) end
     ask.title = W.Text(box, T.dore and F.card or F.head, C.accent)
     ask.title:SetPoint("TOPLEFT", 18, -16)
     ask.title:SetPoint("RIGHT", box, "RIGHT", -18, 0)
@@ -2553,9 +2910,8 @@ function L:BuildLive(root)
         else
             c = CreateFrame("Frame", nil, root)
             c:SetHeight(UI.V.gold.CARD_H)
-            c.bg = W.Rect(c, C.panel)
-            c.bg:SetAllPoints()
-            c.edge = W.Border(c, C.cardEdge)
+            c.bg, c.edge = W.Panel(c, C.panel, C.cardEdge, 8)
+            if c.bg.Shade and W.Poli() then c.bg:Shade({ 0.102, 0.114, 0.137, 1 }, { 0.086, 0.098, 0.118, 1 }) end
             c.label = W.Text(c, F.tiny, C.faint)
             c.label:SetPoint("TOPLEFT", 12, -10)
             c.label:SetPoint("TOPRIGHT", -10, -10)
@@ -2572,13 +2928,26 @@ function L:BuildLive(root)
     end
     -- le temps : une barre à la place de la petite ligne
     local c1 = self.cards[1]
-    c1.track = W.Rect(c1, T.dore and { 1, 0.82, 0, 0.10 } or C.track, "ARTWORK")
-    c1.track:SetHeight(4)
-    c1.track:SetPoint("BOTTOMLEFT", T.dore and 14 or 12, T.dore and 13 or 12)
-    c1.track:SetPoint("BOTTOMRIGHT", T.dore and -14 or -10, T.dore and 13 or 12)
-    c1.fill = W.Rect(c1, T.dore and T.GOLD_DIM or C.accent, "OVERLAY")
-    c1.fill:SetHeight(4)
-    c1.fill:SetPoint("LEFT", c1.track, "LEFT", 0, 0)
+    if W.Poli() then
+        -- (thème Simple poli : la barre et son remplissage en pilules)
+        c1.track = CreateFrame("Frame", nil, c1)
+        c1.track:SetHeight(4)
+        c1.track:SetPoint("BOTTOMLEFT", 12, 12)
+        c1.track:SetPoint("BOTTOMRIGHT", -10, 12)
+        W.Sh.Box(c1.track, { r = 99, layer = "ARTWORK", fill = { 1, 1, 1, 0.07 } })
+        c1.fill = CreateFrame("Frame", nil, c1.track)
+        c1.fill:SetHeight(4)
+        c1.fill:SetPoint("LEFT", c1.track, "LEFT", 0, 0)
+        W.Sh.Box(c1.fill, { r = 99, layer = "OVERLAY", fill = C.accent })
+    else
+        c1.track = W.Rect(c1, T.dore and { 1, 0.82, 0, 0.10 } or C.track, "ARTWORK")
+        c1.track:SetHeight(4)
+        c1.track:SetPoint("BOTTOMLEFT", T.dore and 14 or 12, T.dore and 13 or 12)
+        c1.track:SetPoint("BOTTOMRIGHT", T.dore and -14 or -10, T.dore and 13 or 12)
+        c1.fill = W.Rect(c1, T.dore and T.GOLD_DIM or C.accent, "OVERLAY")
+        c1.fill:SetHeight(4)
+        c1.fill:SetPoint("LEFT", c1.track, "LEFT", 0, 0)
+    end
     c1.sub:Hide()
     -- de chaque côté du chrono, pour celui qui l'a lancé : - et + (Maj : 5 minutes)
     local function step(sign)
@@ -2610,9 +2979,7 @@ function L:BuildLive(root)
     -- la banque fermée : le bandeau de la pause
     local pause = CreateFrame("Frame", nil, root)
     pause:SetHeight(28)
-    pause.bg = W.Rect(pause, { C.red[1], C.red[2], C.red[3], 0.10 })
-    pause.bg:SetAllPoints()
-    pause.edge = W.Border(pause, { C.red[1], C.red[2], C.red[3], 0.45 })
+    pause.bg, pause.edge = W.Panel(pause, { C.red[1], C.red[2], C.red[3], 0.10 }, { C.red[1], C.red[2], C.red[3], W.Poli() and 0.35 or 0.45 }, 8)
     pause.dot = T.Disc(pause, 9, C.red, "ARTWORK")
     pause.dot:SetPoint("LEFT", 12, 0)
     pause.text = W.Text(pause, F.small, C.text)
@@ -2659,6 +3026,20 @@ function L.StepButton(parent, plus, onClick)
         b.stem = W.Rect(b, c, "OVERLAY")
         b.stem:SetSize(2, 10)
         b.stem:SetPoint("CENTER", 0, 0)
+    end
+    if W.Poli() then
+        -- (le trait et la barre en pixels entiers, de même parité que le bouton : au centre exact ; refait
+        -- quand l'échelle change)
+        b.Refit = function(self)
+            local B, u = W.Sh.PixelSize(self, 24)
+            local len, th = W.Sh.PixelSize(self, 10), math.max(2, W.Sh.PixelSize(self, 2))
+            if (len - th) % 2 == 1 then len = len + 1 end
+            if (B - len) % 2 == 1 then len, th = len + 1, th + 1 end
+            self.bar:SetSize(len * u, th * u)
+            if self.stem then self.stem:SetSize(th * u, len * u) end
+        end
+        b:Refit()
+        W.Sh.Track(b)
     end
     -- utilisable ou non : le signe grisé (le bouton reste survolable, pour dire pourquoi)
     function b:SetUsable(on)
@@ -2724,9 +3105,7 @@ function L:BuildResult(root)
     reel.box = CreateFrame("Frame", nil, reel)
     reel.box:SetSize(L.SLOT - 8, 26)
     reel.box:SetPoint("CENTER")
-    reel.box.fill = W.Rect(reel.box, C.clear or { 0, 0, 0, 0 }, "BACKGROUND")
-    reel.box.fill:SetAllPoints()
-    reel.box.edge = W.Border(reel.box, C.line)
+    reel.box.fill, reel.box.edge = W.Panel(reel.box, C.clear or { 0, 0, 0, 0 }, C.line, 6)
     reel.meter = W.Text(reel, F.name, C.text)                -- (mesure les pseudos : sans largeur, vide hors mesure)
     reel.meter:SetPoint("CENTER")
     reel.over = CreateFrame("Frame", nil, reel)
@@ -3015,7 +3394,7 @@ L.Clock = Clock
 function L:Refresh(guild)
     local PAD = UI.PAD
     local parts = { self.setup, self.act, self.card, self.flags, self.pause, self.tbl.well or self.tbl.host,
-        self.past.well or self.past.host, self.pastSum }
+        self.past.well or self.past.host, self.pastSum, self.total }
     for _, c in ipairs(self.cards) do parts[#parts + 1] = c end
     for _, f in ipairs(parts) do f:Hide() end
     if not guild then return end
@@ -3042,7 +3421,13 @@ function L:Refresh(guild)
         self.seg:SetWidth((nowB:GetWidth() or 60) + (pastB:GetWidth() or 60))
     end
     if mode == "past" then
-        self.past:Place(PAD, -self.top, 30)
+        -- (3.1.0) le total des loteries en haut, la liste dessous
+        local shift = self:FillTotal(L.Total(guild))
+        self.total:ClearAllPoints()
+        self.total:SetPoint("TOPLEFT", PAD, -self.top)
+        self.total:SetPoint("TOPRIGHT", -PAD, -self.top)
+        self.total:Center()                     -- (sa largeur peut ne pas changer : OnSizeChanged ne viendrait pas)
+        self.past:Place(PAD, -self.top - shift, 30)
         self:Layout()
         Show(self.past.well or self.past.host, true)
         self.pastSum:Show()
@@ -3332,13 +3717,11 @@ end
 function L:RefreshPast(draws)
     local key = "p|" .. L.ver .. "|" .. #draws
     if L.key ~= key then self.past.list:SetData(draws); L.key = key else self.past.list:Update() end
-    local ok, gone, lots, left = 0, 0, 0, 0
+    local ok, gone, left = 0, 0, 0
     for _, dr in ipairs(draws) do
         if dr.state == "x" then gone = gone + 1 else
             ok = ok + 1
-            local lot = dr.each * #dr.winners
-            lots = lots + lot
-            if (dr.done or 0) == 0 then left = left + lot end
+            if (dr.done or 0) == 0 then left = left + dr.each * #dr.winners end
         end
     end
     self.past.empty:SetText(Tr("Aucun tirage pour l'instant."))
@@ -3346,9 +3729,7 @@ function L:RefreshPast(draws)
     if #draws == 0 then self.pastSum:SetText(""); return end
     local s = Tf(W.One(ok) and "%s tirage" or "%s tirages", W.Hex(C.text) .. W.Group(ok) .. "|r")
     if gone > 0 then s = Tf(W.One(gone) and "%s et %s annulé" or "%s et %s annulés", s, W.Group(gone)) end
-    local lot = W.Hex(C.text) .. L.Po(lots) .. "|r"
-    if left > 0 then s = Tf("%s, %s de lots, dont %s pas encore remis", s, lot, W.Hex(C.orange) .. L.Po(left) .. "|r")
-    else s = Tf("%s, %s de lots", s, lot) end
+    if left > 0 then s = Tf("%s, %s pas encore remis", s, W.Hex(C.orange) .. L.Po(left) .. "|r") end
     self.pastSum:SetText(s .. "      " .. W.Hex(C.faint) .. Tr("clic sur un tirage pour le revoir") .. "|r")
 end
 
@@ -3608,7 +3989,9 @@ ns.AddEN({
     ["%s tirages"] = "%s draws",
     ["%s et %s annulé"] = "%s and %s cancelled",
     ["%s et %s annulés"] = "%s and %s cancelled",
-    ["%s, %s de lots"] = "%s, %s in prizes",
-    ["%s, %s de lots, dont %s pas encore remis"] = "%s, %s in prizes, %s not paid yet",
+    ["%s, %s pas encore remis"] = "%s, %s not paid yet",
+    -- le total des loteries, en haut des tirages passés (3.1.0)
+    ["Depuis le début, la guilde a fait gagner"] = "Since the start, the guild has given away",
+    ["grâce aux loteries"] = "through lotteries",
     ["clic sur un tirage pour le revoir"] = "click a draw to see it again",
 })

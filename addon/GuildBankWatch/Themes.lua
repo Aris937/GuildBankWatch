@@ -127,6 +127,17 @@ function T.Shade(tex, top, bottom)
     end
 end
 
+-- (3.1.0) le même, de gauche (left) à droite (right)
+function T.ShadeH(tex, left, right)
+    tex:SetTexture(WHITE)
+    local ok = CreateColor and tex.SetGradient and pcall(tex.SetGradient, tex, "HORIZONTAL",
+        CreateColor(left[1], left[2], left[3], left[4] or 1), CreateColor(right[1], right[2], right[3], right[4] or 1))
+    if not ok then
+        tex:SetVertexColor((left[1] + right[1]) / 2, (left[2] + right[2]) / 2, (left[3] + right[3]) / 2,
+            ((left[4] or 1) + (right[4] or 1)) / 2)
+    end
+end
+
 -- le disque qui couvre size pixels sans être réduit plus de deux fois
 local function CircleFile(size)
     return MEDIA .. ((size <= 16 and "Circle16") or (size <= 32 and "Circle32") or "Circle64")
@@ -135,6 +146,8 @@ end
 local function Tint(tex, c) tex:SetVertexColor(c[1], c[2], c[3], c[4] or 1) end
 
 function T.Disc(parent, size, color, layer, sub)
+    -- (thème Simple poli : un disque fait à sa taille exacte en pixels, Shapes.lua)
+    if W.Poli and W.Poli() then return W.Sh.Tex(parent, "disc", size, color, layer, sub) end
     local t = parent:CreateTexture(nil, layer or "ARTWORK", nil, sub)
     t:SetSize(size, size)
     t:SetTexture(CircleFile(size))
@@ -195,6 +208,10 @@ end
 
 -- un trait d'un pixel tout autour de anchor (f par défaut), à "out" pixels au-dehors (1 : juste contre lui)
 function T.Ring(f, c, out, layer, anchor)
+    -- (thème Simple poli : d'un pixel exact, Shapes.lua ; SetColor, Show, Hide comme avant)
+    if W.Poli and W.Poli() then
+        return W.Sh.Box(f, { at = anchor, r = 0, insetPx = -out, edge = c, edgeLayer = layer or "BACKGROUND", edgeSub = -8 }).edge
+    end
     anchor = anchor or f
     local edges = {}
     local function edge(a1, x1, y1, a2, x2, y2, w, h)
@@ -215,7 +232,10 @@ function T.Ring(f, c, out, layer, anchor)
 end
 
 -- une petite image teintée : la flèche de tri, les chevrons, le losange
+-- (thème Simple poli : celles qui existent à chaque taille, faites au pixel exact, Shapes.lua)
+local POLI_ICON = { Gear = "gear", Chevron = "chevron", ChevronLeft = "chevronleft", Check = "check" }
 function T.Icon(parent, file, size, color, layer)
+    if POLI_ICON[file] and W.Poli and W.Poli() then return W.Sh.Tex(parent, POLI_ICON[file], size, color, layer) end
     local t = parent:CreateTexture(nil, layer or "ARTWORK")
     t:SetTexture(MEDIA .. file)
     t:SetSize(size, size)
@@ -226,7 +246,7 @@ end
 -- le chevron d'un bouton : en bas après le texte (un menu), ou à gauche avant lui (Retour)
 function T.Chevron(b, kind)
     local left = (kind == "left")
-    b.chevron = T.Icon(b, left and "ChevronLeft" or "Chevron", 9, T.GOLD, "OVERLAY")
+    b.chevron = T.Icon(b, left and "ChevronLeft" or "Chevron", 9, T.dore and T.GOLD or W.C.accent, "OVERLAY")
     b.pad = 39                                   -- 12 de chaque côté, le chevron et son écart
     b.label:ClearAllPoints()
     b.label:SetPoint("CENTER", left and 7.5 or -7.5, 0)
@@ -567,6 +587,9 @@ function T.UpdateBadge(parent)
         b.fill = T.Round(b, -1, 10, "BACKGROUND", 2)
         b.ring:SetColor(WATCH_RING)
         b.fill:SetColor(WATCH_BG)
+    elseif W.Poli() then
+        -- (thème Simple poli : une pilule)
+        b.fill = W.Panel(b, { 0.94, 0.44, 0.44, 0.08 }, { 0.94, 0.44, 0.44, 0.34 }, 99)
     else
         b.fill = W.Rect(b, { 0.94, 0.44, 0.44, 0.08 }, "BACKGROUND")
         b.fill:SetAllPoints()

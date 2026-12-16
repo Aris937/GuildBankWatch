@@ -245,10 +245,14 @@ function R.Make(row)
     if row.mark then row.mark:SetAlpha(0) end
     row.band = W.Rect(row, T.dore and T.HEAD_BG or { 0, 0, 0, 0 }, "BACKGROUND", 1)
     row.band:SetAllPoints()
-    row.line = W.Rect(row, T.dore and T.HEAD_LINE or C.line, "BORDER")
+    if W.Poli() then
+        row.line = W.Sh.Line(row, C.line)
+    else
+        row.line = W.Rect(row, T.dore and T.HEAD_LINE or C.line, "BORDER")
+        row.line:SetHeight(1)
+    end
     row.line:SetPoint("BOTTOMLEFT")
     row.line:SetPoint("BOTTOMRIGHT")
-    row.line:SetHeight(1)
     row.head = W.Text(row, T.dore and F.head or F.tiny, T.dore and T.GOLD or C.faint)
     row.head:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", T.dore and 10 or 8, T.dore and 7 or 6)
     row.headN = W.Text(row, F.small, C.faint)
@@ -263,8 +267,12 @@ function R.Make(row)
             b:SetPoint("TOPLEFT", row, "TOP", 3, 0)
             b:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
         end
-        b.hl = W.Rect(b, C.hover, "BACKGROUND", 2)
-        b.hl:SetAllPoints()
+        if W.Poli() then
+            b.hl = W.Sh.Box(b, { r = 5, sub = 2, fill = C.hover }).fill
+        else
+            b.hl = W.Rect(b, C.hover, "BACKGROUND", 2)
+            b.hl:SetAllPoints()
+        end
         b.hl:Hide()
         local holder = CreateFrame("Frame", nil, b)
         holder:SetSize(18, 18)
@@ -351,6 +359,7 @@ local function Tabs(root, y)
         end
         g.buttons[i] = b
     end
+    if not T.dore then g.group = W.ChipGroup(g, g.buttons) end
     -- profs : les métiers du joueur ; level(id) : son niveau partagé, s'il y en a un
     function g:Set(profs, cur, level)
         local x = 0
@@ -362,14 +371,15 @@ local function Tabs(root, y)
                 b:SetLabel(lv and (R.ProfName(id) .. "  " .. lv) or R.ProfName(id))
                 b:SetActive(id == cur)
                 b:ClearAllPoints()
-                b:SetPoint("LEFT", self, "LEFT", x, 0)
-                x = x + (b:GetWidth() or 40) + (T.dore and 0 or 4)
+                b:SetPoint("LEFT", self, "LEFT", x + ((not T.dore and W.Poli()) and 2 or 0), 0)
+                x = x + (b:GetWidth() or 40) + (T.dore and 0 or W.ChipGap())
                 b:Show()
             else
                 b:Hide()
             end
         end
-        self:SetWidth(math.max(1, x - (T.dore and 0 or 4)))
+        self:SetWidth(math.max(1, x - (T.dore and 0 or W.ChipGap()) + (self.group and 4 or 0)))
+        if self.group then self.group.Place() end
     end
     return g
 end

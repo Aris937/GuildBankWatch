@@ -123,7 +123,10 @@ function Set:Build(f)
     p:EnableMouse(true)
     p:EnableMouseWheel(true)                       -- (la molette ne fait pas défiler la liste dessous)
     p:SetScript("OnMouseWheel", function() end)
-    if T.dore then T.Round(p, 0, 6, "BACKGROUND"):SetColor({ 0, 0, 0, 0.72 }) else
+    if T.dore then T.Round(p, 0, 6, "BACKGROUND"):SetColor({ 0, 0, 0, 0.72 })
+    elseif W.Poli() then
+        p.veil = W.Sh.Box(p, { r = 8, fill = { 0, 0, 0, 0.72 } }).fill
+    else
         p.veil = W.Rect(p, { 0, 0, 0, 0.72 }, "BACKGROUND")
         p.veil:SetAllPoints()
     end
@@ -132,17 +135,28 @@ function Set:Build(f)
     box:SetPoint("CENTER", 0, 0)
     box:EnableMouse(true)
     if T.dore then T.CardBox(box) else
-        box.bg = W.Rect(box, C.panel)
-        box.bg:SetAllPoints()
-        box.edge = W.Border(box, C.cardEdge)
+        box.bg, box.edge = W.Panel(box, C.panel, C.cardEdge, 10)
+        if W.Poli() then
+            box.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM)
+            box.shadow = W.Sh.Shadow(box, 10)
+        end
     end
     p.box = box
 
     local title = W.Text(box, T.dore and F.card or F.head, C.accent)
     title:SetPoint("TOPLEFT", X, -18)
     W.Label(title, "Réglages")
-    p.close = W.Button(box, "×", function() Set:Close() end, { w = 30, h = 30, bg = false, font = F.title, color = C.muted })
-    p.close:SetPoint("TOPRIGHT", -6, -8)
+    if W.Poli() then
+        p.close = W.Button(box, "", function() Set:Close() end, { w = 28, h = 28, bg = false, r = 6 })
+        p.close.icon = W.Sh.Tex(p.close, "close", 10, C.muted, "OVERLAY")
+        p.close.icon:SetPoint("CENTER", 0, 0)
+        p.close:HookScript("OnEnter", function(self) self.icon:SetVertexColor(C.text[1], C.text[2], C.text[3], 1) end)
+        p.close:HookScript("OnLeave", function(self) self.icon:SetVertexColor(C.muted[1], C.muted[2], C.muted[3], 1) end)
+        p.close:SetPoint("TOPRIGHT", -10, -10)
+    else
+        p.close = W.Button(box, "×", function() Set:Close() end, { w = 30, h = 30, bg = false, font = F.title, color = C.muted })
+        p.close:SetPoint("TOPRIGHT", -6, -8)
+    end
     local line1 = W.Line(box)
     line1:SetPoint("TOPLEFT", X, -48)
     line1:SetPoint("TOPRIGHT", -X, -48)
@@ -202,9 +216,7 @@ function Set:Build(f)
     well:SetPoint("TOPLEFT", X, -208 - DY)
     well:SetPoint("TOPRIGHT", -X, -208 - DY)
     well:SetHeight(30)
-    well.bg = W.Rect(well, C.input)
-    well.bg:SetAllPoints()
-    well.edge = W.Border(well, T.dore and T.WELL_EDGE or C.line)
+    well.bg, well.edge = W.Panel(well, C.input, T.dore and T.WELL_EDGE or C.line, 6)
     p.path = Wrap(W.Text(well, F.small, T.dore and T.GOLD or C.accent))
     p.path:SetPoint("TOPLEFT", 10, -8)          -- (sur deux lignes s'il le faut : la colonne est plus étroite)
     p.path:SetPoint("TOPRIGHT", -10, -8)
@@ -241,18 +253,19 @@ end
 local function Box(parent)
     local b = CreateFrame("Frame", nil, parent)
     b:SetSize(16, 16)
-    b.bg = W.Rect(b, C.input)
-    b.bg:SetAllPoints()
-    b.edge = W.Border(b, T.dore and W.DARK_EDGE or C.btnEdge)
-    b.check = T.Icon(b, "Check", 14, C.accent, "OVERLAY")
+    b.bg, b.edge = W.Panel(b, C.input, T.dore and W.DARK_EDGE or C.btnEdge, 4)
+    b.check = T.Icon(b, "Check", W.Poli() and 10 or 14, C.accent, "OVERLAY")
+    if b.check.Match then b.check:Match(16) end
     b.check:SetPoint("CENTER", 0, 0)
     return b
 end
 
 function Set:BuildAccess(p, box)
     local x0 = X + LW + X + 1 + X
-    local div = W.Line(box)
-    div:SetWidth(1)
+    local div
+    if W.Poli() then div = W.Sh.Line(box, C.line, nil, nil, true) else
+    div = W.Line(box)
+    div:SetWidth(1) end
     div:SetPoint("TOPLEFT", X + LW + X, -64)
     div:SetPoint("BOTTOMLEFT", X + LW + X, X)
     local al = Label(box, "Accès à l'addon")
@@ -276,8 +289,12 @@ local function Row(p, i)
     if row then return row end
     row = CreateFrame("Button", nil, p.accessBox)
     row:SetSize(RW, ROW_H)
-    row.hl = W.Rect(row, C.hover, "BACKGROUND")
-    row.hl:SetAllPoints()
+    if W.Poli() then
+        row.hl = W.Sh.Box(row, { r = 5, fill = C.hover }).fill
+    else
+        row.hl = W.Rect(row, C.hover, "BACKGROUND")
+        row.hl:SetAllPoints()
+    end
     row.hl:Hide()
     row.box = Box(row)
     row.box:SetPoint("LEFT", 4, 0)
@@ -317,6 +334,15 @@ function Set.PaintRow(row)
         return
     end
     local a = T.dore and T.GOLD or C.accent
+    if not T.dore and W.Poli() then
+        -- (thème Simple poli : cochée, la case dorée et sa coche sombre, comme celles du jackpot)
+        W.Paint(b.bg, on and a or C.input)
+        b.edge:SetColor(on and a or { 1, 1, 1, 0.22 })
+        b.check:SetVertexColor(0.10, 0.08, 0.03, 1)
+        if on then b.check:Show() else b.check:Hide() end
+        W.Color(row.name, on and C.text or C.muted)
+        return
+    end
     W.Paint(b.bg, on and { a[1], a[2], a[3], 0.14 } or C.input)
     b.edge:SetColor(on and (T.dore and T.FRAME_GOLD or { a[1], a[2], a[3], 0.60 }) or (T.dore and W.DARK_EDGE or C.btnEdge))
     b.check:SetVertexColor(a[1], a[2], a[3], 1)

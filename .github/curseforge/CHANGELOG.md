@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.1.0
+
+The Simple theme redone, sharper and smoother. The total won through lotteries shown at the top of past draws.
+
+Le thème Simple refait, plus net et plus doux. Le total gagné grâce aux loteries affiché en haut des tirages passés.
+
 ## 3.0.0
 
 Important bug fixes, including duplicates.

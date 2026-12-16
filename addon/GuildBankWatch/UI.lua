@@ -168,7 +168,7 @@ local function Header(parent, spec, onSort)
     h:SetHeight(hh)
     if T.dore then
         T.HeadBand(h)
-    else
+    elseif not W.Poli() then
         local line = W.Line(h)
         line:SetPoint("BOTTOMLEFT")
         line:SetPoint("BOTTOMRIGHT", -10, 0)
@@ -220,9 +220,7 @@ local function Pill(parent, big)
     if T.dore then
         T.PillShape(p, h)
     else
-        p.bg = W.Rect(p, C.btn)
-        p.bg:SetAllPoints()
-        p.edge = W.Border(p, C.btnEdge)
+        p.bg, p.edge = W.Panel(p, C.btn, C.btnEdge, 99)
     end
     p.text = W.Text(p, (T.dore and big) and F.small or F.tiny, C.text, "CENTER")
     p.text:SetPoint("CENTER", 0, 0)
@@ -632,10 +630,13 @@ function H:Build(parent)
         for _, k in ipairs(kinds) do
             local key = k[1]
             local c = W.Chip(bar, k[2], function() pick(key) end, k.ctx)
-            if prev then c:SetPoint("LEFT", prev, "RIGHT", 4, 0) else c:SetPoint("LEFT", 0, 0) end
+            if prev then c:SetPoint("LEFT", prev, "RIGHT", W.ChipGap(), 0) else c:SetPoint("LEFT", W.Poli() and 2 or 0, 0) end
             self.kinds[key] = c
             prev = c
         end
+        local list = {}
+        for _, k in ipairs(kinds) do list[#list + 1] = self.kinds[k[1]] end
+        W.ChipGroup(bar, list)
     end
     self.tabBtn = W.Button(bar, "Onglet : tous", function(b) H:TabMenu(b) end,
         { h = T.dore and 26 or 22, font = F.small, chevron = "down" })
@@ -652,6 +653,7 @@ function H:Build(parent)
         self.header:SetPoint("TOPRIGHT", bar, "BOTTOMRIGHT", 0, -10)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", -PAD, 8)
+        W.Backdrop(root, self.header, self.list)
     end
 end
 
@@ -842,6 +844,7 @@ function M:Build(parent)
         self.header:SetPoint("TOPRIGHT", -PAD, -40)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", -PAD, 8)
+        W.Backdrop(root, self.header, self.list)
     end
     self.empty = W.Text(host, F.body, T.EMPTY, "CENTER")
     self.empty:SetPoint("CENTER", self.list, "CENTER", 0, 0)
@@ -918,13 +921,24 @@ local function WatchMake(row)
     if T.dore then row.bal:SetPoint("TOPRIGHT", row, "TOPRIGHT", -14, -36) else row.bal:SetPoint("TOPRIGHT", row.pill, "BOTTOMRIGHT", 0, -6) end
     -- les trois choix, en bas à droite
     row.choices = ChoiceButtons(row, 20, F.tiny, function() return row.datum and row.datum.key end, -14, -56)
-    row.sep = W.Line(row, T.dore and T.ROW_SEP or nil)
-    row.sep:SetPoint("BOTTOMLEFT", 0, 0)
-    row.sep:SetPoint("BOTTOMRIGHT", 0, 0)
     row.zebra:Hide()
     row.zebra.Show = row.zebra.Hide
-    row:SetScript("OnEnter", function(self) self.hl:Show() end)
-    row:SetScript("OnLeave", function(self) self.hl:Hide() end)
+    if W.Poli() then
+        -- (thème Simple poli : une carte arrondie par joueur, six pixels entre deux ; plus claire au survol)
+        row.card = W.Sh.Box(row, { r = 8, inset = { 4, 0, 3, 3 }, fill = { 1, 1, 1, 0.022 }, edge = { 1, 1, 1, 0.055 } })
+        row:SetScript("OnEnter", function(self)
+            self.card.fill:SetColor({ 1, 1, 1, 0.045 }); self.card.edge:SetColor({ 1, 1, 1, 0.12 })
+        end)
+        row:SetScript("OnLeave", function(self)
+            self.card.fill:SetColor({ 1, 1, 1, 0.022 }); self.card.edge:SetColor({ 1, 1, 1, 0.055 })
+        end)
+    else
+        row.sep = W.Line(row, T.dore and T.ROW_SEP or nil)
+        row.sep:SetPoint("BOTTOMLEFT", 0, 0)
+        row.sep:SetPoint("BOTTOMRIGHT", 0, 0)
+        row:SetScript("OnEnter", function(self) self.hl:Show() end)
+        row:SetScript("OnLeave", function(self) self.hl:Hide() end)
+    end
     row:SetScript("OnClick", function(self) if self.datum then UI:Open("profile", self.datum.key) end end)
 end
 
@@ -1016,27 +1030,47 @@ end
 local function Card(parent)
     if T.dore then return T.TabCard(parent, OpenTab) end
     local c = CreateFrame("Button", nil, parent)
-    c.bg = W.Rect(c, C.panel)
-    c.bg:SetAllPoints()
-    c.edge = W.Border(c, C.line)
-    c.hl = W.Rect(c, C.hover, "ARTWORK")
-    c.hl:SetAllPoints()
+    local poli = W.Poli()
+    c.bg, c.edge = W.Panel(c, C.panel, poli and C.cardEdge or C.line, 8)
+    if poli then
+        c.hl = W.Sh.Box(c, { r = 8, layer = "ARTWORK", fill = C.hover }).fill
+    else
+        c.hl = W.Rect(c, C.hover, "ARTWORK")
+        c.hl:SetAllPoints()
+    end
     c.hl:Hide()
     c.title = W.Text(c, F.head, C.text)
     c.title:SetPoint("TOPLEFT", 14, -12)
     c.title:SetPoint("TOPRIGHT", -14, -12)
     c.counts = W.Text(c, F.small, C.muted)
     c.counts:SetPoint("TOPLEFT", c.title, "BOTTOMLEFT", 0, -6)
-    c.barBg = W.Rect(c, { 1, 1, 1, 0.06 }, "ARTWORK")
-    c.barBg:SetPoint("TOPLEFT", c.counts, "BOTTOMLEFT", 0, -9)
-    c.barBg:SetPoint("RIGHT", c, "RIGHT", -14, 0)
-    c.barBg:SetHeight(5)
-    c.barIn = W.Rect(c, C.green, "ARTWORK", 1)
-    c.barIn:SetPoint("TOPLEFT", c.barBg, "TOPLEFT")
-    c.barIn:SetHeight(5)
-    c.barOut = W.Rect(c, C.red, "ARTWORK", 1)
-    c.barOut:SetPoint("TOPRIGHT", c.barBg, "TOPRIGHT")
-    c.barOut:SetHeight(5)
+    if poli then
+        -- (la barre en pilule : le vert à gauche arrondi à gauche, le rouge à droite arrondi à droite)
+        c.barBg = CreateFrame("Frame", nil, c)
+        c.barBg:SetPoint("TOPLEFT", c.counts, "BOTTOMLEFT", 0, -9)
+        c.barBg:SetPoint("RIGHT", c, "RIGHT", -14, 0)
+        c.barBg:SetHeight(6)
+        W.Sh.Box(c.barBg, { r = 99, layer = "ARTWORK", fill = { 1, 1, 1, 0.06 } })
+        c.barIn = CreateFrame("Frame", nil, c.barBg)
+        c.barIn:SetPoint("TOPLEFT", c.barBg, "TOPLEFT")
+        c.barIn:SetHeight(6)
+        c.barInBox = W.Sh.Box(c.barIn, { r = 99, corners = "left", layer = "ARTWORK", sub = 1, fill = C.green })
+        c.barOut = CreateFrame("Frame", nil, c.barBg)
+        c.barOut:SetPoint("TOPRIGHT", c.barBg, "TOPRIGHT")
+        c.barOut:SetHeight(6)
+        c.barOutBox = W.Sh.Box(c.barOut, { r = 99, corners = "right", layer = "ARTWORK", sub = 1, fill = C.red })
+    else
+        c.barBg = W.Rect(c, { 1, 1, 1, 0.06 }, "ARTWORK")
+        c.barBg:SetPoint("TOPLEFT", c.counts, "BOTTOMLEFT", 0, -9)
+        c.barBg:SetPoint("RIGHT", c, "RIGHT", -14, 0)
+        c.barBg:SetHeight(5)
+        c.barIn = W.Rect(c, C.green, "ARTWORK", 1)
+        c.barIn:SetPoint("TOPLEFT", c.barBg, "TOPLEFT")
+        c.barIn:SetHeight(5)
+        c.barOut = W.Rect(c, C.red, "ARTWORK", 1)
+        c.barOut:SetPoint("TOPRIGHT", c.barBg, "TOPRIGHT")
+        c.barOut:SetHeight(5)
+    end
     c.values = W.Text(c, F.small, C.text)
     c.values:SetPoint("TOPLEFT", c.barBg, "BOTTOMLEFT", 0, -8)
     c.values:SetPoint("RIGHT", c, "RIGHT", -14, 0)
@@ -1110,6 +1144,11 @@ local function FillCard(c, title, s, readAt, money, repairN)
     local bw = c.barW or 200
     if total > 0 then
         local wi = math.floor(bw * inV / total + 0.5)
+        if c.barInBox then
+            -- (seul, le vert ou le rouge remplit toute la piste : arrondi aux deux bouts)
+            c.barInBox:SetCorners(bw - wi > 0 and "left" or "all")
+            c.barOutBox:SetCorners(wi > 0 and "right" or "all")
+        end
         if wi > 0 then c.barIn:SetWidth(wi); c.barIn:Show() else c.barIn:Hide() end
         if bw - wi > 0 then c.barOut:SetWidth(bw - wi); c.barOut:Show() else c.barOut:Hide() end
     else
@@ -1168,9 +1207,8 @@ local function StatCard(parent)
     if T.dore then return T.StatCard(parent) end
     local c = CreateFrame("Frame", nil, parent)
     c:SetHeight(58)
-    c.bg = W.Rect(c, C.panel)
-    c.bg:SetAllPoints()
-    c.edge = W.Border(c, C.cardEdge)
+    c.bg, c.edge = W.Panel(c, C.panel, C.cardEdge, 8)
+    if c.bg.Shade then c.bg:Shade({ 0.102, 0.114, 0.137, 1 }, { 0.086, 0.098, 0.118, 1 }) end
     c.label = W.Text(c, F.tiny, C.faint)
     c.label:SetPoint("TOPLEFT", 12, -10)
     c.value = W.Text(c, F.num, C.text)
@@ -1178,6 +1216,44 @@ local function StatCard(parent)
     c.value:SetPoint("RIGHT", c, "RIGHT", -10, 0)
     c.sub = W.Text(c, F.tiny, C.muted, "RIGHT")
     c.sub:SetPoint("TOPRIGHT", -10, -10)
+    if W.Poli() then
+        local function H(fs, d) local h = fs:GetStringHeight(); return (h and h > 0) and h or d end
+        -- (les largeurs arrondies au-dessus, plus 2 de marge : la place réservée contient toujours le texte,
+        -- même quand l'échelle de l'interface arrondit les cadres au pixel)
+        local function Wide(fs)
+            return math.ceil((fs.GetUnboundedStringWidth and fs:GetUnboundedStringWidth()) or fs:GetStringWidth() or 0) + 2
+        end
+        function c:Fit()
+            local w = self:GetWidth() or 0
+            local room = w - 22 - Wide(self.label) - 8
+            self.sub:SetText(self.long or "")
+            if self.short and w > 0 and Wide(self.sub) > room then self.sub:SetText(self.short) end
+            local sw = (self.sub:GetText() or "") ~= "" and Wide(self.sub) or 0
+            self.sub:ClearAllPoints()
+            -- (sur la ligne de la valeur : la forme longue si elle y tient, sinon la courte, sinon rien)
+            if sw > room and w > 0 then
+                local line = w - 22 - Wide(self.value) - 8
+                self.sub:SetText(self.long or "")
+                if Wide(self.sub) > line then self.sub:SetText(self.short or "") end
+                sw = (self.sub:GetText() or "") ~= "" and Wide(self.sub) or 0
+                if sw > line then self.sub:SetText(""); sw = 0 end
+            end
+            if sw == 0 or w <= 0 or sw <= room then
+                self.sub:SetPoint("TOPRIGHT", -10, -10)
+                self.value:SetPoint("RIGHT", self, "RIGHT", -10, 0)
+            else
+                -- (accroché à la valeur elle-même : sa ligne de base sur celle de la valeur, les deux textes
+                -- centrés en hauteur dans leur cadre, moins la différence de leurs jambages)
+                local _, big = self.value:GetFont()
+                local _, small = self.sub:GetFont()
+                local lift = math.floor(((big or 20) - (small or 10)) * 0.2 + 0.5)
+                self.value:SetPoint("RIGHT", self, "RIGHT", -10 - sw - 8, 0)
+                self.sub:SetPoint("RIGHT", self.value, "RIGHT", sw + 8,
+                    math.floor(-(H(self.value, 20) - H(self.sub, 10)) / 2 + lift + 0.5))
+            end
+        end
+        c:HookScript("OnSizeChanged", function(self) self:Fit() end)
+    end
     return c
 end
 
@@ -1216,10 +1292,20 @@ function P:Build(parent)
     if T.dore then
         T.ReasonBox(self.why)
     else
-        self.why.mark = W.Rect(self.why, C.orange, "ARTWORK")
-        self.why.mark:SetPoint("TOPLEFT")
-        self.why.mark:SetPoint("BOTTOMLEFT")
-        self.why.mark:SetWidth(2)
+        if W.Poli() then
+            self.why.mark = CreateFrame("Frame", nil, self.why)
+            self.why.mark:SetPoint("TOPLEFT", 0, -1)
+            self.why.mark:SetPoint("BOTTOMLEFT", 0, 1)
+            self.why.mark:SetWidth(2)
+            local fill = W.Sh.Box(self.why.mark, { r = 1, layer = "ARTWORK", fill = C.orange }).fill
+            -- (P:Refresh la peint comme une texture : orange ou grise)
+            function self.why.mark:SetColorTexture(r, g, b, a) fill:SetColorTexture(r, g, b, a) end
+        else
+            self.why.mark = W.Rect(self.why, C.orange, "ARTWORK")
+            self.why.mark:SetPoint("TOPLEFT")
+            self.why.mark:SetPoint("BOTTOMLEFT")
+            self.why.mark:SetWidth(2)
+        end
         self.why.lines = {}
         for i = 1, 6 do
             local fs = W.Text(self.why, F.small, C.text)
@@ -1272,6 +1358,7 @@ function P:Build(parent)
         self.header:SetPoint("RIGHT", root, "RIGHT", -PAD, 0)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", -PAD, 8)
+        W.Backdrop(root, self.header, self.list)
     end
 end
 
@@ -1292,11 +1379,12 @@ function P:AfterFill(out)
 end
 
 -- label : une clé ; value et sub : déjà dans la langue choisie
-local function SetStat(c, label, value, sub)
+local function SetStat(c, label, value, sub, short)
     label = Tr(label)
     c.label:SetText(T.dore and label or W.Upper(label))
     c.value:SetText(value)
     c.sub:SetText(sub or "")
+    if c.Fit then c.long, c.short = sub or "", short; c:Fit() end
 end
 
 function P:Refresh(guild, r)
@@ -1324,7 +1412,8 @@ function P:Refresh(guild, r)
         -- le même solde que dans l'onglet Or : dépôts, moins retraits, réparations et achats d'onglet
         SetStat(self.stats[4], "Or", V.gold.Signed(m.goldNet),
             m.repair > 0 and Tf("dont réparations %s", W.Money(m.repair, true)) or Tr("dépôts moins retraits"))
-        SetStat(self.stats[5], "Dernière action", W.Ago(m.last, UI.now), m.shownScore > 0 and Tf("risque %s / 100", m.shownScore) or "")
+        SetStat(self.stats[5], "Dernière action", W.Ago(m.last, UI.now), m.shownScore > 0 and Tf("risque %s / 100", m.shownScore) or "",
+            m.shownScore > 0 and (m.shownScore .. " / 100") or nil)
     else
         SetStat(self.stats[1], "Valeur déposée", W.Money(0, true), "")
         SetStat(self.stats[2], "Valeur retirée", W.Money(0, true), "")
@@ -1465,9 +1554,8 @@ function G.Card(parent)
     else
         c = CreateFrame("Frame", nil, parent)
         c:SetHeight(G.CARD_H)
-        c.bg = W.Rect(c, C.panel)
-        c.bg:SetAllPoints()
-        c.edge = W.Border(c, C.cardEdge)
+        c.bg, c.edge = W.Panel(c, C.panel, C.cardEdge, 8)
+        if c.bg.Shade then c.bg:Shade({ 0.102, 0.114, 0.137, 1 }, { 0.086, 0.098, 0.118, 1 }) end
         -- trois lignes l'une sous l'autre, chacune sur toute la largeur : rien ne se touche à cinq cartes
         c.label = W.Text(c, F.tiny, C.faint)
         c.label:SetPoint("TOPLEFT", 12, -10)
@@ -1606,6 +1694,7 @@ function G:Build(parent)
         self.header:SetPoint("TOPRIGHT", -PAD, line - 17)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", -PAD, 8)
+        W.Backdrop(root, self.header, self.list)
     end
     self.empty = W.Text(host, F.body, T.EMPTY, "CENTER")
     self.empty:SetPoint("CENTER", self.list, "CENTER", 0, 0)
@@ -1748,9 +1837,7 @@ function UI:Export()
         local box = CreateFrame("Frame", nil, f)
         box:SetPoint("TOPLEFT", x, d and -69 or -56)
         box:SetPoint("BOTTOMRIGHT", -x, d and 12 or 10)
-        box.bg = W.Rect(box, d and T.CSV_BG or C.input)
-        box.bg:SetAllPoints()
-        W.Border(box, d and C.edge or C.line)
+        box.bg = W.Panel(box, d and T.CSV_BG or C.input, d and C.edge or C.line, 8)
         local scroll = CreateFrame("ScrollFrame", nil, box)
         scroll:SetPoint("TOPLEFT", 8, -8)
         scroll:SetPoint("BOTTOMRIGHT", -8, 8)
@@ -1961,10 +2048,23 @@ local function Build()
         f.update = ch.update
         navTabs, periodChips = ch.tabs, ch.periods
     else
-        f.bg = W.Rect(f, C.bg)
-        f.bg:SetAllPoints()
-        W.Border(f, { 1, 1, 1, 0.10 })
-        T.Ring(f, { 0, 0, 0, 0.55 }, 1)       -- (2.18.1) un liseré sombre autour : la fenêtre se détache du jeu
+        local poli = W.Poli()
+        if poli then
+            -- (thème Simple poli : la fenêtre aux coins arrondis, son ombre douce, un trait sombre juste
+            -- autour ; son liseré clair sur un cadre par-dessus tout ce qu'elle contient)
+            f.shadow = W.Sh.Shadow(f, 8)
+            W.Sh.Box(f, { r = 8, rPx = 1, insetPx = -1, edge = { 0, 0, 0, 0.55 }, edgeLayer = "BACKGROUND", edgeSub = -7 })
+            f.bg = W.Sh.Box(f, { r = 8, fill = C.bg }).fill
+            f.rim = CreateFrame("Frame", nil, f)
+            f.rim:SetAllPoints()
+            f.rim:SetFrameLevel((f:GetFrameLevel() or 1) + 40)
+            W.Sh.Box(f.rim, { r = 8, edge = { 1, 1, 1, 0.075 }, edgeLayer = "OVERLAY" })
+        else
+            f.bg = W.Rect(f, C.bg)
+            f.bg:SetAllPoints()
+            W.Border(f, { 1, 1, 1, 0.10 })
+            T.Ring(f, { 0, 0, 0, 0.55 }, 1)       -- (2.18.1) un liseré sombre autour : la fenêtre se détache du jeu
+        end
 
         -- en-tête : on déplace la fenêtre en le tirant
         local head = CreateFrame("Frame", nil, f)
@@ -1975,24 +2075,47 @@ local function Build()
         head:RegisterForDrag("LeftButton")
         head:SetScript("OnDragStart", function() f:StartMoving() end)
         head:SetScript("OnDragStop", function() f:StopMovingOrSizing(); SavePos() end)
-        head.bg = W.Rect(head, C.bar)
-        head.bg:SetAllPoints()
-        head.sheen = W.Rect(head, C.sheen, "BORDER")      -- (2.18.1) un reflet d'un pixel en haut de l'en-tête
-        head.sheen:SetPoint("TOPLEFT", 1, -1)
-        head.sheen:SetPoint("TOPRIGHT", -1, -1)
-        head.sheen:SetHeight(1)
-        local mark = W.Rect(head, C.accent, "ARTWORK")
-        mark:SetSize(3, 24)
+        local mark
+        if poli then
+            -- (l'en-tête et la barre des onglets : une seule bande, aux coins du haut arrondis comme la
+            -- fenêtre ; le trait doré en pilule)
+            head.bg = W.Sh.Box(head, { r = 8, corners = "top" }).fill
+            head.bg:Shade({ 0.082, 0.094, 0.114, 1 }, C.bar)
+            mark = CreateFrame("Frame", nil, head)
+            mark:SetSize(3, 24)
+            W.Sh.Box(mark, { r = 99, layer = "ARTWORK", fill = C.accent })
+        else
+            head.bg = W.Rect(head, C.bar)
+            head.bg:SetAllPoints()
+            head.sheen = W.Rect(head, C.sheen, "BORDER")      -- (2.18.1) un reflet d'un pixel en haut de l'en-tête
+            head.sheen:SetPoint("TOPLEFT", 1, -1)
+            head.sheen:SetPoint("TOPRIGHT", -1, -1)
+            head.sheen:SetHeight(1)
+            mark = W.Rect(head, C.accent, "ARTWORK")
+            mark:SetSize(3, 24)
+        end
         mark:SetPoint("LEFT", 16, 0)
         local title = W.Text(head, F.title, C.text)
         title:SetPoint("TOPLEFT", mark, "TOPRIGHT", 11, 1)
         W.Label(title, "Banque de guilde")
         f.sub = W.Text(head, F.small, C.muted)
         f.sub:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
-        local close = W.Button(head, "×", function() f:Hide() end, { w = 34, h = 34, bg = false, font = F.title, color = C.muted })
-        close:SetPoint("RIGHT", -8, 0)
-        local gear = ns.Set and ns.Set:Button(head, { w = 34, h = 34, bg = false, icon = 16, iconColor = C.muted })
-        if gear then gear:SetPoint("RIGHT", close, "LEFT", -2, 0) end
+        local close
+        if poli then
+            -- (la croix et l'engrenage : des icônes au pixel exact, un survol arrondi)
+            close = W.Button(head, "", function() f:Hide() end, { w = 28, h = 28, bg = false, r = 6 })
+            close.icon = W.Sh.Tex(close, "close", 10, C.muted, "OVERLAY")
+            close.icon:SetPoint("CENTER", 0, 0)
+            close:HookScript("OnEnter", function(self) self.icon:SetVertexColor(C.text[1], C.text[2], C.text[3], 1) end)
+            close:HookScript("OnLeave", function(self) self.icon:SetVertexColor(C.muted[1], C.muted[2], C.muted[3], 1) end)
+            close:SetPoint("RIGHT", -10, 0)
+        else
+            close = W.Button(head, "×", function() f:Hide() end, { w = 34, h = 34, bg = false, font = F.title, color = C.muted })
+            close:SetPoint("RIGHT", -8, 0)
+        end
+        local gear = ns.Set and ns.Set:Button(head, poli and { w = 28, h = 28, bg = false, icon = 16, iconColor = C.muted, r = 6 }
+            or { w = 34, h = 34, bg = false, icon = 16, iconColor = C.muted })
+        if gear then gear:SetPoint("RIGHT", close, "LEFT", poli and -4 or -2, 0) end
         f.search = W.Search(head, "Rechercher un joueur ou un objet", function(text) UI:SetSearch(text) end,
             function(text) UI:Find(text, true) end)
         f.search:SetWidth(300)
@@ -2006,9 +2129,15 @@ local function Build()
         nav:SetPoint("TOPLEFT", head, "BOTTOMLEFT")
         nav:SetPoint("TOPRIGHT", head, "BOTTOMRIGHT")
         nav:SetHeight(NAV_H)
-        local navLine = W.Line(nav)
-        navLine:SetPoint("BOTTOMLEFT")
-        navLine:SetPoint("BOTTOMRIGHT")
+        if poli then
+            -- (la barre des onglets dans la même bande que l'en-tête, sans filet dessous)
+            local band = W.Rect(nav, C.bar)
+            band:SetAllPoints()
+        else
+            local navLine = W.Line(nav)
+            navLine:SetPoint("BOTTOMLEFT")
+            navLine:SetPoint("BOTTOMRIGHT")
+        end
         local prev
         for _, v in ipairs(NAV_VIEWS) do
             local key = v[1]
@@ -2022,26 +2151,36 @@ local function Build()
         for i = #A.PERIODS, 1, -1 do
             local p = A.PERIODS[i]
             local c = W.Chip(nav, p.label, function() UI:SetPeriod(p.key) end, "period")
-            if prev then c:SetPoint("RIGHT", prev, "LEFT", -4, 0) else c:SetPoint("RIGHT", -PAD, 0) end
+            if prev then c:SetPoint("RIGHT", prev, "LEFT", -W.ChipGap(), 0) else c:SetPoint("RIGHT", poli and -(PAD + 2) or -PAD, 0) end
             periodChips[p.key] = c
             prev = c
         end
+        if poli then
+            -- (les périodes sur un seul fond arrondi, de gauche à droite)
+            local list = {}
+            for _, p in ipairs(A.PERIODS) do list[#list + 1] = periodChips[p.key] end
+            f.periodGroup = W.ChipGroup(nav, list)
+        end
         local plabel = W.Text(nav, F.tiny, C.faint, "RIGHT")
-        plabel:SetPoint("RIGHT", prev, "LEFT", -10, 0)
+        plabel:SetPoint("RIGHT", prev, "LEFT", poli and -12 or -10, 0)
         W.Label(plabel, "Période", W.Upper)
         f.periodBox = { plabel }
         for _, c in pairs(periodChips) do f.periodBox[#f.periodBox + 1] = c end
+        -- (le fond groupé des périodes, caché avec elles dans la Loterie, les Statistiques, les Recettes)
+        if f.periodGroup then f.periodBox[#f.periodBox + 1] = f.periodGroup.box end
 
         -- pied
         local foot = CreateFrame("Frame", nil, f)
         foot:SetPoint("BOTTOMLEFT")
         foot:SetPoint("BOTTOMRIGHT")
         foot:SetHeight(FOOT_H)
-        foot.bg = W.Rect(foot, C.bar)
-        foot.bg:SetAllPoints()
-        foot.line = W.Line(foot)                          -- (2.18.1) un filet au-dessus du pied
-        foot.line:SetPoint("TOPLEFT")
-        foot.line:SetPoint("TOPRIGHT")
+        if not poli then                                  -- (thème Simple poli : le pied sur le fond de la fenêtre)
+            foot.bg = W.Rect(foot, C.bar)
+            foot.bg:SetAllPoints()
+            foot.line = W.Line(foot)                          -- (2.18.1) un filet au-dessus du pied
+            foot.line:SetPoint("TOPLEFT")
+            foot.line:SetPoint("TOPRIGHT")
+        end
         f.status = W.Text(foot, F.small, C.muted)
         f.status:SetPoint("LEFT", 22, 0)
         local hit = CreateFrame("Frame", nil, foot)
@@ -2053,9 +2192,17 @@ local function Build()
         local grip = CreateFrame("Button", nil, f)
         grip:SetSize(16, 16)
         grip:SetPoint("BOTTOMRIGHT", -3, 3)
-        grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
-        grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
-        grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+        if poli then
+            -- (la poignée : six points ronds, plus clairs sous la souris)
+            grip.dots = W.Sh.Tex(grip, "grip", 11, { 1, 1, 1, 0.28 }, "OVERLAY")
+            grip.dots:SetPoint("BOTTOMRIGHT", -2, 2)
+            grip:SetScript("OnEnter", function(self) self.dots:SetVertexColor(1, 1, 1, 0.55) end)
+            grip:SetScript("OnLeave", function(self) self.dots:SetVertexColor(1, 1, 1, 0.28) end)
+        else
+            grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+            grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+            grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+        end
         grip:SetScript("OnMouseDown", function() f:StartSizing("BOTTOMRIGHT") end)
         grip:SetScript("OnMouseUp", function() f:StopMovingOrSizing(); SavePos(); UI:Layout() end)
         f.csv = W.Button(foot, "Exporter en CSV", function() UI:Export() end, { h = 20, font = F.small,

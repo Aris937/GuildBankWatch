@@ -536,11 +536,18 @@ function St.Card(parent, i)
     else
         c = CreateFrame("Frame", nil, parent)
         c:SetHeight(UI.V.gold.CARD_H)
-        c.bg = W.Rect(c, C.panel)
-        c.bg:SetAllPoints()
-        c.pick = W.Rect(c, { C.accent[1], C.accent[2], C.accent[3], 0.09 }, "BORDER")
-        c.pick:SetAllPoints()
-        c.edge = W.Border(c, { C.accent[1], C.accent[2], C.accent[3], 0.5 })
+        if W.Poli() then
+            -- (thème Simple poli : la carte arrondie en dégradé, le voile doré de la carte choisie aussi)
+            c.bg, c.edge = W.Panel(c, C.panel, C.cardEdge, 8)
+            c.pick = W.Sh.Box(c, { r = 8, sub = 1, fill = { C.accent[1], C.accent[2], C.accent[3], 0.09 } }).fill
+            c.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM)
+        else
+            c.bg = W.Rect(c, C.panel)
+            c.bg:SetAllPoints()
+            c.pick = W.Rect(c, { C.accent[1], C.accent[2], C.accent[3], 0.09 }, "BORDER")
+            c.pick:SetAllPoints()
+            c.edge = W.Border(c, { C.accent[1], C.accent[2], C.accent[3], 0.5 })
+        end
         c.label = W.Text(c, F.tiny, C.faint)
         c.label:SetPoint("TOPLEFT", 12, -10)
         c.label:SetPoint("TOPRIGHT", -10, -10)
@@ -567,7 +574,9 @@ function St.Card(parent, i)
     hit:SetAllPoints()
     hit:SetScript("OnClick", function() St:Pick(g.key) end)
     hit:SetScript("OnEnter", function()
-        if T.dore then c.edge:SetColor(T.FRAME_GOLD) else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
+        if T.dore then c.edge:SetColor(T.FRAME_GOLD)
+        elseif c.bg.Shade and W.Poli() then c.bg:Shade(W.CARD_HOT_TOP, W.CARD_HOT_BOTTOM)
+        else c.bg:SetColorTexture(C.panel[1] + 0.03, C.panel[2] + 0.03, C.panel[3] + 0.035, 1) end
         W.Tip(hit, function(tt)
             tt:SetText(Tr(g.title), 1, 1, 1)
             tt:AddLine(Tr(g.help), 0.80, 0.82, 0.86, true)
@@ -596,7 +605,7 @@ function St:PaintCard(c)
         c.edge:SetColor(on and T.FRAME_GOLD or T.CARD_EDGE)
         W.Color(c.label, on and T.GOLD or T.GOLD_DIM)
     else
-        W.Paint(c.bg, C.panel)
+        if c.bg.Shade and W.Poli() then c.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM) else W.Paint(c.bg, C.panel) end
         c.edge:SetColor(on and { C.accent[1], C.accent[2], C.accent[3], 0.5 } or C.cardEdge)
         W.Color(c.label, on and C.accent or C.faint)
     end
@@ -660,6 +669,11 @@ function St.PaintBox(b)
     if b.picked or b.hot then b.box:Show() else b.box:Hide() end
     W.Paint(b.box, { g[1], g[2], g[3], b.picked and (T.dore and 0.07 or 0.09) or 0.04 })
     local edge = T.dore and T.FRAME_GOLD or { g[1], g[2], g[3], 0.5 }
+    if b.ring then
+        b.ring:SetColor(edge)
+        b.ring:SetShown(b.picked)
+        return
+    end
     for i = 1, 4 do
         W.Paint(b.edges[i], edge)
         if b.picked then b.edges[i]:Show() else b.edges[i]:Hide() end
@@ -670,17 +684,25 @@ end
 -- sa part, le nombre de joueurs et, pour les classes, les rangs et les métiers, combien sont au plus haut niveau
 function St.Bar(host)
     local b = CreateFrame("Button", nil, host)
-    b.box = W.Rect(b, { 0, 0, 0, 0 }, "BACKGROUND")
-    b.box:SetPoint("TOPLEFT", b, "TOPLEFT", -6, -1)
-    b.box:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 6, 1)
-    b.edges = {}
-    for i, e in ipairs({ { "TOPLEFT", "TOPRIGHT", -1, -1 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 1, 1 },
-        { "TOPLEFT", "BOTTOMLEFT", -1, 1 }, { "TOPRIGHT", "BOTTOMRIGHT", -1, 1 } }) do
-        local t = W.Rect(b, { 0, 0, 0, 0 }, "BORDER")
-        t:SetPoint(e[1], b, e[1], (e[1]:find("LEFT") and -6 or 6), e[3])
-        t:SetPoint(e[2], b, e[2], (e[2]:find("LEFT") and -6 or 6), e[4])
-        if i <= 2 then t:SetHeight(1) else t:SetWidth(1) end
-        b.edges[i] = t
+    if W.Poli() then
+        -- (thème Simple poli : le cadre de la ligne survolée ou choisie, arrondi)
+        local shape = W.Sh.Box(b, { r = 6, inset = { -6, -6, 1, 1 } })
+        b.box, b.ring = shape.fill, shape.edge
+        b.box:SetColor({ 0, 0, 0, 0 })
+        b.ring:SetColor({ 0, 0, 0, 0 })
+    else
+        b.box = W.Rect(b, { 0, 0, 0, 0 }, "BACKGROUND")
+        b.box:SetPoint("TOPLEFT", b, "TOPLEFT", -6, -1)
+        b.box:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 6, 1)
+        b.edges = {}
+        for i, e in ipairs({ { "TOPLEFT", "TOPRIGHT", -1, -1 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 1, 1 },
+            { "TOPLEFT", "BOTTOMLEFT", -1, 1 }, { "TOPRIGHT", "BOTTOMRIGHT", -1, 1 } }) do
+            local t = W.Rect(b, { 0, 0, 0, 0 }, "BORDER")
+            t:SetPoint(e[1], b, e[1], (e[1]:find("LEFT") and -6 or 6), e[3])
+            t:SetPoint(e[2], b, e[2], (e[2]:find("LEFT") and -6 or 6), e[4])
+            if i <= 2 then t:SetHeight(1) else t:SetWidth(1) end
+            b.edges[i] = t
+        end
     end
     b.label = W.Text(b, F.body, C.text)
     b.top = W.Text(b, F.body, C.text, "RIGHT")
@@ -695,18 +717,32 @@ function St.Bar(host)
     b.track = CreateFrame("Frame", nil, b)
     b.track:SetHeight(7)
     b.track:SetPoint("RIGHT", b.pct, "LEFT", -8, 0)
-    b.trackBg = W.Rect(b.track, T.dore and T.hex("1d1c19") or { 1, 1, 1, 0.07 }, "ARTWORK", 0)
-    b.trackBg:SetAllPoints()
     b.fill = CreateFrame("Frame", nil, b.track)
     b.fill:SetPoint("TOPLEFT")
     b.fill:SetPoint("BOTTOMLEFT")
     b.fill:SetWidth(6)
-    b.fillBg = W.Rect(b.fill, C.accent, "ARTWORK", 1)
-    b.fillBg:SetAllPoints()
-    b.topBg = W.Rect(b.fill, C.accent, "ARTWORK", 2)
-    b.topBg:SetPoint("TOPLEFT")
-    b.topBg:SetPoint("BOTTOMLEFT")
-    b.topBg:SetWidth(3)
+    if W.Poli() then
+        -- (thème Simple poli : la piste, la barre et sa partie vive en pilules)
+        b.trackBg = W.Sh.Box(b.track, { r = 99, layer = "ARTWORK", fill = { 1, 1, 1, 0.07 } }).fill
+        b.fillBg = W.Sh.Box(b.fill, { r = 99, layer = "ARTWORK", sub = 1, fill = C.accent }).fill
+        local top = CreateFrame("Frame", nil, b.fill)
+        top:SetPoint("TOPLEFT")
+        top:SetPoint("BOTTOMLEFT")
+        top:SetWidth(3)
+        local fill = W.Sh.Box(top, { r = 99, layer = "ARTWORK", sub = 2, fill = C.accent }).fill
+        -- (le reste du code la peint comme une texture : W.Paint, SetColorTexture)
+        function top:SetColorTexture(r, g, bb, a) fill:SetColorTexture(r, g, bb, a) end
+        b.topBg = top
+    else
+        b.trackBg = W.Rect(b.track, T.dore and T.hex("1d1c19") or { 1, 1, 1, 0.07 }, "ARTWORK", 0)
+        b.trackBg:SetAllPoints()
+        b.fillBg = W.Rect(b.fill, C.accent, "ARTWORK", 1)
+        b.fillBg:SetAllPoints()
+        b.topBg = W.Rect(b.fill, C.accent, "ARTWORK", 2)
+        b.topBg:SetPoint("TOPLEFT")
+        b.topBg:SetPoint("BOTTOMLEFT")
+        b.topBg:SetWidth(3)
+    end
     b.cur, b.target, b.y, b.ty, b.wait, b.ratio = 0, 0, 0, 0, 0, 0
     b:EnableMouse(true)
     b:SetScript("OnEnter", function(self)
@@ -801,6 +837,7 @@ function St:Build(parent)
         self.header:SetPoint("TOPRIGHT", 0, 0)
         self.list:SetPoint("TOPLEFT", self.header, "BOTTOMLEFT", 0, -2)
         self.list:SetPoint("BOTTOMRIGHT", 0, 0)
+        W.Backdrop(self.host, self.header, self.list)
     end
     self.empty = W.Text(self.host, F.body, T.EMPTY, "CENTER")
     self.empty:SetPoint("CENTER", self.list, "CENTER", 0, 0)
@@ -815,9 +852,8 @@ function St:Build(parent)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 0)
     else
         panel = CreateFrame("Frame", nil, root)
-        panel.bg = W.Rect(panel, C.panel)
-        panel.bg:SetAllPoints()
-        panel.edge = W.Border(panel, C.cardEdge)
+        panel.bg, panel.edge = W.Panel(panel, C.panel, C.cardEdge, 8)
+        if W.Poli() then panel.bg:Shade(W.CARD_TOP, W.CARD_BOTTOM) end
         panel:SetPoint("TOPRIGHT", -PAD, top)
         panel:SetPoint("BOTTOMRIGHT", -PAD, 8)
     end
@@ -849,14 +885,19 @@ function St:Build(parent)
     track:SetPoint("TOPRIGHT", self.barsHost, "TOPRIGHT", 0, 0)
     track:SetPoint("BOTTOMRIGHT", self.barsHost, "BOTTOMRIGHT", 0, 0)
     track:SetWidth(8)
-    track.bg = W.Rect(track, C.track)
-    track.bg:SetPoint("TOPLEFT", 2, 0)
-    track.bg:SetPoint("BOTTOMRIGHT", -2, 0)
     local thumb = CreateFrame("Button", nil, track)
     thumb:SetWidth(8)
-    thumb.bg = W.Rect(thumb, C.thumb, "ARTWORK")
-    thumb.bg:SetPoint("TOPLEFT", 2, 0)
-    thumb.bg:SetPoint("BOTTOMRIGHT", -2, 0)
+    if W.Poli() then
+        track.bg = W.Sh.Box(track, { r = 99, inset = { 2, 2, 0, 0 }, fill = C.track }).fill
+        thumb.bg = W.Sh.Box(thumb, { r = 99, inset = { 2, 2, 0, 0 }, layer = "ARTWORK", fill = C.thumb }).fill
+    else
+        track.bg = W.Rect(track, C.track)
+        track.bg:SetPoint("TOPLEFT", 2, 0)
+        track.bg:SetPoint("BOTTOMRIGHT", -2, 0)
+        thumb.bg = W.Rect(thumb, C.thumb, "ARTWORK")
+        thumb.bg:SetPoint("TOPLEFT", 2, 0)
+        thumb.bg:SetPoint("BOTTOMRIGHT", -2, 0)
+    end
     track:Hide()
     self.barTrack, self.barThumb = track, thumb
     track:SetScript("OnClick", function()

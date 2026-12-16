@@ -48,6 +48,23 @@ local C = {
 }
 W.C = C
 
+-- le thème Simple poli (3.1) : boutons remplis d'un dégradé et bordés d'un liseré doux, le doré des
+-- choix allumés, les fonds groupés des filtres
+local P = {
+    btnTop = { 1, 1, 1, 0.075 }, btnBottom = { 1, 1, 1, 0.045 },
+    btnEdge = { 1, 1, 1, 0.085 }, btnEdgeHot = { 1, 1, 1, 0.20 },
+    goldFill = { 0.87, 0.71, 0.38, 0.17 }, goldEdge = { 0.87, 0.71, 0.38, 0.38 }, goldHot = { 0.87, 0.71, 0.38, 0.62 },
+    group = { 1, 1, 1, 0.04 }, groupEdge = { 1, 1, 1, 0.05 },
+    chipHot = { 1, 1, 1, 0.05 },
+}
+W.P = P
+W.CARD_TOP, W.CARD_BOTTOM = { 0.102, 0.114, 0.137, 1 }, { 0.086, 0.098, 0.118, 1 }
+W.CARD_HOT_TOP, W.CARD_HOT_BOTTOM = { 0.132, 0.144, 0.170, 1 }, { 0.112, 0.124, 0.148, 1 }
+
+-- faux tant que Shapes.lua n'est pas chargé (un jeu qui n'a pas redémarré depuis la mise à jour ne
+-- charge pas un fichier nouveau) ; Shapes.lua le remplace
+function W.Poli() return false end
+
 -- ---------------------------------------------------------------------------
 -- Polices
 -- ---------------------------------------------------------------------------
@@ -96,6 +113,11 @@ function W.Paint(tex, c)
 end
 
 function W.Border(f, c, layer)
+    -- (thème Simple poli : un liseré d'exactement un pixel, coins carrés ; les cadres arrondis passent
+    -- par W.Panel)
+    if W.Poli and W.Poli() then
+        return W.Sh.Box(f, { r = 0, edge = c, edgeLayer = layer or "BORDER" }).edge
+    end
     local b = {}
     local function edge(p1, p2, w, h)
         local t = W.Rect(f, c, layer or "BORDER")
@@ -120,9 +142,36 @@ function W.Border(f, c, layer)
 end
 
 function W.Line(parent, c, layer)
+    if W.Poli and W.Poli() then return W.Sh.Line(parent, c or C.line, layer or "BORDER") end
     local t = W.Rect(parent, c or C.line, layer or "BORDER")
     t:SetHeight(1)
     return t
+end
+
+-- Un fond et son liseré. Thème Simple poli : un rectangle aux coins arrondis (rayon r) ; sinon, comme
+-- avant, un aplat sur tout le cadre et W.Border. Rend le fond, le liseré (nil sans edge) et la forme.
+-- o : layer, sub, corners, inset, at (voir Shapes.lua).
+function W.Panel(host, fill, edge, r, o)
+    o = o or {}
+    if W.Poli and W.Poli() then
+        local b = W.Sh.Box(host, { r = r or 6, fill = fill, edge = edge, layer = o.layer, sub = o.sub,
+            corners = o.corners, inset = o.inset, at = o.at })
+        return b.fill, edge and b.edge or nil, b
+    end
+    local bg
+    if fill then
+        bg = W.Rect(host, fill, o.layer, o.sub)
+        bg:SetAllPoints()
+    end
+    return bg, edge and W.Border(host, edge) or nil
+end
+
+-- le fond d'un bouton du thème Simple poli : doré (allumé) ou le dégradé de repos
+function W.PaintButton(b, on)
+    if on then b.bg:SetColor(P.goldFill) else b.bg:Shade(P.btnTop, P.btnBottom) end
+    b.rest = on and P.goldEdge or P.btnEdge
+    b.hot = on and P.goldHot or P.btnEdgeHot
+    if b.edge then b.edge:SetColor(b.rest) end
 end
 
 function W.Text(parent, font, c, justify, layer)
@@ -239,6 +288,19 @@ function W.Button(parent, label, onClick, opts)
         ns.T.Shade(b.bg, W.RED_TOP, W.RED_BOTTOM)
         b.edge = W.Border(b, W.RED_EDGE)
         b.outer = ns.T.Ring(b, { 0, 0, 0, 1 }, 1)
+    elseif opts.bg ~= false and W.Poli() then
+        -- (thème Simple poli : arrondi, rempli d'un dégradé, un liseré doux ; doré pour opts.red)
+        local gold = opts.red
+        local box = W.Sh.Box(b, { r = opts.r or 6 })
+        b.box, b.bg, b.edge = box, box.fill, box.edge
+        if opts.bg then
+            b.bg:SetColor(opts.bg)
+            b.rest, b.hot = P.btnEdge, P.btnEdgeHot
+            b.edge:SetColor(b.rest)
+        else
+            W.PaintButton(b, gold)
+        end
+        if gold and not opts.color then opts.color = C.accent end
     elseif opts.bg ~= false then
         local gold = opts.red
         b.bg = W.Rect(b, opts.bg or (gold and { C.accent[1], C.accent[2], C.accent[3], 0.14 }) or C.btn)
@@ -248,14 +310,19 @@ function W.Button(parent, label, onClick, opts)
         b.edge = W.Border(b, b.rest)
         if gold and not opts.color then opts.color = C.accent end
     end
-    b.hl = W.Rect(b, C.hover, "ARTWORK")
-    b.hl:SetAllPoints()
+    if not style and W.Poli() then
+        -- (le survol arrondi comme le bouton ; un bouton sans fond, la croix ou une ligne d'un menu, aussi)
+        b.hl = W.Sh.Box(b, { r = opts.r or 6, layer = "ARTWORK", fill = C.hover }).fill
+    else
+        b.hl = W.Rect(b, C.hover, "ARTWORK")
+        b.hl:SetAllPoints()
+    end
     b.hl:Hide()
     b.label = W.Text(b, opts.font or (style == "red" and F.head) or F.body,
         opts.color or (style == "red" and W.GOLD) or (style == "dark" and W.DARK_TEXT) or C.text, "CENTER")
     b.label:SetPoint("CENTER", 0, 0)
     b.pad, b.fixed, b.tip, b.style = opts.pad or (style and 24) or 22, opts.w, opts.tip, style
-    if style and opts.chevron then ns.T.Chevron(b, opts.chevron) end
+    if (style or (opts.chevron and W.Poli())) and opts.chevron then ns.T.Chevron(b, opts.chevron) end
     b:SetScript("OnEnter", function(self)
         if self.style == "dark" then self.edge:SetColor(W.DARK_EDGE_HOT)
         elseif self.style == "red" then ns.T.Shade(self.bg, W.RED_HOT_TOP, W.RED_HOT_BOTTOM)
@@ -288,6 +355,9 @@ function W.Choice(parent, label, onClick, opts)
         if self.style == "dark" then
             self.edge:SetColor(on and ns.T.FRAME_GOLD or W.DARK_EDGE)
             W.Color(self.label, on and W.GOLD or W.DARK_TEXT)
+        elseif self.box then
+            W.PaintButton(self, on)
+            W.Color(self.label, on and C.accent or C.text)
         else
             W.Paint(self.bg, on and { C.accent[1], C.accent[2], C.accent[3], 0.14 } or C.btn)
             W.Color(self.label, on and C.accent or C.text)
@@ -303,9 +373,18 @@ end
 -- pastille de filtre : active = fond doré léger et texte doré
 -- ctx : le contexte de la traduction du texte (ns.Tr)
 function W.Chip(parent, label, onClick, ctx)
-    local b = W.Button(parent, label, onClick, { h = 22, font = F.small, color = C.muted, pad = 18, ctx = ctx })
+    local b = W.Button(parent, label, onClick, { h = 22, font = F.small, color = C.muted, pad = 18, ctx = ctx, r = 5 })
     function b:SetActive(on)
         self.active = on
+        if self.box then
+            -- (thème Simple poli : le filtre choisi doré, les autres sans fond ni liseré sur le fond du groupe)
+            if on then self.bg:SetColor(P.goldFill) else self.bg:SetColor({ 0, 0, 0, 0 }) end
+            self.rest = on and P.goldEdge or { 0, 0, 0, 0 }
+            self.hot = on and P.goldHot or { 0, 0, 0, 0 }
+            self.edge:SetColor(self.rest)
+            W.Color(self.label, on and C.accent or C.muted)
+            return
+        end
         if on then
             W.Paint(self.bg, { C.accent[1], C.accent[2], C.accent[3], 0.14 })
             W.Color(self.label, C.accent)
@@ -322,6 +401,52 @@ function W.Chip(parent, label, onClick, ctx)
     return b
 end
 
+-- Thème Simple poli : un fond arrondi, plus sombre, derrière ce qui va du haut de top au bas de bottom
+-- (une liste et ses titres de colonnes, une carte) ; o : r, fill, edge, out = { gauche, droite, haut, bas }
+-- (ce qu'il déborde, en unités). Ailleurs, rien. Rend la forme.
+function W.Backdrop(parent, top, bottom, o)
+    if not (W.Poli and W.Poli()) then return nil end
+    o = o or {}
+    local out = o.out or { 0, 0, 2, 4 }
+    local at = CreateFrame("Frame", nil, parent)
+    at:SetPoint("TOPLEFT", top, "TOPLEFT", -out[1], out[3])
+    at:SetPoint("BOTTOMRIGHT", bottom, "BOTTOMRIGHT", out[2], -out[4])
+    local box = W.Sh.Box(parent, { at = at, r = o.r or 8, fill = o.fill or { 0, 0, 0, 0.22 },
+        edge = o.edge or { 1, 1, 1, 0.045 }, layer = o.layer, sub = o.sub })
+    box.frame = at
+    return box
+end
+
+-- l'écart entre deux filtres côte à côte : collés sur leur fond groupé dans le thème Simple poli
+function W.ChipGap()
+    return (W.Poli and W.Poli()) and 2 or 4
+end
+
+-- Thème Simple poli : un fond arrondi sous des filtres posés côte à côte (chips, de gauche à droite),
+-- deux unités autour d'eux. Ailleurs, rien. Rend le cadre qui les entoure (g.box : sa forme ; g.Place()
+-- le replace quand des filtres sont montrés ou cachés).
+function W.ChipGroup(parent, chips)
+    if not (W.Poli and W.Poli()) or #chips == 0 then return nil end
+    local g = CreateFrame("Frame", nil, parent)
+    g:SetFrameLevel(math.max(0, (chips[1]:GetFrameLevel() or 1) - 1))
+    -- (chips donnés de gauche à droite : le fond va du premier montré au dernier montré)
+    local function Place()
+        local first, last
+        for _, c in ipairs(chips) do
+            if c:IsShown() then first = first or c; last = c end
+        end
+        first, last = first or chips[1], last or chips[#chips]
+        g:ClearAllPoints()
+        g:SetPoint("TOPLEFT", first, "TOPLEFT", -2, 2)
+        g:SetPoint("BOTTOMRIGHT", last, "BOTTOMRIGHT", 2, -2)
+    end
+    g.Place = Place
+    Place()
+    g.box = W.Sh.Box(parent, { at = g, r = 7, fill = P.group, edge = P.groupEdge })
+    for _, c in ipairs(chips) do c.group = g end
+    return g
+end
+
 -- onglet de navigation, souligné quand il est actif ; red : son texte en rouge (l'onglet des gualeux)
 function W.NavTab(parent, label, onClick, red)
     local b = CreateFrame("Button", nil, parent)
@@ -329,23 +454,44 @@ function W.NavTab(parent, label, onClick, red)
     b.ink = red and { off = { C.red[1], C.red[2], C.red[3], 0.85 }, on = C.red } or { off = C.muted, on = C.text }
     b.label = W.Text(b, F.head, b.ink.off, "CENTER")
     b.label:SetPoint("CENTER", 0, 0)
-    b.line = W.Rect(b, C.accent, "ARTWORK")
-    b.line:SetPoint("BOTTOMLEFT", 8, 0)
-    b.line:SetPoint("BOTTOMRIGHT", -8, 0)
-    b.line:SetHeight(2)
+    if W.Poli() then
+        -- (thème Simple poli : le soulignement en pilule, le voile aux coins du haut arrondis, la pastille ronde)
+        local line = CreateFrame("Frame", nil, b)
+        line:SetPoint("BOTTOMLEFT", 10, 0)
+        line:SetPoint("BOTTOMRIGHT", -10, 0)
+        line:SetHeight(2)
+        b.line = W.Sh.Box(line, { r = 1, layer = "ARTWORK", fill = C.accent }).fill
+        b.wash = W.Sh.Box(b, { r = 6, corners = "top", inset = { 8, 8, 6, 0 }, fill = C.wash }).fill
+    else
+        b.line = W.Rect(b, C.accent, "ARTWORK")
+        b.line:SetPoint("BOTTOMLEFT", 8, 0)
+        b.line:SetPoint("BOTTOMRIGHT", -8, 0)
+        b.line:SetHeight(2)
+        -- (2.18.1) un voile derrière l'onglet : doré quand il est ouvert, à peine clair au survol
+        b.wash = W.Rect(b, C.wash, "BACKGROUND")
+        b.wash:SetPoint("TOPLEFT", 8, -6)
+        b.wash:SetPoint("BOTTOMRIGHT", -8, 0)
+    end
     b.line:Hide()
-    -- (2.18.1) un voile derrière l'onglet : doré quand il est ouvert, à peine clair au survol
-    b.wash = W.Rect(b, C.wash, "BACKGROUND")
-    b.wash:SetPoint("TOPLEFT", 8, -6)
-    b.wash:SetPoint("BOTTOMRIGHT", -8, 0)
     b.wash:Hide()
     b.badge = CreateFrame("Frame", nil, b)
     b.badge:SetSize(18, 15)
-    b.badge.bg = W.Rect(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 })
-    b.badge.bg:SetAllPoints()
-    b.badge.edge = W.Border(b.badge, { C.red[1], C.red[2], C.red[3], 0.45 })
+    if W.Poli() then
+        b.badge:SetSize(17, 17)
+        b.badge.bg, b.badge.edge = W.Panel(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 }, { C.red[1], C.red[2], C.red[3], 0.34 }, 99)
+        -- (l'échelle de l'interface change : l'onglet refait sa largeur et recentre sa pastille ; le suivi
+        -- gardé par l'onglet)
+        b.gbwRefit = W.Sh.Track({ Refit = function() if b.key then b:SetLabel(b.key, b.count) end end })
+    else
+        b.badge.bg = W.Rect(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 })
+        b.badge.bg:SetAllPoints()
+        b.badge.edge = W.Border(b.badge, { C.red[1], C.red[2], C.red[3], 0.45 })
+    end
     b.badge.text = W.Text(b.badge, F.tiny, C.red, "CENTER")
     b.badge.text:SetPoint("CENTER", 0, 0)
+    -- (thème Simple poli : le chiffre de la pastille sans ombre, comme sur la maquette ; son ombre d'un
+    -- pixel en bas à droite le faisait paraître décentré)
+    if W.Poli() then b.badge.text:SetShadowOffset(0, 0); b.badge.text:SetShadowColor(0, 0, 0, 0) end
     b.badge:SetPoint("LEFT", b.label, "RIGHT", 6, 0)
     b.badge:Hide()
     b:SetScript("OnEnter", function(self)
@@ -369,7 +515,8 @@ function W.NavTab(parent, label, onClick, red)
         local w = (self.label:GetStringWidth() or 60) + 28
         if count and count > 0 then
             self.badge.text:SetText(count)
-            self.badge:SetWidth(math.max(18, (self.badge.text:GetStringWidth() or 8) + 10))
+            if W.Poli() then W.Center(self.badge, self.badge.text, 17, 5) else
+            self.badge:SetWidth(math.max(18, (self.badge.text:GetStringWidth() or 8) + 10)) end
             self.badge:Show()
             w = w + self.badge:GetWidth() + 6
             self.label:SetPoint("CENTER", -math.floor((self.badge:GetWidth() + 6) / 2), 0)
@@ -390,14 +537,18 @@ end
 function W.Search(parent, placeholder, onChange, onEnter)
     local box = CreateFrame("Frame", nil, parent)
     box:SetHeight(26)
-    box.bg = W.Rect(box, C.input)
-    box.bg:SetAllPoints()
-    box.edge = W.Border(box, C.edge)
-    local icon = box:CreateTexture(nil, "ARTWORK")
-    icon:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
-    icon:SetSize(14, 14)
-    icon:SetPoint("LEFT", 8, -1)
-    icon:SetVertexColor(0.62, 0.65, 0.71)
+    box.bg, box.edge = W.Panel(box, C.input, C.edge, 6)
+    local icon
+    if W.Poli() then
+        icon = W.Sh.Tex(box, "search", 13, C.muted)
+        icon:SetPoint("LEFT", 9, 0)
+    else
+        icon = box:CreateTexture(nil, "ARTWORK")
+        icon:SetTexture("Interface\\Common\\UI-Searchbox-Icon")
+        icon:SetSize(14, 14)
+        icon:SetPoint("LEFT", 8, -1)
+        icon:SetVertexColor(0.62, 0.65, 0.71)
+    end
 
     local eb = CreateFrame("EditBox", nil, box)
     eb:SetPoint("TOPLEFT", 27, 0)
@@ -412,10 +563,14 @@ function W.Search(parent, placeholder, onChange, onEnter)
     ph:SetPoint("LEFT", eb, "LEFT", 0, 0)
     W.Label(ph, placeholder or "")
 
-    local clear = W.Button(box, "×", function()
+    local clear = W.Button(box, W.Poli() and "" or "×", function()
         eb:SetText("")
         eb:ClearFocus()
-    end, { w = 20, h = 20, bg = false, color = C.muted })
+    end, { w = 20, h = 20, bg = false, color = C.muted, r = 5 })
+    if W.Poli() then
+        clear.icon = W.Sh.Tex(clear, "close", 9, C.muted, "OVERLAY")
+        clear.icon:SetPoint("CENTER", 0, 0)
+    end
     clear:SetPoint("RIGHT", -3, 0)
     clear:Hide()
 
@@ -466,14 +621,20 @@ function W.List(parent, rowH, make, fill)
     track:SetPoint("BOTTOMRIGHT", dore and -3 or 0, dore and 4 or 0)
     track:SetWidth(8)
     if dore then track:SetFrameLevel((L:GetFrameLevel() or 1) + 5) end
-    track.bg = W.Rect(track, C.track)
-    track.bg:SetPoint("TOPLEFT", dore and 1 or 2, 0)
-    track.bg:SetPoint("BOTTOMRIGHT", dore and -1 or -2, 0)
+    local poli = W.Poli()
     local thumb = CreateFrame("Button", nil, track)
     thumb:SetWidth(8)
-    thumb.bg = W.Rect(thumb, C.thumb, "ARTWORK")
-    thumb.bg:SetPoint("TOPLEFT", dore and 1 or 2, 0)
-    thumb.bg:SetPoint("BOTTOMRIGHT", dore and -1 or -2, 0)
+    if poli then
+        track.bg = W.Sh.Box(track, { r = 99, inset = { 2, 2, 0, 0 }, fill = C.track }).fill
+        thumb.bg = W.Sh.Box(thumb, { r = 99, inset = { 2, 2, 0, 0 }, layer = "ARTWORK", fill = C.thumb }).fill
+    else
+        track.bg = W.Rect(track, C.track)
+        track.bg:SetPoint("TOPLEFT", dore and 1 or 2, 0)
+        track.bg:SetPoint("BOTTOMRIGHT", dore and -1 or -2, 0)
+        thumb.bg = W.Rect(thumb, C.thumb, "ARTWORK")
+        thumb.bg:SetPoint("TOPLEFT", dore and 1 or 2, 0)
+        thumb.bg:SetPoint("BOTTOMRIGHT", dore and -1 or -2, 0)
+    end
     L.track, L.thumb = track, thumb
     -- (2.18.1) thème Simple : la barre s'éclaire sous la souris
     if not dore then
@@ -509,14 +670,31 @@ function W.List(parent, rowH, make, fill)
             row:SetHeight(self.rowH)
             row:SetPoint("TOPLEFT", 0, -(i - 1) * self.rowH)
             row:SetPoint("TOPRIGHT", dore and 0 or -10, -(i - 1) * self.rowH)
-            row.zebra = W.Rect(row, C.zebra)
-            row.zebra:SetAllPoints()
-            row.hl = W.Rect(row, C.hover, "BACKGROUND", 1)
-            row.hl:SetAllPoints()
+            if poli then
+                -- (thème Simple poli : la ligne arrondie, en retrait de quatre pixels à gauche ; le
+                -- trait doré du survol en pilule, au milieu de sa hauteur)
+                row.zebra = W.Sh.Box(row, { r = 4, inset = { 4, 0, 0, 0 }, fill = C.zebra }).fill
+                row.hl = W.Sh.Box(row, { r = 4, inset = { 4, 0, 0, 0 }, sub = 1, fill = C.hover }).fill
+                local hold = CreateFrame("Frame", nil, row)
+                hold:SetPoint("TOPLEFT", 4, -math.floor(self.rowH * 0.25 + 0.5))
+                hold:SetPoint("BOTTOMLEFT", 4, math.floor(self.rowH * 0.25 + 0.5))
+                hold:SetWidth(2)
+                local mark = W.Sh.Box(hold, { r = 1, sub = 2, fill = C.mark }).fill
+                mark:Hide()
+                row.mark = mark
+                local hl, show, hide = row.hl, row.hl.Show, row.hl.Hide
+                function hl:Show() show(self); mark:Show() end
+                function hl:Hide() hide(self); mark:Hide() end
+            else
+                row.zebra = W.Rect(row, C.zebra)
+                row.zebra:SetAllPoints()
+                row.hl = W.Rect(row, C.hover, "BACKGROUND", 1)
+                row.hl:SetAllPoints()
+            end
             row.hl:Hide()
             -- (2.18.1) thème Simple : un trait doré à gauche de la ligne survolée ; il suit le survol
             -- (row.hl montré ou caché par chaque vue), sans rien changer dans les vues
-            if not dore then
+            if not dore and not poli then
                 local hl, mark = row.hl, W.Rect(row, C.mark, "BACKGROUND", 2)
                 mark:SetPoint("TOPLEFT")
                 mark:SetPoint("BOTTOMLEFT")
@@ -605,19 +783,18 @@ function W.Menu(anchor, items, onPick)
         menu = CreateFrame("Frame", "GuildBankWatchMenu", UIParent)
         menu:SetFrameStrata("FULLSCREEN_DIALOG")
         menu:SetFrameLevel(catcher:GetFrameLevel() + 10)
-        menu.bg = W.Rect(menu, C.panel)
-        menu.bg:SetAllPoints()
-        menu.edge = W.Border(menu, C.menuEdge)
+        menu.bg, menu.edge = W.Panel(menu, C.panel, C.menuEdge, 7)
+        if W.Poli() then menu.shadow = W.Sh.Shadow(menu, 7) end
         menu.buttons = {}
         menu:Hide()
         menu:SetScript("OnHide", function() catcher:Hide() end)
         tinsert(UISpecialFrames, "GuildBankWatchMenu")
     end
-    local width, inset = W.dore and 170 or 160, W.dore and 4 or 1
+    local width, inset = W.dore and 170 or 160, (W.dore and 4) or (W.Poli() and 4) or 1
     for i, it in ipairs(items) do
         local b = menu.buttons[i]
         if not b then
-            b = W.Button(menu, "", nil, { h = 24, bg = false, font = F.small, w = 160 })
+            b = W.Button(menu, "", nil, { h = 24, bg = false, font = F.small, w = 160, r = 5 })
             b.label:ClearAllPoints()
             b.label:SetPoint("LEFT", 10, 0)
             b:SetScript("OnClick", function(self) W.CloseMenu(); if menu.onPick then menu.onPick(self.value) end end)
@@ -643,6 +820,27 @@ end
 
 function W.CloseMenu()
     if menu then menu:Hide() end
+end
+
+-- Thème Simple poli : une pastille à la largeur de son texte (un nombre), centrée au pixel sur le dessin
+-- des chiffres. Mesuré en jeu le 2026-12-16 : la largeur que le jeu donne au texte compte, après le
+-- dessin, l'espace qui suit le dernier chiffre (deux dixièmes de la taille de la police) et le
+-- décalage de l'ombre (« 3 » en taille 10 : 7 pixels comptés avec l'ombre, 6 sans, 4 dessinés, le dessin
+-- au début) ; posé au milieu de sa hauteur, il est centré en hauteur. La largeur de la pastille a la
+-- parité du dessin, pour qu'il ait autant de place à gauche qu'à droite. lo : la plus petite largeur,
+-- pad : la marge de chaque côté (unités).
+function W.Center(box, text, lo, pad)
+    local u = W.Sh.Unit(box)
+    local tw = math.floor((text:GetStringWidth() or 0) / u + 0.5)
+    local _, size = text:GetFont()
+    local sx = text.GetShadowOffset and text:GetShadowOffset() or 0
+    local ink = math.max(1, tw - math.floor(0.2 * (size or 10) / u + 0.5) - math.floor(math.abs(sx or 0) / u + 0.5))
+    local w = math.max(math.floor(lo / u + 0.5), ink + 2 * math.floor(pad / u + 0.5))
+    if (w - ink) % 2 == 1 then w = w + 1 end
+    box:SetWidth(w * u)
+    text:ClearAllPoints()
+    text:SetPoint("LEFT", box, "LEFT", (w - ink) / 2 * u, 0)
+    return w * u
 end
 
 -- ---------------------------------------------------------------------------

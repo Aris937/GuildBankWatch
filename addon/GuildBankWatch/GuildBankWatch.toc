@@ -3,7 +3,7 @@
 ## Notes: Archives the guild bank log.
 ## Notes-frFR: Archive le journal de la banque de guilde.
 ## Author: Aris
-## Version: 3.0.0
+## Version: 3.1.0
 ## SavedVariables: GuildBankWatchDB
 
 ThemeChoice.lua
@@ -12,6 +12,8 @@ History.lua
 Analysis.lua
 Widgets.lua
 Themes.lua
+ShapeAtlas.lua
+Shapes.lua
 UI.lua
 Lottery.lua
 RecipeShare.lua
