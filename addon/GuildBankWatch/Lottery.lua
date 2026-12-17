@@ -1062,7 +1062,7 @@ function L.Book(d)
             local a, r, x = math.floor(dr.each * #dr.winners + 0.5), dr.srev or 0, (dr.state == "x") or nil
             local cap = (not whole) and math.floor(dr.each * Want(dr) + 0.5) or nil
             local e = book[dr.id]
-            if not e then book[dr.id] = { a = a, r = r, x = x, c = cap }
+            if not e then e = { a = a, r = r, x = x, c = cap }; book[dr.id] = e
             else
                 if whole then e.a, e.c = a, nil
                 else
@@ -1070,6 +1070,25 @@ function L.Book(d)
                     if not e.c or cap > e.c then e.c = cap end
                 end
                 if r > e.r or (r == e.r and x and not e.x) then e.r, e.x = r, x end
+            end
+            -- (3.2.0) ses gagnants et les lots qu'ils se partagent (h : d'un tirage complet). Complet ici, ce
+            -- tirage fait foi, toujours ; incomplet (un tirage d'avant à qui il en manque ici), il cède à des
+            -- gagnants reçus d'un tirage complet ailleurs ou plus complets. Rien n'est refait s'ils sont déjà là.
+            -- (les noms gardés rangés : deux officiers qui ont les mêmes gagnants ont la même liste)
+            local w = e.w
+            local same = w and w.a == a and #w.k == #dr.winners and (w.h == true) == whole
+            if same then
+                for _, x in ipairs(dr.winners) do
+                    local hit = false
+                    for _, k in ipairs(w.k) do if k == x.key then hit = true break end end
+                    if not hit then same = false break end
+                end
+            end
+            if not same and (whole or not w or (not w.h and (a > w.a or (a == w.a and #dr.winners >= #w.k)))) then
+                local keys = {}
+                for _, x in ipairs(dr.winners) do keys[#keys + 1] = x.key end
+                table.sort(keys)
+                e.w = { a = a, k = keys, h = whole or nil }
             end
         end
     end
@@ -1170,6 +1189,139 @@ function L.BookEntries(d, months)
     return out
 end
 L.BookIn, L.BookSize, L.Months, L.Sig = BookIn, BookSize, Months, Sig
+
+-- (3.2.0) Les gagnants de chaque ligne, pour le classement : e.w = { a = les lots qu'ils se partagent (en pc),
+-- k = leurs noms, h = vrai s'ils viennent d'un tirage complet }. Un tirage gardé ici les donne (L.Book). Les
+-- autres s'échangent entre officiers comme les lignes : le résumé des gagnants d'une période
+-- (« V~période~lignes~empreinte », dit avec celui des lignes), sa demande (« U~période »), les gagnants d'une
+-- ligne (« H~id~lots~nom,nom », suivi de « ~1 » s'ils viennent d'un tirage complet). Une version d'avant
+-- ignore ces messages. Une ligne sans gagnants connus compte au total, pas au classement.
+local function WMonths(d)
+    L.Book(d)
+    local out = {}
+    for id, e in pairs(d.book) do
+        if e.w and #e.w.k > 0 then
+            local k = MonthOf(id)
+            local m = out[k]
+            if not m then m = { 0, 0 }; out[k] = m end
+            local names = {}
+            for i, key in ipairs(e.w.k) do names[i] = Base(key) end
+            m[1] = m[1] + 1
+            m[2] = (m[2] + Hash(id .. ":" .. string.format("%.0f", e.w.a) .. ":" .. table.concat(names, ",") .. (e.w.h and ":1" or ""))) % 4294967296
+        end
+    end
+    return out
+end
+
+-- tous les gagnants du registre en un mot (pour ne redire notre résumé que s'il a changé)
+function L.WDigestKey(d)
+    local n, h = 0, 0
+    for k, m in pairs(WMonths(d)) do n = n + m[1]; h = (h + m[2] * 31 + k) % 4294967296 end
+    return string.format("%.0f~%.0f", n, h)
+end
+
+-- nos résumés de gagnants, en entrées « V »
+function L.WinnerSums(d)
+    local out = {}
+    for k, m in pairs(WMonths(d)) do out[#out + 1] = string.format("V~%.0f~", k) .. Sig(m) end
+    table.sort(out)
+    return out
+end
+
+-- les gagnants des lignes de ces périodes (toutes, sans months), en entrées « H »
+function L.WinnerLines(d, months)
+    L.Book(d)
+    local ids = {}
+    for id, e in pairs(d.book) do
+        if e.w and #e.w.k > 0 and (not months or months[MonthOf(id)]) then ids[#ids + 1] = id end
+    end
+    table.sort(ids)
+    local out = {}
+    for _, id in ipairs(ids) do
+        local e = d.book[id]
+        local names = {}
+        for i, key in ipairs(e.w.k) do names[i] = Base(key) end
+        out[#out + 1] = table.concat({ "H", id, string.format("%.0f", e.w.a), table.concat(names, ","), e.w.h and "1" or nil }, "~")
+    end
+    return out
+end
+
+-- Les gagnants d'une ligne reçus d'un officier (held : le tirage, si on l'a ; h : vrai s'ils viennent d'un
+-- tirage complet chez lui) ; vrai s'ils entrent. Jamais plus de lots que la ligne. Un tirage complet gardé ici
+-- fait foi ; incomplet, il ne prend que des gagnants qui comprennent les siens. Des gagnants d'un tirage complet
+-- passent devant les autres et ne cèdent qu'à d'autres plus complets ; entre gagnants de même sorte, les plus
+-- complets restent, et à égalité la liste qui vient la première par ordre alphabétique : tous les officiers
+-- finissent avec la même.
+local function WinnersIn(d, id, a, keys, held, h)
+    local e = d.book[id]
+    if not e or a > e.a then return false end
+    table.sort(keys)
+    if held then
+        if #held.winners >= Want(held) then return false end
+        local mine, n = {}, 0
+        for _, w in ipairs(held.winners) do mine[w.key] = true end
+        for _, key in ipairs(keys) do if mine[key] then n = n + 1 end end
+        if n < #held.winners then return false end
+    end
+    local w = e.w
+    if w and not (h and not w.h) then
+        if w.h and not h then return false end
+        if w.a > a then return false end
+        if w.a == a then
+            if #w.k > #keys then return false end
+            if #w.k == #keys and table.concat(keys, ",") >= table.concat(w.k, ",") then return false end
+        end
+    end
+    e.w = { a = a, k = keys, h = h or nil }
+    return true
+end
+L.WinnersIn, L.WMonths = WinnersIn, WMonths
+
+-- Le classement des gagnants depuis le début : pour chacun, ses lots (en pc), ses victoires, son plus gros
+-- lot, sa dernière victoire (l'heure est dans l'id du tirage). Les lignes annulées n'y sont pas ; les lots
+-- dont le gagnant n'est pas connu sont comptés à part (unknown). Ordre : les lots, puis les victoires, puis
+-- la victoire la plus récente, puis le nom.
+-- Gardé tant que le registre ne change pas (L.ver).
+local ranked = {}
+function L.Ranking(guild)
+    local d = L.Data(guild)
+    if ranked.d == d and ranked.ver == L.ver then return ranked.r end
+    L.Book(d)
+    local by, list = {}, {}
+    local lines, gone, unknown = 0, 0, 0
+    for id, e in pairs(d.book) do
+        if e.x then gone = gone + 1
+        else
+            lines = lines + 1
+            local known = 0
+            if e.w and #e.w.k > 0 then
+                known = math.min(e.w.a, e.a)
+                local share = known / #e.w.k
+                local t = tonumber(id:match("^(%d+)")) or 0
+                for _, key in ipairs(e.w.k) do
+                    local p = by[key]
+                    if not p then
+                        p = { key = key, total = 0, wins = 0, best = 0, last = 0 }
+                        by[key] = p
+                        list[#list + 1] = p
+                    end
+                    p.total, p.wins = p.total + share, p.wins + 1
+                    if share > p.best then p.best = share end
+                    if t > p.last then p.last = t end
+                end
+            end
+            unknown = unknown + (e.a - known)
+        end
+    end
+    table.sort(list, function(x, y)
+        if x.total ~= y.total then return x.total > y.total end
+        if x.wins ~= y.wins then return x.wins > y.wins end
+        if x.last ~= y.last then return x.last > y.last end
+        return x.key < y.key
+    end)
+    ranked.d, ranked.ver, ranked.r = d, L.ver, { list = list, lines = lines, cancelled = gone, unknown = unknown }
+    return ranked.r
+end
 
 -- (loterie d'avant) les chances de chacun d'être parmi les k gagnants (k au plus 3), tirés sans
 -- remise selon leurs tickets ; exact jusqu'à EXACT_MAX participants pour 3 gagnants, approché au-delà
@@ -1704,10 +1856,21 @@ end
 local stamp, given, sent, heard, logins = 0, {}, {}, {}, {}
 -- (3.1.0) le résumé de notre registre dit à chaque officier, et ses périodes déjà demandées
 local told, pulled = {}, {}
--- notre résumé, à un officier
+-- (3.2.0) le résumé de nos gagnants dit à chaque officier, ses périodes déjà demandées ; les gagnants
+-- reçus d'une ligne qu'on n'a pas encore (elle arrive d'ordinaire juste avant), gardés le temps de la session
+local toldW, pulledW, waitingW, waitingN = {}, {}, {}, 0
+-- notre résumé, à un officier (et celui de nos gagnants, qu'une version d'avant ignore)
 local function SayBook(d, name)
     told[name] = L.DigestKey(d)
-    Post(L.MonthEntries(d), name, true)
+    toldW[name] = L.WDigestKey(d)
+    local out = L.MonthEntries(d)
+    for _, e in ipairs(L.WinnerSums(d)) do out[#out + 1] = e end
+    Post(out, name, true)
+end
+-- le résumé de nos gagnants seul, à un officier
+local function SayWinners(d, name)
+    toldW[name] = L.WDigestKey(d)
+    Post(L.WinnerSums(d), name, true)
 end
 
 -- un changement de chez nous (un tirage, un lot remis, un fait après le tirage), aux officiers connectés
@@ -1827,6 +1990,7 @@ function GBW.TakeDraws(sender, text)
     local now, changed, replied, me, fresh, grown = GetServerTime(), false, false, GBW.Me(), {}, {}
     local repliedQ = false
     local theirs, asked = nil, nil                  -- (3.1.0) ses résumés de période ; les périodes qu'il demande
+    local theirsW, askedW = nil, nil                -- (3.2.0) ses résumés de gagnants ; les périodes qu'il demande
     local from = Base(sender)                     -- (qui envoie)
     for e in (text .. "^"):gmatch("([^%^]*)%^") do
         local f = Split(e, "~")
@@ -2000,6 +2164,46 @@ function GBW.TakeDraws(sender, text)
             -- (3.1.0) les lignes d'une période, demandées
             local k = tonumber(f[2])
             if k and k % 1 == 0 and k >= 0 and k < 1e6 then asked = asked or {}; asked[k] = true end
+        elseif tag == "V" and #f == 4 then
+            -- (3.2.0) le résumé des gagnants d'une période du registre d'un officier
+            local k, n, h = tonumber(f[2]), tonumber(f[3]), tonumber(f[4])
+            if k and n and h and k % 1 == 0 and n % 1 == 0 and h % 1 == 0 and k >= 0 and k < 1e6 and n >= 1
+                and n <= L.BOOK_MAX and h >= 0 and h < 4294967296 then
+                theirsW = theirsW or {}
+                theirsW[k] = L.Sig({ n, h })
+            end
+        elseif tag == "U" and #f == 2 then
+            -- (3.2.0) les gagnants d'une période, demandés
+            local k = tonumber(f[2])
+            if k and k % 1 == 0 and k >= 0 and k < 1e6 then askedW = askedW or {}; askedW[k] = true end
+        elseif tag == "H" and (#f == 4 or (#f == 5 and f[5] == "1")) and id then
+            -- (3.2.0) les gagnants d'une ligne du registre : les lots qu'ils se partagent, leurs noms (trois au
+            -- plus, chacun une fois), « 1 » s'ils viennent d'un tirage complet chez celui qui les envoie
+            local a, names, keys, seen, h = tonumber(f[3]), Split(f[4], ","), {}, {}, f[5] == "1"
+            local good = a and a % 1 == 0 and a >= 1 and a <= 1e11 and #names >= 1 and #names <= 3
+            for _, name in ipairs(good and names or {}) do
+                local key = KeyOf(name)
+                if not key or seen[key] then good = false break end
+                seen[key] = true
+                keys[#keys + 1] = key
+            end
+            if good then
+                local e = d.book[id]
+                if e and a <= e.a then
+                    if L.WinnersIn(d, id, a, keys, byId[id], h) then changed = true end
+                else
+                    -- (sa ligne pas encore là, ou ses lots pas encore montés : en attente dix minutes, quatre au
+                    -- plus par ligne, essayés dans l'ordre quand elle les porte ; on ne sait pas avant lesquels
+                    -- sont bons. Plus de place : la période de cette ligne sera redemandée au prochain résumé)
+                    local list = waitingW[id]
+                    if waitingN < 500 and (not list or #list < 4) then
+                        if not list then list = {}; waitingW[id] = list end
+                        list[#list + 1], waitingN = { a = a, k = keys, h = h, at = GetTime() }, waitingN + 1
+                    else
+                        pulledW[sender .. "|W|" .. MonthOf(id)] = nil
+                    end
+                end
+            end
         elseif tag == "T" and (#f == 5 or #f == 6) and id then
             -- (3.1.0) une ligne du registre : ses lots, la révision de son état, son état ; l'heure du tirage
             -- est dans son id
@@ -2037,6 +2241,54 @@ function GBW.TakeDraws(sender, text)
         table.sort(want)
         if #want > 0 and L.BookSize(d) < L.BOOK_MAX then Post(want, sender, true) end
         if differ and told[sender] ~= L.DigestKey(d) then SayBook(d, sender) end
+    end
+    -- (3.2.0) les gagnants : reçus avant leur ligne ou avant que ses lots montent, ils entrent dès qu'elle les
+    -- porte ; ceux des périodes demandées (une fois par minute au plus, à chacun) ; les périodes d'un résumé qui
+    -- ne sont pas les nôtres demandées (une fois pour ce résumé), et notre résumé redit (une fois tant qu'il ne
+    -- change pas)
+    if waitingN > 0 then
+        -- (les lignes des tirages reçus dans ce message, d'abord : leurs gagnants peuvent y être aussi)
+        if changed then L.Book(d) end
+        local clock = GetTime()
+        for wid, list in pairs(waitingW) do
+            local e = d.book[wid]
+            local move = false
+            for _, w in ipairs(list) do
+                if (e and w.a <= e.a) or clock - w.at > 600 then move = true break end
+            end
+            if move then
+                local keep = {}
+                for _, w in ipairs(list) do
+                    if e and w.a <= e.a then
+                        if L.WinnersIn(d, wid, w.a, w.k, byId[wid], w.h) then changed = true end
+                        waitingN = waitingN - 1
+                    elseif clock - w.at > 600 then waitingN = waitingN - 1
+                    else keep[#keep + 1] = w end
+                end
+                waitingW[wid] = (#keep > 0) and keep or nil
+            end
+        end
+    end
+    if askedW then
+        local months, any = {}, false
+        for k in pairs(askedW) do
+            local key = sender .. "|U|" .. k
+            if not (answered[key] and GetTime() - answered[key] < 60) then answered[key], months[k], any = GetTime(), true, true end
+        end
+        if any then Post(L.WinnerLines(d, months), sender, true) end
+    end
+    if theirsW then
+        local mine, want, differ = L.WMonths(d), {}, false
+        for k, sig in pairs(theirsW) do
+            if not mine[k] or L.Sig(mine[k]) ~= sig then
+                differ = true
+                local key = sender .. "|W|" .. k
+                if pulledW[key] ~= sig then pulledW[key] = sig; want[#want + 1] = string.format("U~%.0f", k) end
+            end
+        end
+        table.sort(want)
+        if #want > 0 then Post(want, sender, true) end
+        if differ and toldW[sender] ~= L.WDigestKey(d) then SayWinners(d, sender) end
     end
     -- un tirage reçu qui compte une partie des dons d'un des nôtres (tirés sans se connaître) : on le dit
     for _, y in ipairs(fresh) do
@@ -2342,6 +2594,18 @@ L.PAST = {
     { field = "lot", label = "Lot", w = 70, justify = "RIGHT" },
     { field = "done", label = "Lot remis", w = 86 },
 }
+-- (3.2.0) le classement des gagnants depuis le début
+L.RANK = {
+    { field = "place", label = "Rang", w = 26, justify = "CENTER" },     -- (Doré : 40, sa police est plus large)
+    { field = "name", label = "Joueur", flex = 1, min = 90 },
+    { field = "wins", label = "Victoires", w = 62, justify = "RIGHT" },
+    { field = "total", label = "Total gagné", w = 82, justify = "RIGHT" },
+    { field = "best", label = "Plus gros lot", w = 86, justify = "RIGHT" },
+}
+-- les métaux des médailles des trois premiers : l'anneau (Simple), le bord et la face (Doré)
+L.METAL = { { 0.87, 0.71, 0.38 }, { 0.78, 0.80, 0.84 }, { 0.82, 0.55, 0.36 } }
+L.METAL_DORE = { { { 1, 0.86, 0.36 }, { 0.72, 0.53, 0.10 } }, { { 0.88, 0.90, 0.94 }, { 0.52, 0.56, 0.62 } },
+    { { 0.93, 0.60, 0.34 }, { 0.58, 0.32, 0.15 } } }
 
 function L.Make(row)
     row.name = W.Text(row, F.body, C.text)
@@ -2363,6 +2627,46 @@ function L.Make(row)
         row.glow:SetAllPoints()
     end
     row.glow:Hide()
+    -- (3.2.0) le gagnant d'un tirage, une fois dévoilé : sa ligne en surbrillance dorée, pour le trouver d'un
+    -- coup d'oeil dans la liste (L.Fill la montre avec « (gagnant) », jamais pendant le défilement)
+    local gold = T.dore and T.GOLD or C.accent
+    if W.Poli() then
+        local box = W.Sh.Box(row, { r = 4, inset = { 4, 0, 0, 0 }, sub = 1,
+            fill = { gold[1], gold[2], gold[3], 0.10 }, edge = { gold[1], gold[2], gold[3], 0.30 } })
+        row.winParts = { box.fill, box.edge }
+    else
+        local fill = W.Rect(row, { gold[1], gold[2], gold[3], 0.11 }, "BACKGROUND", 1)
+        row.winParts = { fill }
+        -- (thème Doré : les lignes passent sous la barre de défilement, posée par-dessus elles ; la ligne du
+        -- gagnant s'arrête avant elle quand elle est là)
+        row.winFill = fill
+        local list = row:GetParent()
+        if list and list.track and not list.winHooked then
+            list.winHooked = true
+            local function refit() for _, r in ipairs(list.rows or {}) do if r.FitWinner then r:FitWinner() end end end
+            list.track:HookScript("OnShow", refit)
+            list.track:HookScript("OnHide", refit)
+        end
+    end
+    function row:FitWinner()
+        local fill = self.winFill
+        if not fill then return end
+        local list = self:GetParent()
+        local track = list and list.track
+        -- (deux points seulement, sans ambiguïté : en Doré la ligne va jusqu'au bord de la liste et la barre,
+        -- large de 8, est à 3 du bord ; la surbrillance s'arrête 2 pixels avant elle, relecture du 2026-12-17)
+        fill:ClearAllPoints()
+        fill:SetPoint("TOPLEFT", self, "TOPLEFT", 0, 0)
+        fill:SetPoint("BOTTOMRIGHT", self, "BOTTOMRIGHT", (track and track:IsShown()) and -13 or 0, 0)
+    end
+    function row:SetWinner(on)
+        if on then self:FitWinner() end
+        if self.winner == on then return end
+        self.winner = on
+        for _, part in ipairs(self.winParts) do if on then part:Show() else part:Hide() end end
+    end
+    row.winner = true
+    row:SetWinner(false)
     row:SetScript("OnEnter", function(self) self.hl:Show() end)
     row:SetScript("OnLeave", function(self) self.hl:Hide() end)
     if L.pos then L.PlaceRow(row) end
@@ -2379,6 +2683,7 @@ function L.PlaceRow(row)
 end
 
 function L.Fill(row, p)
+    if row.SetWinner then row:SetWinner(p.won == true and p.why == nil) end
     row.name:SetText(p.name)
     local out = p.why ~= nil
     W.Color(row.name, out and C.faint or (p.won and (T.dore and T.GOLD or C.accent)) or UI.ClassColor(p.class))
@@ -2479,6 +2784,131 @@ function L.PastMake(row)
     if L.ppos then UI.PlaceCells(row, L.PAST, L.ppos, T.LEFT) end
 end
 
+-- (3.2.0) « 1er », « 12e » (en anglais « 1st », « 12th »)
+function L.Nth(n)
+    if ns.Lang() == "en" then
+        local d, h = n % 10, n % 100
+        local s = (h >= 11 and h <= 13) and "th" or (d == 1 and "st") or (d == 2 and "nd") or (d == 3 and "rd") or "th"
+        return W.Group(n) .. s
+    end
+    return W.Group(n) .. ((n == 1) and "er" or "e")
+end
+
+-- la couleur de classe d'un gagnant ; gris s'il n'est plus dans la guilde
+function L.WinnerColor(p)
+    local m = UI.guild and UI.guild.members[p.key]
+    return (m and not m.left) and UI.ClassColor(m.c) or C.faint
+end
+
+-- L'infobulle d'un joueur du classement : ses victoires, son total, son plus gros lot, sa dernière victoire.
+-- Pour une stèle (beside), elle s'ouvre à droite du podium, à la hauteur de la stèle.
+function L.RankTip(owner, p, beside)
+    local m = UI.guild and UI.guild.members[p.key]
+    local c = L.WinnerColor(p)
+    W.Tip(owner, function(tt)
+        tt:SetText(GBW.Short(p.key), c[1], c[2], c[3])
+        if m and not m.left and type(m.rn) == "string" and m.rn ~= "" then tt:AddLine(m.rn, 0.6, 0.62, 0.68) end
+        tt:AddLine(" ")
+        tt:AddDoubleLine(Tr("Victoires"), W.Group(p.wins), 1, 1, 1, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Total gagné"), UI.V.gold.Coin(p.total), 1, 1, 1, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Plus gros lot"), UI.V.gold.Coin(p.best), 1, 1, 1, 1, 1, 1)
+        local old = W.Date("%Y", p.last) ~= W.Date("%Y", GetServerTime())
+        tt:AddDoubleLine(Tr("Dernière victoire"), W.Date(old and "%d/%m/%Y" or "%d/%m", p.last), 1, 1, 1, 1, 1, 1)
+    end, beside and "ANCHOR_NONE" or "ANCHOR_RIGHT")
+    -- (le décalage d'une ancre est dans les unités de l'infobulle, qu'un autre addon peut agrandir)
+    local pod = L.podium
+    if beside and pod and GameTooltip and GameTooltip.ClearAllPoints then
+        local function scale(f) return f.GetEffectiveScale and f:GetEffectiveScale() or 1 end
+        local top, ptop = owner:GetTop(), pod:GetTop()
+        local dy = (top and ptop) and (top * scale(owner) - ptop * scale(pod)) / scale(GameTooltip) or 0
+        GameTooltip:ClearAllPoints()
+        GameTooltip:SetPoint("TOPLEFT", pod, "TOPRIGHT", 8 * scale(pod) / scale(GameTooltip), math.floor(dy + 0.5))
+    end
+end
+
+-- La médaille d'une ligne et son chiffre, au pixel près. Le rond au milieu de la colonne du rang, sur des pixels
+-- entiers ; le chiffre centré sur son dessin et pas sur la largeur que le jeu lui donne, qui compte en plus
+-- l'espace qui suit le dernier chiffre (deux dixièmes de la taille de la police : mesuré en jeu pour la pastille
+-- des Gualeux, W.Center). Le chiffre est posé au milieu de la hauteur du rond, ce qui le centre en hauteur.
+-- La taille du rond suit la parité des chiffres mesurés en jeu le 2026-12-17 : en Simple (taille 10), des
+-- chiffres de 2 et 4 pixels, un rond de 16 (18 avec son bord) ; en Doré (taille 12), de 3, 5 et 4 pixels, une
+-- pièce de 15 (17 avec son bord noir).
+function L.Medal() return T.dore and 17 or 18 end
+function L.MedalDigit(row)
+    local md, fs = row.medal, row.medal.num
+    local u = (W.Sh and W.Sh.Unit and W.Sh.Unit(md)) or 1
+    local px = function(v) return math.floor(v / u + 0.5) end
+    local cell, box = px(row.place:GetWidth() or 26), px(L.Medal())
+    md:ClearAllPoints()
+    md:SetPoint("LEFT", row.place, "LEFT", math.floor((cell - box) / 2) * u, 0)
+    local _, size = fs:GetFont()
+    local ink = math.max(1, px(fs:GetStringWidth() or 0) - px(0.2 * (size or 10)))
+    -- (en Doré, taille 12, le « 1 » de la police étroite du jeu est dessiné un pixel à droite de sa place :
+    -- mesuré en jeu le 2026-12-17 ; un pixel de moins pour lui. En Simple, taille 10, il tombe juste)
+    local nudge = (T.dore and fs:GetText() == "1") and 1 or 0
+    fs:ClearAllPoints()
+    fs:SetPoint("LEFT", md, "LEFT", (math.floor((box - ink) / 2) - nudge) * u, 0)
+end
+
+-- une ligne du classement : la médaille des trois premiers (Simple : un anneau de métal autour d'un disque
+-- sombre ; Doré : une pièce pleine), le numéro des suivants ; la tienne éclairée
+function L.RankMake(row)
+    for _, c in ipairs(L.RANK) do row[c.field] = W.Text(row, F.small, C.text, c.justify) end
+    -- (des ronds posés sur des pixels entiers, de la parité des chiffres du thème : centrés au pixel près ;
+    -- L.MedalDigit place le chiffre)
+    local size = L.Medal()
+    local md = CreateFrame("Frame", nil, row)
+    md:SetSize(size, size)
+    if T.dore then md.out = T.Disc(md, size, { 0, 0, 0, 1 }, "ARTWORK", 1) end
+    md.rim = T.Disc(md, size - 2, { 1, 1, 1, 1 }, "ARTWORK", 2)
+    md.face = T.Disc(md, size - 4, { 1, 1, 1, 1 }, "ARTWORK", 3)
+    for _, k in ipairs({ "out", "rim", "face" }) do if md[k] then md[k]:SetPoint("CENTER", md, "CENTER", 0, 0) end end
+    md.num = W.Text(md, F.tiny, C.text, "LEFT", "OVERLAY")
+    if md.num.SetShadowOffset then md.num:SetShadowOffset(0, 0); md.num:SetShadowColor(0, 0, 0, 0) end
+    row.medal = md
+    row.mine = W.Rect(row, { C.accent[1], C.accent[2], C.accent[3], 0.07 }, "BACKGROUND", 3)
+    row.mine:SetAllPoints()
+    row.mine:Hide()
+    row:SetScript("OnEnter", function(self)
+        if self.hl then self.hl:Show() end
+        if self.datum then L.RankTip(self, self.datum) end
+    end)
+    row:SetScript("OnLeave", function(self) if self.hl then self.hl:Hide() end; W.Untip(self) end)
+    if L.rpos then UI.PlaceCells(row, L.RANK, L.rpos, T.LEFT) end
+end
+
+function L.RankFill(row, p)
+    row.name:SetText(GBW.Short(p.key))
+    W.Color(row.name, L.WinnerColor(p))
+    row.wins:SetText(W.Group(p.wins))
+    row.total:SetText(UI.V.gold.Coin(p.total))
+    row.best:SetText(UI.V.gold.Coin(p.best))
+    W.Color(row.best, C.muted)
+    local md = row.medal
+    if p.place <= 3 then
+        row.place:SetText("")
+        local metal = L.METAL[p.place]
+        if T.dore then
+            local rim, face = L.METAL_DORE[p.place][1], L.METAL_DORE[p.place][2]
+            md.rim:SetVertexColor(rim[1], rim[2], rim[3], 1)
+            md.face:SetVertexColor(face[1], face[2], face[3], 1)
+            W.Color(md.num, { 0.1, 0.07, 0.02, 1 })
+        else
+            md.rim:SetVertexColor(metal[1], metal[2], metal[3], 0.9)
+            md.face:SetVertexColor(0.075 + 0.2 * metal[1], 0.08 + 0.2 * metal[2], 0.09 + 0.2 * metal[3], 1)
+            W.Color(md.num, { metal[1], metal[2], metal[3], 1 })
+        end
+        md.num:SetText(p.place)
+        L.MedalDigit(row)
+        md:Show()
+    else
+        md:Hide()
+        row.place:SetText(W.Group(p.place))
+        W.Color(row.place, C.muted)
+    end
+    if p.key == GBW.Me() then row.mine:Show() else row.mine:Hide() end
+end
+
 -- un tableau : son en-tête et sa liste (thème Doré : dans un puits)
 local function Table(parent, cols, rowH, make, fill)
     local t = {}
@@ -2511,9 +2941,430 @@ local function Table(parent, cols, rowH, make, fill)
     return t
 end
 
+-- (3.2.0) le tableau du classement : comme les autres, et dessous une ligne pour ta place
+local function RankTable(parent)
+    local t = {}
+    if T.dore then
+        t.well = T.Well(parent)
+        t.host = t.well
+    else
+        t.host = CreateFrame("Frame", nil, parent)
+    end
+    t.header = UI.Header(t.host, L.RANK)
+    t.list = W.List(t.host, 26, L.RankMake, L.RankFill)
+    t.foot = CreateFrame("Frame", nil, t.host)
+    t.foot:SetHeight(T.dore and 26 or 30)       -- (Doré : dix lignes au-dessus d'elle dans la fenêtre la plus petite)
+    if T.dore then
+        T.InWell(t.well, t.header, t.list)
+        t.foot:SetPoint("BOTTOMLEFT", t.well, "BOTTOMLEFT", 1, 1)
+        t.foot:SetPoint("BOTTOMRIGHT", t.well, "BOTTOMRIGHT", -1, 1)
+    else
+        t.header:SetPoint("TOPLEFT", 0, 0)
+        t.header:SetPoint("TOPRIGHT", 0, 0)
+        t.list:SetPoint("TOPLEFT", t.header, "BOTTOMLEFT", 0, -2)
+        t.foot:SetPoint("BOTTOMLEFT", 0, 0)
+        t.foot:SetPoint("BOTTOMRIGHT", 0, 0)
+        W.Backdrop(t.host, t.header, t.foot)
+    end
+    t.list:SetPoint("BOTTOMRIGHT", t.foot, "TOPRIGHT", 0, 0)
+    -- (thème Simple : le total gagné, l'ordre du classement, en couleur ; le Doré a tous ses titres dorés)
+    local cell = t.header.cells[4]
+    if cell and not T.dore then W.Color(cell.label, T.HEAD_ON or C.accent) end
+    t.line = W.Rect(t.foot, T.dore and T.HEAD_LINE or { 1, 1, 1, 0.06 }, "ARTWORK")
+    t.line:SetPoint("TOPLEFT", 8, 0)
+    t.line:SetPoint("TOPRIGHT", -8, 0)
+    t.line:SetHeight(1)
+    t.me = W.Text(t.foot, F.small, C.muted)
+    t.me:SetPoint("LEFT", t.foot, "LEFT", 10, -1)
+    t.me:SetPoint("RIGHT", t.foot, "RIGHT", -10, -1)
+    if t.me.SetWordWrap then t.me:SetWordWrap(false) end
+    t.empty = W.Text(t.host, F.body, T.EMPTY, "CENTER")
+    t.empty:SetPoint("CENTER", t.list, "CENTER", 0, 0)
+    return t
+end
+
 -- ---------------------------------------------------------------------------
 -- La vue
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- (3.2.0) La vue en roue (Wheel.lua : ses parts, ses noms, sa loupe)
+-- ---------------------------------------------------------------------------
+L.view = "list"         -- la vue choisie : "list" ou "wheel" (le temps de la session)
+L.lens = false          -- la loupe ouverte
+L.replay = nil          -- un replay de la roue : { id du tirage, son départ (GetTime) } ; rien n'est tiré ni envoyé
+L.wheels = {}           -- les roues des tirages : { sig, m (Wheel.Model), c (Wheel.Course) }
+L.WHEEL_W = 388         -- la largeur du cadre de la roue (paire : son centre sur un pixel)
+
+-- un choix entre quelques boutons (L.Seg), une icône de l'atlas de la roue devant chaque texte, de la couleur
+-- du texte. items : { clé, texte, icon = "list" | "pie" | "glass" | "replay" }
+function L.IconSeg(parent, items, onPick)
+    local g = L.Seg(parent, items, onPick)
+    for i, b in ipairs(g.order) do
+        local ic = ns.Wheel and ns.Wheel.Icon(b, items[i].icon)
+        b.icon = ic
+        if ic then
+            ic:SetPoint("RIGHT", b.label, "LEFT", -6, 0)
+            b.label:ClearAllPoints()
+            b.label:SetPoint("CENTER", 9, 0)
+            if b.pad then b.pad = b.pad + 18 end
+            local function tint()
+                local r, gg, bb = b.label:GetTextColor()
+                if r then ic:SetVertexColor(r, gg, bb, 1) end
+            end
+            local set = b.SetActive
+            function b:SetActive(on) set(self, on); tint() end
+            b:HookScript("OnEnter", tint)
+            b:HookScript("OnLeave", tint)
+            tint()
+        end
+    end
+    if T.dore then
+        -- (la bande segmentée : chaque bouton à la largeur de son texte et de son icône)
+        function g:Relabel()
+            local x = 0
+            for _, b in ipairs(self.order) do
+                b.label:SetText(Tr(b.key, b.ctx))
+                local w = math.floor((b.label:GetStringWidth() or 30) + 22 + (b.icon and 18 or 0))
+                b:SetWidth(w)
+                b:ClearAllPoints()
+                b:SetPoint("LEFT", self, "LEFT", x, 0)
+                x = x + w
+            end
+            self:SetWidth(math.max(1, x))
+        end
+        g:Relabel()
+    elseif g.Fit then
+        g:Fit()
+    end
+    g:Set(nil)
+    return g
+end
+
+-- le contenu d'une carte de chiffres dans un cadre à lui, de la hauteur d'une carte : dans la vue en roue, la
+-- carte est plus haute et son contenu centré en hauteur
+L.CardH = function() return T.dore and T.CARD_H or UI.V.gold.CARD_H end
+function L.Body(c)
+    local body = CreateFrame("Frame", nil, c)
+    body:SetPoint("TOPLEFT", c, "TOPLEFT", 0, 0)
+    body:SetPoint("TOPRIGHT", c, "TOPRIGHT", 0, 0)
+    body:SetHeight(L.CardH())
+    for _, k in ipairs({ "label", "value", "sub", "word", "dot", "track", "fill", "less", "more", "delta" }) do
+        local r = c[k]
+        if r and r.GetParent and r:GetParent() == c then
+            local pts = {}
+            for i = 1, (r:GetNumPoints() or 0) do
+                local p, rel, rp, x, y = r:GetPoint(i)
+                pts[i] = { p, (rel == nil or rel == c) and body or rel, rp or p, x or 0, y or 0 }
+            end
+            r:SetParent(body)
+            r:ClearAllPoints()
+            for _, q in ipairs(pts) do r:SetPoint(q[1], q[2], q[3], q[4], q[5]) end
+            if k == "value" then c.vpts = pts end
+        end
+    end
+    c.body = body
+end
+-- une carte remise à sa hauteur, son contenu en haut (la vue en liste)
+function L.CardRest(c)
+    c:SetHeight(L.CardH())
+    if c.body then
+        c.body:ClearAllPoints()
+        c.body:SetPoint("TOPLEFT", c, "TOPLEFT", 0, 0)
+        c.body:SetPoint("TOPRIGHT", c, "TOPRIGHT", 0, 0)
+    end
+    if c.vpts and c.vpts[1] and c.narrow then
+        c.narrow = nil
+        c.value:ClearAllPoints()
+        for _, q in ipairs(c.vpts) do c.value:SetPoint(q[1], q[2], q[3], q[4], q[5]) end
+    end
+end
+
+-- la roue du jeu en cours : ses joueurs avec un ticket (refaite seulement quand leurs tickets changent)
+function L.LiveWheel(res)
+    if not ns.Wheel then return nil end
+    local sig, list = {}, {}
+    for _, p in ipairs(res.list) do
+        if (p.tickets or 0) > 0 then
+            sig[#sig + 1] = p.key .. ":" .. p.tickets .. ":" .. p.net
+            list[#list + 1] = { key = p.key, tickets = p.tickets, given = p.net - p.net % 10000, name = GBW.Short(p.key) }
+        end
+    end
+    sig = table.concat(sig, ",")
+    local lw = L.liveWheel
+    if lw and lw.sig == sig then return lw.m end
+    local m = ns.Wheel.Model(list)
+    L.liveWheel = { sig = sig, m = m }
+    return m
+end
+
+-- la roue d'un tirage (seulement là où la liste défile, L.Spins : un jackpot, deux joueurs ou plus avec un
+-- ticket, tous reçus, le gagnant parmi eux) et sa course, la même chez tous
+function L.WheelOf(dr)
+    if not ns.Wheel or not L.Spins(dr) then return nil end
+    local sig = #dr.players .. ":" .. dr.winners[1].key
+    local w = L.wheels[dr.id]
+    if w and w.sig == sig then return w end
+    local list = {}
+    for _, p in ipairs(dr.players) do
+        if (p.tickets or 0) > 0 then
+            list[#list + 1] = { key = p.key, tickets = p.tickets, given = p.given, name = GBW.Short(p.key) }
+        end
+    end
+    local m = ns.Wheel.Model(list)
+    local c = m and ns.Wheel.Course(m, dr.winners[1].key, dr.id)
+    if not c then return nil end
+    local n = 0
+    for _ in pairs(L.wheels) do n = n + 1 end
+    if n >= 40 then L.wheels = {} end
+    w = { sig = sig, m = m, c = c }
+    L.wheels[dr.id] = w
+    return w
+end
+
+-- la liste qui défile, calée sur la roue : chaque nom passe quand la flèche passe sa part, le gagnant au
+-- milieu du cadre à l'arrêt (le format de L.Reel, et pos(t) : sa place à t secondes)
+function L.WheelReel(wd, meter)
+    local Wh, m, c = ns.Wheel, wd.m, wd.c
+    local c0 = math.ceil(Wh.Track(m, c, Wh.Rot(c, 0)))
+    local names = {}
+    for k = 1, m.n do names[k] = m.order[(c0 - (k - 1)) % m.n + 1].name end
+    local cw = math.floor(Wh.Track(m, c, Wh.Rot(c, Wh.SPIN)))
+    local wide = 0
+    if meter then
+        for _, name in ipairs(names) do
+            meter:SetText(name)
+            local w = meter.GetUnboundedStringWidth and meter:GetUnboundedStringWidth() or meter:GetStringWidth()
+            wide = math.max(wide, w or 0)
+        end
+        meter:SetText("")
+    end
+    return { names = names, n = m.n, last = c0 + 1 - cw, slot = math.max(L.SLOT, math.ceil(wide) + 40), wd = wd,
+        pos = function(t) return c0 - Wh.Track(m, c, Wh.Rot(c, t)) + 0.5 end }
+end
+
+-- l'infobulle d'une part : à droite du cadre de la roue, à la hauteur de la souris (y, depuis son haut)
+function L.WheelTip(p, y)
+    local v, well = L.wheel, L.wheelWell
+    if not v or not well then return end
+    local m = UI.guild and UI.guild.members[p.key]
+    local total = (v.m and v.m.total) or p.tickets
+    W.Tip(v, function(tt)
+        local c = UI.ClassColor(m and m.c)
+        tt:SetText(p.name or GBW.Short(p.key), c[1], c[2], c[3])
+        if m and not m.left and type(m.rn) == "string" and m.rn ~= "" then tt:AddLine(m.rn, 0.6, 0.62, 0.68) end
+        tt:AddLine(" ")
+        tt:AddDoubleLine(Tr("Donné"), UI.V.gold.Coin(p.given or 0), 1, 1, 1, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Tickets"), W.Group(p.tickets), 1, 1, 1, 1, 1, 1)
+        tt:AddDoubleLine(Tr("Chances de gagner"), Pct(p.tickets / math.max(1, total)), 1, 1, 1, 1, 1, 1)
+    end, "ANCHOR_NONE")
+    -- (le décalage d'une ancre est dans les unités de l'infobulle, qu'un autre addon peut agrandir)
+    if GameTooltip and GameTooltip.ClearAllPoints then
+        local function scale(f) return f.GetEffectiveScale and f:GetEffectiveScale() or 1 end
+        local k = scale(well) / scale(GameTooltip)
+        local th = ((GameTooltip.GetHeight and GameTooltip:GetHeight()) or 80) / k
+        local ty = math.max(6, math.min(y - 24, (well:GetHeight() or 300) - th - 6))
+        GameTooltip:ClearAllPoints()
+        GameTooltip:SetPoint("TOPLEFT", well, "TOPRIGHT", 8 * k, -math.floor(ty * k + 0.5))
+    end
+end
+
+-- la vue en roue : la roue à gauche dans son cadre ; à droite le jeu en cours (le temps sur toute la largeur,
+-- puis deux lignes de deux cartes) ou la carte du tirage et deux lignes de deux cartes
+function L:WheelPlace()
+    local PAD, root = UI.PAD, self.root
+    local top, bottom = self.top, self.wheelBottom or 60
+    local H = math.floor((root:GetHeight() or 400) - top - bottom)
+    H = H - H % 2
+    local well = self.wheelWell
+    well:ClearAllPoints()
+    well:SetPoint("TOPLEFT", root, "TOPLEFT", PAD, -top)
+    well:SetSize(L.WHEEL_W, H)
+    local x = PAD + L.WHEEL_W + 10
+    local w = math.floor((root:GetWidth() or 800) - x - PAD)
+    local half = math.floor((w - 8) / 2)
+    local function put(c, cx, cy, cw, ch)
+        c:ClearAllPoints()
+        c:SetPoint("TOPLEFT", root, "TOPLEFT", cx, -cy)
+        c:SetSize(cw, ch)
+        if c.body then
+            local dy = math.max(0, math.floor((ch - L.CardH()) / 2))
+            c.body:ClearAllPoints()
+            c.body:SetPoint("TOPLEFT", c, "TOPLEFT", 0, -dy)
+            c.body:SetPoint("TOPRIGHT", c, "TOPRIGHT", 0, -dy)
+        end
+    end
+    local cards = self.cards
+    if self.wheelMode == "live" then
+        -- (une fenêtre trop basse pour trois lignes de cartes : le temps, puis le pot et les tickets ; plus basse
+        -- encore, le temps seul)
+        local rows = ((H - 16) / 3 >= L.CardH() and 3) or (((H - 8) / 2 >= L.CardH()) and 2) or 1
+        for i = 2, 5 do Show(cards[i], i <= 1 + 2 * (rows - 1) and (rows == 3 or i <= 3)) end
+        if rows == 1 then
+            put(cards[1], x, top, w, math.min(H, L.CardH() + 24))
+        elseif rows == 2 then
+            local y2 = math.floor(top + (H - 8) / 2 + 8 + 0.5)
+            put(cards[1], x, top, w, y2 - 8 - top)
+            put(cards[2], x, y2, half, top + H - y2)
+            put(cards[3], x + half + 8, y2, w - half - 8, top + H - y2)
+        end
+    end
+    if self.wheelMode == "live" then
+        -- (le temps : le chrono entre - et +, serrés à gauche, comme sur la maquette, au lieu d'aux deux bords)
+        local c1 = cards[1]
+        if c1.vpts and c1.vpts[1] then
+            local q = c1.vpts[1]
+            c1.narrow = true
+            c1.value:ClearAllPoints()
+            c1.value:SetPoint(q[1], q[2], q[3], q[4], q[5])
+            c1.value:SetWidth(128)
+        end
+    end
+    if self.wheelMode == "live" and ((H - 16) / 3 >= L.CardH()) then
+        local row = (H - 16) / 3
+        local y2 = math.floor(top + row + 8 + 0.5)
+        local y3 = math.floor(top + 2 * (row + 8) + 0.5)
+        put(cards[1], x, top, w, y2 - 8 - top)
+        put(cards[2], x, y2, half, y3 - 8 - y2)
+        put(cards[3], x + half + 8, y2, w - half - 8, y3 - 8 - y2)
+        put(cards[4], x, y3, half, top + H - y3)
+        put(cards[5], x + half + 8, y3, w - half - 8, top + H - y3)
+    elseif self.wheelMode ~= "live" then
+        local card = self.card
+        card:ClearAllPoints()
+        card:SetPoint("TOPLEFT", root, "TOPLEFT", x, -top)
+        card:SetPoint("TOPRIGHT", root, "TOPRIGHT", -PAD, -top)
+        -- (la ligne du détail, plus étroite ici que sur toute la largeur : sur deux lignes si elle ne tient pas
+        -- sur une, la carte plus haute d'une ligne ; un nom long la coupait en jeu, le 2026-12-17)
+        local info = self.cInfo
+        -- (pendant le défilement, la ligne n'a pas encore « X en avait N, soit P % de chances » : mesurée avec,
+        -- pour que la carte ne grandisse pas à 10 s)
+        local meter = self.infoMeter
+        if not meter then
+            meter = W.Text(card, F.small, C.muted, "CENTER")
+            meter:Hide()
+            self.infoMeter = meter
+        end
+        meter:SetText((info:GetText() or "") .. (self.infoExtra and (" " .. self.infoExtra) or ""))
+        local need = (meter.GetUnboundedStringWidth and meter:GetUnboundedStringWidth()) or meter:GetStringWidth() or 0
+        local two = need > w - 32
+        info:SetWordWrap(two)
+        if info.SetMaxLines then info:SetMaxLines(two and 2 or 1) end
+        local ch = two and 150 or 134
+        card:SetHeight(ch)
+        local y1 = top + ch + 8
+        local rh = math.floor((H - ch - 16) / 2)
+        local y2 = y1 + rh + 8
+        -- (une fenêtre trop basse pour deux lignes de cartes sous celle du tirage : la carte du tirage seule)
+        local fit = rh >= L.CardH()
+        for i = 2, 5 do Show(cards[i], fit) end
+        put(cards[2], x, y1, half, rh)
+        put(cards[3], x + half + 8, y1, w - half - 8, rh)
+        put(cards[4], x, y2, half, top + H - y2)
+        put(cards[5], x + half + 8, y2, w - half - 8, top + H - y2)
+    end
+    -- la roue au milieu de son cadre, 14 pixels à gauche (la flèche dépasse à droite), plus petite s'il le faut
+    local v = self.wheel
+    local s = math.min(1, (H - 16) / 284)
+    v:SetScale(s)
+    v:ClearAllPoints()
+    v:SetPoint("CENTER", well, "CENTER", -14 / s, 0)
+    v:Order()
+    self.wheelTools:SetFrameLevel((v:GetFrameLevel() or 0) + 10)
+end
+
+-- la vue en roue montrée : mode « live » (le jeu en cours) ou « draw » (un tirage) ; bottom : la place prise
+-- en bas (la bande du lot, les faits, la pause)
+function L:WheelShow(mode, bottom)
+    self.wheelMode, self.wheelBottom, self.wheelShown = mode, bottom, true
+    if self.wheel.lensOpen ~= L.lens then self.wheel:SetLens(L.lens) end
+    self.lensBtn:Set(L.lens and "on" or nil)
+    self:WheelPlace()
+end
+
+-- le jeu en cours en roue : au repos, la flèche sur le plus gros joueur
+function L:WheelLive(m)
+    local v = self.wheel
+    if v.m ~= m then v:Halt(); v:SetModel(m) end
+    Show(self.replayBtn, false)
+    if not v.running then v:Still(ns.Wheel.Rest(m), nil, nil) end
+end
+
+-- un tirage en roue : sa course pendant le tirage ou un replay, sinon arrêtée sur le gagnant, éclairé
+function L:WheelDraw(dr, wd, rolling)
+    local Wh, v = ns.Wheel, self.wheel
+    if v.m ~= wd.m then v:Halt(); v:SetModel(wd.m) end
+    local t0 = (rolling and L.rolls[dr.id]) or (L.replay and L.replay.id == dr.id and L.replay.at) or nil
+    if t0 and GetTime() - t0 < Wh.DONE then              -- (la course, puis l'arrêt en fondu)
+        local key = dr.id .. ":" .. t0
+        if not v.running or v.runKey ~= key then
+            v.runKey = key
+            v:Run(wd.c, t0, function()
+                if L.replay and L.replay.at == t0 then L.replay = nil end
+                L:ReplayLit()
+            end)
+        end
+    else
+        if L.replay and L.replay.id == dr.id then L.replay = nil end
+        -- (une course finie dont la dernière image n'est pas encore venue : arrêtée ici)
+        v:Halt()
+        v:Still(Wh.Rot(wd.c, Wh.SPIN), wd.c.win, Wh.Final(wd.m, wd.c.win))
+    end
+    Show(self.replayBtn, not rolling)
+    self:ReplayLit()
+end
+
+-- Rejouer : la même course, jusqu'au même arrêt, sur cette machine seulement. Ce n'est pas un tirage : rien
+-- n'est tiré ni envoyé, et rien n'est annoncé (le replay ne passe pas par L:Roll, qui annonce la fin du vrai
+-- tirage chez celui qui l'a fait). Un clic pendant le replay le recommence.
+function L:Replay()
+    local dr = L.shownDraw
+    local wd = dr and self.wheel and L.WheelOf(dr)
+    if not wd or L.Rolling(dr) then return end
+    L.replay = { id = dr.id, at = GetTime() }
+    self:WheelDraw(dr, wd, false)
+end
+function L:ReplayLit() if self.replayBtn then self.replayBtn:Set(L.replay and "on" or nil) end end
+
+-- les chiffres d'un tirage, sous sa carte : le pot, les tickets, les participants ; la banque (le tirage qui
+-- vient d'être fait) ou le lot (un tirage passé)
+function L:DrawCards(dr)
+    local c = self.cards
+    c[1]:Hide()
+    for i = 2, 5 do c[i]:Show() end
+    local rules = dr.rules or {}
+    c[2].value:SetText(L.Gold(dr.pot or (dr.each or 0) * #dr.winners))
+    c[2].sub:SetText((rules.all ~= false) and Tr("tout pour le gagnant") or Tf("%s %% pour le gagnant", rules.part or 100))
+    c[3].value:SetText(W.Group(dr.tickets or 0))
+    c[3].sub:SetText(L.PriceText(rules.price))
+    c[4].value:SetText(W.Group(dr.n or 0))
+    local big
+    for _, p in ipairs(dr.players or {}) do
+        if not big or (p.given or 0) > (big.given or 0) or ((p.given or 0) == (big.given or 0) and p.key < big.key) then big = p end
+    end
+    c[4].sub:SetText(big and (big.given or 0) >= 10000 and Tf("plus gros don : %s, %s", GBW.Short(big.key), L.Gold(big.given)) or "")
+    local five = c[5]
+    local head, word, col, sub
+    if L.from == "past" then
+        head = "Lot"
+        if dr.state == "x" then
+            word, col, sub = "Annulé", C.red, dr.sby and Tf("par %s", GBW.Short(dr.sby)) or ""
+        elseif (dr.done or 0) > 0 then
+            word, col, sub = "Remis", C.green, Tf("le %s", W.Date("%d/%m", dr.done))
+        else
+            word, col, sub = "À remettre", C.orange, Tr("pas encore coché")
+        end
+    else
+        local open = GBW.IsBankOpen()
+        head, word, col, sub = "Banque", open and "Ouverte" or "Fermée", open and C.green or C.red, Tr("dernière lecture")
+    end
+    five.label:SetText(T.dore and Tr(head) or W.Upper(Tr(head)))
+    five.dot:SetVertexColor(col[1], col[2], col[3], 1)
+    five.word:SetText(Tr(word))
+    W.Color(five.word, col)
+    five.sub:SetText(sub)
+    if T.dore and five.edge then five.edge:SetColor(T.CARD_EDGE) end
+end
+
 function L:Build(parent)
     local root = CreateFrame("Frame", nil, parent)
     root:SetAllPoints()
@@ -2523,8 +3374,8 @@ function L:Build(parent)
     self.top = T.dore and T.TOOLS_H or 40
     local line = T.dore and -T.TOOLS_H / 2 or -21
     -- en haut : le jackpot ou les tirages passés ; et qui voit cet onglet
-    self.seg = L.Seg(root, { { "now", "Jackpot" }, { "past", "Tirages passés" } }, function(key)
-        L.mode = (key == "past") and "past" or "now"
+    self.seg = L.Seg(root, { { "now", "Jackpot" }, { "past", "Tirages passés" }, { "rank", "Classement" } }, function(key)
+        L.mode = (key == "past" or key == "rank") and key or "now"
         L.from, L.key = nil, nil
         UI:Refresh()
     end)
@@ -2532,6 +3383,42 @@ function L:Build(parent)
     self.who = W.Text(root, F.small, C.faint, "RIGHT")
     self.who:SetPoint("RIGHT", root, "TOPRIGHT", -PAD, line)
     W.Label(self.who, "Visible par les rangs qui ont accès à l'addon")
+    -- (3.2.0) la vue en liste ou en roue, à droite de la ligne (seulement si le jeu a les fichiers de la roue :
+    -- il ne lit un fichier ajouté par une mise à jour qu'après un redémarrage)
+    if ns.Wheel and ns.WheelAtlas then
+        local well
+        if T.dore then well = T.Well(root) else
+            well = CreateFrame("Frame", nil, root)
+            if W.Poli and W.Poli() then W.Sh.Box(well, { at = well, r = 8, fill = { 0, 0, 0, 0.22 }, edge = { 1, 1, 1, 0.045 } }) end
+        end
+        well:Hide()
+        self.wheel = ns.Wheel.New(well, { tip = L.WheelTip, untip = function() W.Untip(L.wheel) end })
+        if self.wheel then
+            self.wheelWell = well
+            self.viewSeg = L.IconSeg(root, { { "list", "Liste", icon = "list" }, { "wheel", "Roue", icon = "pie" } }, function(key)
+                L.view = (key == "wheel") and "wheel" or "list"
+                UI:Refresh()
+            end)
+            self.viewSeg:SetPoint("RIGHT", root, "TOPRIGHT", -PAD, line)
+            self.viewSeg:Hide()
+            local tools = CreateFrame("Frame", nil, well)
+            tools:SetAllPoints()
+            tools:SetFrameLevel((well:GetFrameLevel() or 0) + 20)
+            self.wheelTools = tools
+            self.lensBtn = L.IconSeg(tools, { { "on", "Loupe", icon = "glass" } }, function()
+                L.lens = not L.lens
+                self.wheel:SetLens(L.lens)
+                self.lensBtn:Set(L.lens and "on" or nil)
+            end)
+            self.lensBtn:SetPoint("BOTTOMRIGHT", tools, "BOTTOMRIGHT", -10, T.dore and 10 or 12)
+            self.replayBtn = L.IconSeg(tools, { { "on", "Rejouer", icon = "replay" } }, function() L:Replay() end)
+            self.replayBtn:SetPoint("BOTTOMLEFT", tools, "BOTTOMLEFT", 10, T.dore and 10 or 12)
+            -- (quitter la vue, ou la fenêtre, arrête un replay : la roue revient à l'arrêt)
+            well:SetScript("OnHide", function() L.replay = nil end)
+        else
+            well:Hide()
+        end
+    end
 
     self:BuildSetup(root)
     self:BuildLive(root)
@@ -2591,6 +3478,20 @@ function L:Build(parent)
     self.past = Table(root, L.PAST, 26, L.PastMake, L.PastFill)
     self.pastSum = W.Text(root, F.small, C.muted)
     self:BuildTotal(root)
+
+    -- (3.2.0) le classement des gagnants : le podium à gauche, le tableau à droite, la ligne du bas
+    self.rank = RankTable(root)
+    self.rankSum = W.Text(root, F.small, C.muted)
+    -- (le jeu ne lit un fichier ajouté par une mise à jour, Podium.lua et ses images, qu'après un redémarrage,
+    -- pas au /reload : sans eux, le tableau seul, sur toute la largeur)
+    self.podium = ns.Podium and ns.PodiumAtlas and ns.Podium.New(root, function(owner, p) L.RankTip(owner, p, true) end) or nil
+    L.podium = self.podium
+    if self.podium then
+        self.podium:Hide()
+        -- (sur la scène : dans le thème Doré, le puits du podium couvrirait un texte du podium lui-même)
+        self.podEmpty = W.Text(self.podium.stage, F.body, T.EMPTY, "CENTER", "OVERLAY")
+        self.podEmpty:SetPoint("CENTER", self.podium.stage, "CENTER", 0, 0)
+    end
 end
 
 -- (3.1.0) Le bandeau du total, en haut des tirages passés : « Depuis le début, la guilde a fait gagner
@@ -2987,6 +3888,7 @@ function L:BuildLive(root)
     pause.text:SetPoint("RIGHT", pause, "RIGHT", -12, 0)
     if pause.text.SetWordWrap then pause.text:SetWordWrap(false) end
     self.pause = pause
+    for _, c in ipairs(self.cards) do L.Body(c) end
 end
 
 -- Peut-on ajouter (plus) ou retirer du temps ? Non : la raison, en orange dans la bulle.
@@ -3162,6 +4064,8 @@ end
 -- gagnant au bout, après au moins 45 noms (et chaque participant passé au moins une fois), et la place de
 -- chaque nom, réglée sur le plus long (meter : un texte à sa police) pour qu'aucun ne soit jamais coupé
 function L.Reel(dr, meter)
+    local wd = L.WheelOf(dr)
+    if wd then return L.WheelReel(wd, meter) end
     local keys = {}
     for _, p in ipairs(dr.players or {}) do if (p.tickets or 0) > 0 then keys[#keys + 1] = p.key end end
     table.sort(keys)
@@ -3208,7 +4112,50 @@ function L:Roll()
     local list, slot = reel.list, reel.list.slot
     -- la position, en noms : vite au départ, de plus en plus lentement, le gagnant sous le cadre à 8,5 s
     local u = math.min(1, t / L.SPIN)
-    local pos = (list.last - 1) * (1 - (1 - u) ^ 3)
+    local pos = list.pos and list.pos(math.min(t, L.SPIN)) or (list.last - 1) * (1 - (1 - u) ^ 3)
+    -- (3.2.0) la bande qui suit la roue avance d'un nom par part : une part fine passée vite à la fin la faisait
+    -- sauter d'un nom d'un coup. Sa place est une moyenne de celles de la roue de 0,15 s avant à 0,15 s après
+    -- (pondérée en triangle : elle démarre et s'arrête en douceur), rendue à la place exacte dans les 0,15 s avant
+    -- l'arrêt : sans retard, la même sur chaque machine, exactement sur le gagnant à 8,5 s. Ses noms apparaissent
+    -- une fois, quand la roue a assez ralenti pour qu'il en passe moins de 15 par seconde en moyenne, et
+    -- s'effacent seulement pendant le passage éclair d'un groupe de parts fines, en fondu (0,12 s au plus du tout
+    -- au rien ; après l'arrêt, ils reviennent en fondu, celui du gagnant compris). Simulé sur 1 500 tirages, gros
+    -- donneurs compris : toujours sur le gagnant, l'opacité jamais plus de 0,14 d'une image à l'autre à 60 images
+    -- par seconde.
+    local legible = 1
+    if list.pos then
+        local SP = L.SPIN
+        local function raw(x) return list.pos(math.max(0, math.min(SP, x))) end
+        local function at(x)
+            x = math.max(0, math.min(SP, x))
+            local sum, wsum = 0, 0
+            for k = -6, 6 do
+                local w = 7 - math.abs(k)
+                sum, wsum = sum + w * raw(x + 0.025 * k), wsum + w
+            end
+            local r = raw(x)
+            return r + (sum / wsum - r) * math.max(0, math.min(1, (SP - x) / 0.15))
+        end
+        local tt = math.min(t, SP)
+        pos = (tt >= SP) and raw(SP) or at(tt)
+        local wd = list.wd
+        local u = 1 - tt / SP
+        local speed = wd and (wd.c.d * 3 * u * u / SP * wd.m.n / 360) or 0
+        local a, b = math.max(0, tt - 0.25), math.min(SP, tt + 0.25)
+        if b - a > 0.05 then speed = math.max(speed, math.abs(raw(b) - raw(a)) / (b - a)) end
+        local goal = (t >= SP) and 1 or math.max(0, math.min(1, (40 - speed) / 25))
+        local now = GetTime()
+        -- (une nouvelle course, ou son temps qui saute : le fondu repart de là où il doit être)
+        local jump = math.abs((t - (reel.att or t)) - (now - (reel.aat or now))) > 0.25
+        if reel.aid ~= dr.id or not reel.alpha or now - (reel.aat or 0) > 0.5 or jump then
+            reel.alpha = goal
+        else
+            local most = (now - reel.aat) / 0.12
+            reel.alpha = reel.alpha + math.max(-most, math.min(most, goal - reel.alpha))
+        end
+        reel.aid, reel.aat, reel.att = dr.id, now, t
+        legible = reel.alpha
+    end
     local landed = t >= L.SPIN
     local fade = landed and math.max(0, 1 - (t - L.SPIN) / 0.6) or 1      -- puis les autres s'effacent
     if reel.landed ~= landed then                                            -- (arrêté : ce qu'il gagne)
@@ -3216,7 +4163,7 @@ function L:Roll()
         self.cGain:SetText(landed and self.rollGain or Tr("Tirage au sort en cours"))
         W.Color(self.cGain, landed and C.text or C.muted)
     end
-    local half = math.min(400, math.floor((reel:GetWidth() or 800) / 2))
+    local half = math.min((L.view == "wheel" and self.wheel and list.pos) and slot or 400, math.floor((reel:GetWidth() or 800) / 2))
     local gold = T.dore and T.GOLD or C.accent
     local mt, tx = C.muted, C.text
     local base = math.floor(pos)
@@ -3228,14 +4175,14 @@ function L:Roll()
         else
             if fs.k ~= k or fs.id ~= dr.id then fs.k, fs.id = k, dr.id; fs:SetText(list.names[(k - 1) % list.n + 1]) end
             fs:ClearAllPoints()
-            fs:SetPoint("CENTER", reel, "CENTER", math.floor(x + 0.5), 0)
+            fs:SetPoint("CENTER", reel, "CENTER", list.pos and x or math.floor(x + 0.5), 0)
             if landed and k == list.last then
                 local m = UI.guild and UI.guild.members[dr.winners[1].key]
                 local c = UI.ClassColor(m and m.c)
-                fs:SetTextColor(c[1], c[2], c[3], 1)
+                fs:SetTextColor(c[1], c[2], c[3], legible)
             else
                 local w = math.max(0, 1 - math.abs(x) / slot)                -- 1 sous le cadre
-                local a = (1 - d) ^ 1.5 * fade
+                local a = (1 - d) ^ 1.5 * fade * legible
                 fs:SetTextColor(mt[1] + (tx[1] - mt[1]) * w, mt[2] + (tx[2] - mt[2]) * w, mt[3] + (tx[3] - mt[3]) * w, a)
             end
             fs:Show()
@@ -3326,13 +4273,20 @@ function L:Layout()
     -- (les listes de cette vue ne sont pas dans « list » : leurs lignes se font ici)
     self.tbl.list:Layout()
     self.past.list:Layout()
+    L.RANK[1].w = T.dore and 40 or 26                -- (« Rang » en Doré : 34 le coupait dans le jeu)
+    L.rpos = UI.ColumnPos(L.RANK, (self.rank.list:GetWidth() or 400) - T.EDGE)
+    self.rank.header:Place(L.rpos, T.LEFT)
+    for _, row in ipairs(self.rank.list.rows) do UI.PlaceCells(row, L.RANK, L.rpos, T.LEFT) end
+    self.rank.list:Layout()
     -- les cinq cartes, à parts égales
     local cw = ((self.root:GetWidth() or 800) - 2 * UI.PAD - 4 * 10) / 5
     for i, c in ipairs(self.cards) do
         c:ClearAllPoints()
         c:SetPoint("TOPLEFT", self.root, "TOPLEFT", UI.PAD + (i - 1) * (cw + 10), -self.top)
         c:SetWidth(cw)
+        L.CardRest(c)
     end
+    if self.wheelShown then self:WheelPlace() end
 end
 
 -- les faits à montrer, trois lignes au plus (n), tous au survol
@@ -3392,12 +4346,43 @@ end
 L.Clock = Clock
 
 function L:Refresh(guild)
+    self.wheelShown, self.wheelOK = false, false
+    self:Refresh0(guild)
+    if not self.wheel then return end
+    Show(self.wheelWell, self.wheelShown)
+    if not self.wheelShown then
+        self.wheel:Halt()
+        L.replay = nil
+    elseif L.replay and not (L.mode == "result" and L.shown == L.replay.id) then
+        L.replay = nil
+        self:ReplayLit()
+    end
+    local seg = self.viewSeg
+    Show(seg, self.wheelOK and true or false)
+    seg:Set(L.view == "wheel" and "wheel" or "list")
+    -- la mention des rangs à gauche du bouton ; dans une fenêtre étroite, elle se retire
+    local who = self.who
+    who:ClearAllPoints()
+    if self.wheelOK then
+        local line = T.dore and -T.TOOLS_H / 2 or -21
+        who:SetPoint("RIGHT", seg, "LEFT", -12, 0)
+        local left = (T.dore and (T.TOOL_X + 6) or UI.PAD) + (self.seg:GetWidth() or 0) + 12
+        local room = (self.root:GetWidth() or 800) - UI.PAD - (seg:GetWidth() or 0) - 12 - left
+        Show(who, (who:GetStringWidth() or 0) <= room)
+    else
+        who:SetPoint("RIGHT", self.root, "TOPRIGHT", -UI.PAD, T.dore and -T.TOOLS_H / 2 or -21)
+        who:Show()
+    end
+end
+
+function L:Refresh0(guild)
     local PAD = UI.PAD
     local parts = { self.setup, self.act, self.card, self.flags, self.pause, self.tbl.well or self.tbl.host,
-        self.past.well or self.past.host, self.pastSum, self.total }
+        self.past.well or self.past.host, self.pastSum, self.total, self.rank.well or self.rank.host, self.rankSum }
     for _, c in ipairs(self.cards) do parts[#parts + 1] = c end
     for _, f in ipairs(parts) do f:Hide() end
-    if not guild then return end
+    -- (le podium n'est caché que s'il doit l'être : caché puis remontré, ses animations repartiraient)
+    if not guild then if self.podium then self.podium:Hide() end; return end
     local d = L.Data(guild)
     local live = d.live
     if live and not ticker and Mine(live) then L.Arm() end
@@ -3409,16 +4394,58 @@ function L:Refresh(guild)
     local mode = L.mode
     -- (la question de la validation ne vaut que pour le panneau de départ)
     if mode ~= "now" or live then self.ask:Hide() end
-    self.seg:Set((mode == "past" or L.from == "past") and "past" or "now")
+    self.seg:Set((mode == "past" or L.from == "past") and "past" or ((mode == "rank") and "rank" or "now"))
+    if self.podium then Show(self.podium, mode == "rank") end
     local draws = L.Draws(guild)
     local pastB, label = self.seg.buttons.past, Tf("Tirages passés (%s)", #draws)
-    if not T.dore then pastB:SetLabel(label)
+    if not T.dore then
+        pastB:SetLabel(label)
+        -- (3.2.0) le bouton qui suit se décale avec lui
+        local gap, x = W.ChipGap(), W.Poli() and 2 or 0
+        for _, b in ipairs(self.seg.order) do
+            b:ClearAllPoints()
+            b:SetPoint("LEFT", self.seg, "LEFT", x, 0)
+            x = x + (b:GetWidth() or 40) + gap
+        end
+        self.seg:SetWidth(math.max(1, x - gap + (W.Poli() and 2 or 0)))
     else
-        -- thème Doré : le dernier bouton de la bande grandit avec son texte
+        -- thème Doré : chaque bouton de la bande à la largeur de son texte, collés les uns aux autres
         pastB.label:SetText(label)
-        local nowB = self.seg.buttons.now
-        pastB:SetWidth(math.floor((pastB.label:GetStringWidth() or 60) + 22))
-        self.seg:SetWidth((nowB:GetWidth() or 60) + (pastB:GetWidth() or 60))
+        local x = 0
+        for _, b in ipairs(self.seg.order) do
+            local w = math.floor((b.label:GetStringWidth() or 60) + 22)
+            b:SetWidth(w)
+            b:ClearAllPoints()
+            b:SetPoint("LEFT", self.seg, "LEFT", x, 0)
+            x = x + w
+        end
+        self.seg:SetWidth(math.max(1, x))
+    end
+    if mode == "rank" then
+        -- (3.2.0) le total en haut ; le podium à gauche, le tableau à droite, la ligne du bas
+        local shift = self:FillTotal(L.Total(guild))
+        self.total:ClearAllPoints()
+        self.total:SetPoint("TOPLEFT", PAD, -self.top)
+        self.total:SetPoint("TOPRIGHT", -PAD, -self.top)
+        self.total:Center()
+        local box = self.rank.well or self.rank.host
+        box:ClearAllPoints()
+        box:SetPoint("TOPRIGHT", self.root, "TOPRIGHT", -PAD, -self.top - shift)
+        box:SetPoint("BOTTOMRIGHT", self.root, "BOTTOMRIGHT", -PAD, 30)
+        if self.podium then
+            box:SetWidth(T.dore and 430 or 420)          -- (Doré : sa colonne « Rang » de 40, 14 de plus qu'avant)
+            self.podium:ClearAllPoints()
+            self.podium:SetPoint("TOPLEFT", self.root, "TOPLEFT", PAD, -self.top - shift)
+            self.podium:SetPoint("BOTTOMRIGHT", box, "BOTTOMLEFT", -8, 0)
+        else
+            box:SetPoint("TOPLEFT", self.root, "TOPLEFT", PAD, -self.top - shift)
+        end
+        self:Layout()
+        Show(box, true)
+        self.rankSum:Show()
+        self.rankSum:ClearAllPoints()
+        self.rankSum:SetPoint("BOTTOMLEFT", PAD + 2, 10)
+        return self:RefreshRank(guild)
     end
     if mode == "past" then
         -- (3.1.0) le total des loteries en haut, la liste dessous
@@ -3461,7 +4488,10 @@ function L:RefreshLive(guild, live)
     local mine = Mine(live)
     local paused = live.pauseAt ~= nil or not mine
     local y = self.top + (T.dore and T.CARD_H or UI.V.gold.CARD_H) + 8
-    if paused then
+    local lm = self.wheel and L.LiveWheel(res)
+    self.wheelOK = lm ~= nil
+    if L.view ~= "wheel" then lm = nil end
+    if paused and not lm then
         self.pause:ClearAllPoints()
         self.pause:SetPoint("TOPLEFT", PAD, -y)
         self.pause:SetPoint("TOPRIGHT", -PAD, -y)
@@ -3471,7 +4501,8 @@ function L:RefreshLive(guild, live)
     -- les faits : autant de lignes que la place le permet (trois au plus)
     local flags = {}
     for _, f in ipairs(L.Flags(res, live)) do flags[#flags + 1] = L.FlagText(f) end
-    local room = (self.root:GetHeight() or 400) - y - 8 - 44 - 8 - 24 - 3 * 28
+    local room = lm and ((self.root:GetHeight() or 400) - self.top - 300 - 8 - 44 - 8 - (paused and 36 or 0))
+        or ((self.root:GetHeight() or 400) - y - 8 - 44 - 8 - 24 - 3 * 28)
     local fh = self:SetFlags(flags, math.max(1, math.min(3, math.floor((room - 8) / 17))))
     local bottom = 8 + 44 + 8
     if fh > 0 then
@@ -3480,8 +4511,21 @@ function L:RefreshLive(guild, live)
         self.flags:SetPoint("BOTTOMRIGHT", -PAD, bottom)
         bottom = bottom + fh + 8
     end
-    self.tbl:Place(PAD, -y, bottom)
-    Show(self.tbl.well or self.tbl.host, true)
+    self.cards[5].label:SetText(T.dore and Tr("Banque") or W.Upper(Tr("Banque")))
+    if lm then
+        if paused then
+            self.pause:ClearAllPoints()
+            self.pause:SetPoint("BOTTOMLEFT", PAD, bottom)
+            self.pause:SetPoint("BOTTOMRIGHT", -PAD, bottom)
+            self.pause:Show()
+            bottom = bottom + 28 + 8
+        end
+        self:WheelShow("live", bottom)
+        self:WheelLive(lm)
+    else
+        self.tbl:Place(PAD, -y, bottom)
+        Show(self.tbl.well or self.tbl.host, true)
+    end
     self:Layout()
     local list = {}
     for _, p in ipairs(res.list) do
@@ -3601,6 +4645,17 @@ end
 function L:RefreshResult(guild, dr)
     local PAD = UI.PAD
     self.card:Show()
+    local wd = self.wheel and L.WheelOf(dr)
+    self.wheelOK = wd ~= nil
+    if L.view ~= "wheel" then wd = nil end
+    if not wd then
+        self.card:ClearAllPoints()
+        self.card:SetPoint("TOPLEFT", PAD, -self.top)
+        self.card:SetPoint("TOPRIGHT", -PAD, -self.top)
+        self.card:SetHeight(134)
+        self.cInfo:SetWordWrap(false)
+        if self.cInfo.SetMaxLines then self.cInfo:SetMaxLines(1) end
+    end
     local jack = dr.kind == "j"
     local names = {}
     for _, w in ipairs(dr.winners) do names[#names + 1] = GBW.Short(w.key) end
@@ -3623,19 +4678,23 @@ function L:RefreshResult(guild, dr)
     W.Color(self.cGain, rolling and C.muted or C.text)
     local people = W.Plural(dr.n, "participant", "participants")
     local info = people .. ", " .. W.Plural(dr.tickets, "ticket", "tickets") .. "."
-    if #names == 1 and dr.players and not rolling then
+    self.infoExtra = nil
+    if #names == 1 and dr.players then
         for _, p in ipairs(dr.players) do
             if p.key == dr.winners[1].key and dr.tickets > 0 then
-                info = info .. " " .. Tf("%s en avait %s, soit %s de chances.", names[1], W.Group(p.tickets), Pct(p.tickets / dr.tickets))
+                local extra = Tf("%s en avait %s, soit %s de chances.", names[1], W.Group(p.tickets), Pct(p.tickets / dr.tickets))
+                -- (3.2.0 : gardée pendant le défilement, pour la hauteur de la carte dans la vue en roue)
+                if rolling then self.infoExtra = extra else info = info .. " " .. extra end
             end
         end
     end
     local clash = dr.state ~= "x" and L.Conflict(guild, dr)
-    if clash then info = W.Hex(C.orange) .. L.ClashText(dr, clash) .. "|r " .. people .. "." end
+    if clash then info = W.Hex(C.orange) .. L.ClashText(dr, clash) .. "|r " .. people .. "."; self.infoExtra = nil end
     if dr.state == "x" then
         info = W.Hex(C.red) .. (dr.sby and Tf("Tirage annulé par %s.", GBW.Short(dr.sby)) or Tr("Tirage annulé.")) .. "|r " .. info
     elseif (dr.done or 0) > 0 and L.undo == dr.id then
         info = W.Hex(C.orange) .. L.PaidText(dr, true) .. "|r"
+        self.infoExtra = nil
     elseif (dr.done or 0) > 0 then info = W.Hex(C.green) .. L.PaidText(dr) .. "|r " .. info end
     self.cInfo:SetText(info)
     for _, t in ipairs({ self.cGain, self.cInfo }) do Show(t, true) end
@@ -3664,7 +4723,8 @@ function L:RefreshResult(guild, dr)
     local flags = {}
     if jack then for _, f in ipairs(dr.flags or {}) do flags[#flags + 1] = L.FlagText(f) end end
     local y = self.top + 134 + 8
-    local room = (self.root:GetHeight() or 400) - y - 8 - 44 - 8 - 24 - 2 * 28
+    local room = wd and ((self.root:GetHeight() or 400) - self.top - 300 - 8 - 44 - 8)
+        or ((self.root:GetHeight() or 400) - y - 8 - 44 - 8 - 24 - 2 * 28)
     local fh = self:SetFlags(flags, math.max(1, math.min(3, math.floor((room - 8) / 17))))
     local bottom = 8 + 44 + 8
     if fh > 0 then
@@ -3673,8 +4733,14 @@ function L:RefreshResult(guild, dr)
         self.flags:SetPoint("BOTTOMRIGHT", -PAD, bottom)
         bottom = bottom + fh + 8
     end
-    self.tbl:Place(PAD, -y, bottom)
-    Show(self.tbl.well or self.tbl.host, true)
+    if wd then
+        self:WheelShow("draw", bottom)
+        self:DrawCards(dr)
+        self:WheelDraw(dr, wd, rolling)
+    else
+        self.tbl:Place(PAD, -y, bottom)
+        Show(self.tbl.well or self.tbl.host, true)
+    end
     self:Layout()
     -- ses participants, tels qu'au tirage
     local players, outs = dr.players or {}, dr.out or {}
@@ -3733,10 +4799,88 @@ function L:RefreshPast(draws)
     self.pastSum:SetText(s .. "      " .. W.Hex(C.faint) .. Tr("clic sur un tirage pour le revoir") .. "|r")
 end
 
+-- (3.2.0) le classement : le podium des trois premiers (son apparition quand il vient de se montrer), le top
+-- 10, ta place, la ligne du bas
+function L:RefreshRank(guild)
+    local r = L.Ranking(guild)
+    local list = r.list
+    for i, p in ipairs(list) do p.place = i end
+    local top = {}
+    for i = 1, math.min(10, #list) do top[i] = list[i] end
+    local key = "r|" .. L.ver .. "|" .. #list .. "|" .. r.lines .. "|" .. r.cancelled .. "|" .. ns.Lang()
+    -- (le tableau garde où on l'a fait défiler : dans une petite fenêtre, six lignes se voient)
+    if L.key ~= key then self.rank.list:SetData(top, true); L.key = key else self.rank.list:Update() end
+    -- (rien à montrer : aucun tirage gagné, ou seulement des tirages anciens dont on ne connaît pas le gagnant ;
+    -- le message sur le podium, ou dans le tableau sans lui)
+    local none = (#list > 0 and "") or Tr((r.lines > 0) and "Aucun gagnant connu pour l'instant." or "Aucun tirage gagné pour l'instant.")
+    local pod = self.podium
+    if pod then
+        pod:Fit()                               -- (aussi à chaque fois : la fenêtre a pu changer de taille caché)
+        pod:Fill(list, L.WinnerColor, UI.V.gold.Coin)
+        self.podEmpty:SetText(none)
+        Show(self.podEmpty, #list == 0)
+        self.rank.empty:SetText("")
+    else
+        self.rank.empty:SetText(none)
+    end
+    -- ta place : dans le top 10, ta ligne est éclairée ; plus loin, elle est dite dessous
+    local me, mine = GBW.Me(), nil
+    for _, p in ipairs(list) do if p.key == me then mine = p end end
+    -- (vide, la ligne de ta place ne prend pas de place : le tableau descend jusqu'en bas)
+    local t, say = self.rank, ""
+    if #list > 0 and not mine then say = Tr("Tu n'as encore rien gagné aux loteries.")
+    elseif mine and mine.place > 10 then
+        local n = W.Hex(C.text)
+        say = Tf(W.One(mine.wins) and "Ta place : %s sur %s, %s victoire, %s" or "Ta place : %s sur %s, %s victoires, %s",
+            n .. L.Nth(mine.place) .. "|r", W.Group(#list), n .. W.Group(mine.wins) .. "|r", n .. UI.V.gold.Coin(mine.total) .. "|r")
+    end
+    t.me:SetText(say)
+    t.line:SetShown(say ~= "")
+    local footH = (say ~= "") and (T.dore and 26 or 30) or 1
+    if t.foot:GetHeight() ~= footH then t.foot:SetHeight(footH); t.list:Layout() end
+    -- la ligne du bas : les tirages, les annulés, les gagnants ; ce qui n'a pas de gagnant connu ; le survol,
+    -- s'il y a quelqu'un à survoler
+    if #list == 0 and r.lines == 0 then self.rankSum:SetText(""); return end
+    local n = W.Hex(C.text)
+    local s = Tf(W.One(r.lines) and "%s tirage" or "%s tirages", n .. W.Group(r.lines) .. "|r")
+    if r.cancelled > 0 then s = Tf(W.One(r.cancelled) and "%s et %s annulé" or "%s et %s annulés", s, W.Group(r.cancelled)) end
+    if #list > 0 then s = Tf(W.One(#list) and "%s, %s gagnant" or "%s, %s gagnants différents", s, n .. W.Group(#list) .. "|r") end
+    if r.unknown >= 10000 then s = s .. "      " .. Tf("%s de tirages sans gagnant connu", L.Po(r.unknown)) end
+    if #list > 0 then s = s .. "      " .. W.Hex(C.faint) .. Tr("survol d'un joueur pour voir son détail") .. "|r" end
+    self.rankSum:SetText(s)
+end
+
 -- ---------------------------------------------------------------------------
 -- L'anglais de chaque texte de la loterie (la clé : le texte français)
 -- ---------------------------------------------------------------------------
 ns.AddEN({
+    -- (3.2.0) la roue du jackpot
+    ["Liste"] = "List",
+    ["Roue"] = "Wheel",
+    ["Loupe"] = "Magnifier",
+    ["Rejouer"] = "Replay",
+    ["Remis"] = "Paid",
+    ["À remettre"] = "To pay",
+    ["Annulé"] = "Cancelled",
+    ["par %s"] = "by %s",
+    ["le %s"] = "on %s",
+    ["pas encore coché"] = "not ticked yet",
+    ["plus gros don : %s, %s"] = "biggest gift: %s, %s",
+    -- (3.2.0) le classement des gagnants
+    ["Classement"] = "Ranking",
+    ["Victoires"] = "Wins",
+    ["Total gagné"] = "Total won",
+    ["Plus gros lot"] = "Biggest prize",
+    ["Dernière victoire"] = "Last win",
+    ["Ta place : %s sur %s, %s victoire, %s"] = "Your place: %s of %s, %s win, %s",
+    ["Ta place : %s sur %s, %s victoires, %s"] = "Your place: %s of %s, %s wins, %s",
+    ["Tu n'as encore rien gagné aux loteries."] = "You have not won a lottery yet.",
+    ["Aucun tirage gagné pour l'instant."] = "No draw won yet.",
+    ["%s, %s gagnant"] = "%s, %s winner",
+    ["%s, %s gagnants différents"] = "%s, %s different winners",
+    ["%s de tirages sans gagnant connu"] = "%s from draws with no known winner",
+    ["Aucun gagnant connu pour l'instant."] = "No known winner yet.",
+    ["survol d'un joueur pour voir son détail"] = "hover a player to see the details",
     -- un don fait pendant un jackpot, dans l'infobulle de l'historique (2.19.2, L.GiftText)
     ["Donné pendant le jackpot en cours, lancé par %s."] = "Given during the current jackpot, started by %s.",
     ["Donné pendant le jackpot lancé par %s le %s."] = "Given during the jackpot %s started on %s.",

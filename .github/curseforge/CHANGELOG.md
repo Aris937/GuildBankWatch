@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.2.0
+
+New in the Lottery: a winners' Ranking, and a jackpot wheel with a magnifier and draw replays.
+
+Nouveau dans la Loterie : le Classement des gagnants, et la roue du jackpot avec sa loupe et le replay des tirages.
+
 ## 3.1.0
 
 The Simple theme redone, sharper and smoother. The total won through lotteries shown at the top of past draws.
