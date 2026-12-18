@@ -912,6 +912,8 @@ function L.Finish(guild, late)
     -- chacun les demande quand il en a besoin, L.AskGifts)
     local spin = L.Spins(dr) and L.InTime(guild, dr)
     L.Changed(dr, spin, spin and L.InTime(guild, dr, true))
+    -- (3.3.0) sa liste, pour les trophées des autres officiers : notre résumé des listes après le défilement
+    C_Timer.After(L.ROLL + 5, function() L.SayListsAll() end)
     L.mode, L.shown = "result", dr.id
     if L.root and L.root:IsVisible() then C_Timer.After(0, function() UI:Refresh() end) end
     GBW.ScheduleRefresh()
@@ -1049,6 +1051,30 @@ local function Want(dr)
     return math.max(1, math.min(3, dr.rules and dr.rules.winners or 3, dr.n or 3))
 end
 
+-- (3.3.0) La liste des joueurs d'un tirage, telle que le registre la garde et que les officiers se l'échangent :
+-- « nom:donné:tickets » par joueur (le nom sans royaume, donné en pc), rangés, séparés par des virgules. nil si
+-- elle n'est pas complète : celle d'un tirage fait ici l'est ; une reçue, quand ses tickets font le total du
+-- tirage et que ceux qui en ont font son nombre de participants.
+local function ListOf(dr)
+    local ps = dr.players
+    if dr.kind ~= "j" or not ps or #ps == 0 then return nil end
+    local items, seen, sum, n, gold = {}, {}, 0, 0, 0
+    for _, p in ipairs(ps) do
+        local name = Base(p.key)
+        if seen[name] then return nil end
+        seen[name] = true
+        local tk, gv = math.floor(p.tickets or 0), math.floor(math.max(0, p.given or 0))
+        sum, gold = sum + tk, gold + gv
+        if tk >= 1 then n = n + 1 end
+        items[#items + 1] = name .. ":" .. string.format("%.0f", gv) .. ":" .. string.format("%.0f", tk)
+    end
+    if n == 0 or (not dr.here and (sum ~= dr.tickets or n ~= dr.n or (dr.pot and gold ~= dr.pot))) then return nil end
+    table.sort(items)
+    return table.concat(items, ",")
+end
+L.ListOf = ListOf
+local listTried = setmetatable({}, { __mode = "k" })   -- [tirage] = ses joueurs quand sa liste n'était pas complète
+
 -- Les tirages gardés, au registre. Un tirage qui a tous ses gagnants fait foi pour ses lots ; à un
 -- tirage de la loterie d'avant à qui il en manque (un message perdu, un tirage reçu de nouveau en
 -- morceaux juste avant de sortir des 60 gardés), ses lots ne font jamais baisser la ligne, et la ligne
@@ -1089,6 +1115,13 @@ function L.Book(d)
                 for _, x in ipairs(dr.winners) do keys[#keys + 1] = x.key end
                 table.sort(keys)
                 e.w = { a = a, k = keys, h = whole or nil }
+            end
+            -- (3.3.0) la liste de ses joueurs, pour les trophées : seulement complète. Celle d'un tirage fait ici fait
+            -- foi (ph) ; une autre ne remplace pas celle qui est là. Rien n'est refait quand elle y est déjà.
+            if dr.players and not e.ph and (dr.here or not e.p) and listTried[dr] ~= #dr.players then
+                local list = ListOf(dr)
+                if list and (e.p ~= list or dr.here) then e.p, e.ph = list, dr.here or nil
+                elseif not list then listTried[dr] = #dr.players end
             end
         end
     end
@@ -1779,6 +1812,262 @@ function L.Messages(entries)
     return out
 end
 
+-- (3.3.0) Les listes des joueurs, pour les trophées (e.p, L.Book). Les officiers se les échangent comme les
+-- gagnants : le résumé des listes d'une période (« S~période~listes~empreinte », dit avec les autres résumés), sa
+-- demande (« M~période »), la réponse : les tirages de la période dont on a la liste (« I~période~id,id… ») ; la
+-- liste d'un tirage qu'on n'a pas, demandée à qui l'a (« X~id ») et reçue en morceaux d'au plus 150 octets
+-- (« L~id~tickets~participants~morceau~morceaux~nom:donné:tickets,… »). Une version d'avant ignore ces messages.
+local pHash = {}               -- [id] = { p = la liste, h = son empreinte } (une liste ne change presque jamais)
+local function PHash(id, e)
+    local c = pHash[id]
+    if c and c.p == e.p then return c.h end
+    local h = Hash(id .. ":" .. e.p)
+    pHash[id] = { p = e.p, h = h }
+    return h
+end
+local function PMonths(d)
+    L.Book(d)
+    local out = {}
+    for id, e in pairs(d.book) do
+        if e.p and not e.x then
+            local k = MonthOf(id)
+            local m = out[k]
+            if not m then m = { 0, 0 }; out[k] = m end
+            m[1] = m[1] + 1
+            m[2] = (m[2] + PHash(id, e)) % 4294967296
+        end
+    end
+    return out
+end
+L.PMonths = PMonths
+
+-- toutes nos listes en un mot (pour ne redire notre résumé que s'il a changé)
+function L.PDigestKey(d)
+    local n, h = 0, 0
+    for k, m in pairs(PMonths(d)) do n = n + m[1]; h = (h + m[2] * 31 + k) % 4294967296 end
+    return string.format("%.0f~%.0f", n, h)
+end
+
+-- nos résumés de listes, en entrées « S »
+function L.ListSums(d)
+    local out = {}
+    for k, m in pairs(PMonths(d)) do out[#out + 1] = string.format("S~%.0f~", k) .. Sig(m) end
+    table.sort(out)
+    return out
+end
+
+-- les tirages d'une période dont on a la liste, en entrées « I »
+function L.ListIds(d, k)
+    L.Book(d)
+    local ids = {}
+    for id, e in pairs(d.book) do if e.p and not e.x and MonthOf(id) == k then ids[#ids + 1] = id end end
+    table.sort(ids)
+    local out = {}
+    Pack(out, "I", string.format("%.0f", k), ids)
+    return out
+end
+
+-- la liste d'un tirage, en entrées « L » (ses tickets et ses participants d'abord, pour la vérifier à l'arrivée)
+function L.ListEntries(d, id)
+    local e = d.book[id]
+    if not e or not e.p then return {} end
+    local items, sum, n = Split(e.p, ","), 0, 0
+    for _, x in ipairs(items) do
+        local tk = tonumber(x:match(":(%d+)$")) or 0
+        sum = sum + tk
+        if tk >= 1 then n = n + 1 end
+    end
+    local parts, cur, size = {}, {}, 0
+    for _, x in ipairs(items) do
+        if size + #x + 1 > 150 and #cur > 0 then parts[#parts + 1] = table.concat(cur, ","); cur, size = {}, 0 end
+        cur[#cur + 1] = x
+        size = size + #x + 1
+    end
+    if #cur > 0 then parts[#parts + 1] = table.concat(cur, ",") end
+    local out = {}
+    for k, s in ipairs(parts) do
+        out[#out + 1] = table.concat({ "L", id, string.format("%.0f", sum), string.format("%.0f", n), k, #parts, s }, "~")
+    end
+    return out
+end
+
+-- Les trophées de la loterie, depuis le registre (3.3.0). Les exploits restent au premier qui les réussit ; ceux
+-- qui les refont après sont listés dans l'ordre. Les records sont au meilleur ; à égalité, au premier qui y est
+-- arrivé. Et pour chaque joueur, ce que dit sa carte. Les lignes annulées n'y sont pas ; ce qui vient des mises
+-- ne compte que les tirages dont la liste est connue (lists sur lines). « D'affilée » : deux lignes qui se
+-- suivent dans le registre, par heure ; une ligne sans gagnant connu coupe la suite. Gardé tant que le registre
+-- ne change pas (L.ver).
+L.CENT = 100                     -- tirages joués pour « Le centenaire »
+L.TROPHIES = { "triple", "double", "holdup", "first", "hundred", "lot", "luck", "patron", "profit", "loyal", "stake", "unlucky" }
+local function ParseList(s)
+    local list, total, n = {}, 0, 0
+    for name, gv, tk in s:gmatch("([^,:]+):(%d+):(%d+)") do
+        local key = GBW.FullName(name)
+        gv, tk = tonumber(gv), tonumber(tk)
+        list[#list + 1] = { key = key, given = gv, tickets = tk }
+        total = total + tk
+        if tk >= 1 then n = n + 1 end
+    end
+    list.total, list.n = total, n
+    return list
+end
+local parsed, parsedN = {}, 0  -- [la liste] = elle, lue (500 au plus, puis tout est relu)
+local function Parsed(s)
+    local list = parsed[s]
+    if list then return list end
+    if parsedN >= 500 then parsed, parsedN = {}, 0 end
+    list = ParseList(s)
+    parsed[s], parsedN = list, parsedN + 1
+    return list
+end
+local trophied = {}
+function L.Trophies(guild)
+    local d = L.Data(guild)
+    if trophied.d == d and trophied.ver == L.ver then return trophied.r end
+    L.Book(d)
+    local lines = {}
+    for id, e in pairs(d.book) do
+        if not e.x then lines[#lines + 1] = { id = id, t = tonumber(id:match("^(%d+)")) or 0, e = e } end
+    end
+    table.sort(lines, function(x, y) if x.t ~= y.t then return x.t < y.t end return x.id < y.id end)
+    local P, all = {}, {}
+    local function Of(key)
+        local p = P[key]
+        if not p then
+            p = { key = key, played = 0, playedAt = 0, staked = 0, stakedAt = 0, tickets = 0, ticketsAt = 0, wins = 0,
+                won = 0, wonL = 0, wonLAt = 0, wonAt = 0, best = 0, bestAt = 0, last = 0, stake = 0, stakeAt = 0, chance = 0, streak = 0,
+                from = 0, run = 0 }
+            P[key] = p
+            all[#all + 1] = p
+        end
+        return p
+    end
+    local ex = { triple = {}, double = {}, holdup = {}, first = {}, hundred = {} }
+    local done = { triple = {}, double = {}, holdup = {}, hundred = {} }
+    local function Did(id, key, item)
+        if done[id][key] then return end
+        done[id][key] = true
+        item.key = key
+        ex[id][#ex[id] + 1] = item
+    end
+    local lists, prev = 0, nil
+    local price = {}                -- [tirage gardé] = le prix de son ticket, en po
+    for _, dr in ipairs(d.draws) do if dr.rules and dr.rules.price then price[dr.id] = dr.rules.price end end
+    for _, ln in ipairs(lines) do
+        local e, t = ln.e, ln.t
+        local winners = {}
+        if e.w and #e.w.k > 0 then
+            local share = math.min(e.w.a, e.a) / #e.w.k
+            for _, key in ipairs(e.w.k) do
+                local p = Of(key)
+                winners[key] = share
+                p.wins, p.won, p.wonAt, p.last = p.wins + 1, p.won + share, t, math.max(p.last, t)
+                if share > p.best then p.best, p.bestAt, p.bestId = share, t, ln.id end
+                if prev and prev[key] then p.streak = p.streak + 1 else p.streak, p.from = 1, t end
+                if p.streak > p.run then p.run = p.streak end
+                if p.streak == 2 then Did("double", key, { t1 = p.from, t2 = t }) end
+                if p.streak == 3 then Did("triple", key, { t1 = p.from, t2 = t }) end
+            end
+            if ln == lines[1] then ex.first[1] = { key = e.w.k[1], t1 = t, a = share } end
+        end
+        if e.p then
+            local list = Parsed(e.p)
+            if list.total > 0 then
+                lists = lists + 1
+                ln.n = list.n
+                for _, q in ipairs(list) do
+                    local p = Of(q.key)
+                    if q.tickets >= 1 then
+                        if p.played == 0 then p.firstAt = t end
+                        p.played, p.playedAt = p.played + 1, t
+                        p.chance = p.chance + q.tickets / list.total
+                        if p.played == L.CENT then Did("hundred", q.key, { t1 = t }) end
+                        p.tickets, p.ticketsAt = p.tickets + q.tickets, t
+                    end
+                    if q.given > 0 then
+                        p.staked, p.stakedAt = p.staked + q.given, t
+                        if q.given > p.stake then p.stake, p.stakeAt = q.given, t end
+                    end
+                    if winners[q.key] then p.wonL, p.wonLAt = p.wonL + winners[q.key], t end
+                    if winners[q.key] and q.tickets >= 1 then
+                        local c = q.tickets / list.total
+                        if not p.luck or c < p.luck then p.luck, p.luckAt, p.luckT, p.luckOf = c, t, q.tickets, list.total end
+                        if q.tickets == 1 and list.total > list.n then Did("holdup", q.key, { t1 = t, of = list.total, a = q.given, price = price[ln.id] }) end
+                    end
+                end
+            end
+        end
+        prev = (e.w and #e.w.k > 0) and winners or nil
+    end
+    -- (le nombre de participants du tirage du plus gros lot de chacun, quand sa liste est connue)
+    local nOf = {}
+    for _, ln in ipairs(lines) do if ln.n then nOf[ln.id] = ln.n end end
+    for _, p in ipairs(all) do
+        p.profit = p.wonL - p.staked     -- (seulement les tirages dont la liste est connue : gains et mises des mêmes)
+        p.profitAt = math.max(p.wonLAt, p.stakedAt)
+        p.bestN = p.bestId and nOf[p.bestId] or nil
+    end
+    local me = GBW.Me and GBW.Me() or nil
+    -- un record : les joueurs qui y entrent, rangés (le meilleur, puis le premier arrivé, puis le nom) ; les cinq
+    -- premiers et la place de celui qui regarde
+    local function Record(id, keep, value, at, low)
+        local list = {}
+        for _, p in ipairs(all) do if keep(p) then list[#list + 1] = p end end
+        table.sort(list, function(x, y)
+            local a, b = value(x), value(y)
+            if a ~= b then if low then return a < b end return a > b end
+            if at(x) ~= at(y) then return at(x) < at(y) end
+            return x.key < y.key
+        end)
+        local r = { id = id, kind = "record", board = {}, count = #list }
+        for i, p in ipairs(list) do
+            if i <= 5 then r.board[i] = p end
+            if p.key == me then r.mine = { rank = i, p = p } end
+        end
+        r.holder = list[1]
+        return r
+    end
+    local out = {}
+    for _, id in ipairs({ "triple", "double", "holdup", "first", "hundred" }) do
+        local list = ex[id]
+        local r = { id = id, kind = "exploit", count = #list }
+        if #list > 0 then
+            r.holder, r.others = list[1], {}
+            for i = 2, #list do r.others[#r.others + 1] = list[i] end
+            if id == "first" then r.once = true end
+        end
+        out[id] = r
+    end
+    out.lot = Record("lot", function(p) return p.best > 0 end, function(p) return p.best end, function(p) return p.bestAt end)
+    out.luck = Record("luck", function(p) return p.luck ~= nil end, function(p) return p.luck end, function(p) return p.luckAt end, true)
+    out.patron = Record("patron", function(p) return p.staked > 0 end, function(p) return p.staked end, function(p) return p.stakedAt end)
+    out.profit = Record("profit", function(p) return p.played > 0 end, function(p) return p.profit end, function(p) return p.profitAt end)
+    out.loyal = Record("loyal", function(p) return p.played > 0 end, function(p) return p.played end, function(p) return p.playedAt end)
+    out.stake = Record("stake", function(p) return p.stake > 0 end, function(p) return p.stake end, function(p) return p.stakeAt end)
+    out.unlucky = Record("unlucky", function(p) return p.wins == 0 and p.tickets > 0 end, function(p) return p.tickets end, function(p) return p.ticketsAt end)
+    local r = { by = out, players = P, lines = #lines, lists = lists }
+    trophied.d, trophied.ver, trophied.r = d, L.ver, r
+    return r
+end
+
+-- ce que dit la carte d'un joueur : ses chiffres, sa place au classement, ses trophées (détenus) et les exploits
+-- qu'il a refaits après leur détenteur (avec son rang : 2 pour le deuxième à l'avoir réussi)
+function L.Card(guild, key)
+    local tr = L.Trophies(guild)
+    local p = tr.players[key]
+    local card = { key = key, p = p, lists = tr.lists, lines = tr.lines, held = {}, redone = {} }
+    local ranking = L.Ranking(guild).list
+    for i, x in ipairs(ranking) do if x.key == key then card.rank, card.of = i, #ranking end end
+    for _, id in ipairs(L.TROPHIES) do
+        local t = tr.by[id]
+        if t.holder and t.holder.key == key then card.held[#card.held + 1] = id
+        elseif t.others then
+            for i, o in ipairs(t.others) do if o.key == key then card.redone[#card.redone + 1] = { id = id, rank = i + 1 } end end
+        end
+    end
+    return card
+end
+
 -- ce joueur a-t-il un addon qui comprend la loterie (2.6.0 ou plus) ; jackpot : le jackpot (2.8.0 ou plus)
 function L.Speaks(guild, name, jackpot)
     local v = guild.vers and guild.vers[name]
@@ -1859,13 +2148,69 @@ local told, pulled = {}, {}
 -- (3.2.0) le résumé de nos gagnants dit à chaque officier, ses périodes déjà demandées ; les gagnants
 -- reçus d'une ligne qu'on n'a pas encore (elle arrive d'ordinaire juste avant), gardés le temps de la session
 local toldW, pulledW, waitingW, waitingN = {}, {}, {}, 0
--- notre résumé, à un officier (et celui de nos gagnants, qu'une version d'avant ignore)
+-- (3.3.0) le résumé de nos listes dit à chaque officier, ses périodes déjà demandées ; les listes que nous lui
+-- avons demandées (chacune une fois toutes les 4 minutes)
+local toldP, pulledP, wantedP = {}, {}, {}      -- (wantedP : [tirage] = GetTime(), sa liste demandée)
+local retried = {}                               -- [tirage] = combien de fois sa liste a été redemandée
+local askedOf = {}                               -- [tirage] = l'officier à qui sa liste a été demandée
+-- un officier qui comprend les listes (3.3.0 ou plus)
+function L.Lists(guild, name)
+    local v = guild and guild.vers and guild.vers[name]
+    local a, b = (v or ""):match("^(%d+)%.(%d+)%.%d+$")
+    a, b = tonumber(a), tonumber(b)
+    return a ~= nil and (a > 3 or (a == 3 and b >= 3))
+end
+-- le tirage a-t-il été fait par cet officier (son nom est la fin de l'identifiant du tirage, DrawId)
+local function Drawer(id, sender)
+    local tail = id:match("%.(%w*)$")
+    local name = (Base(sender):gsub("[^%w]", ""))
+    return tail ~= nil and tail ~= "" and tail == name:sub(1, 16)
+end
+-- notre résumé, à un officier (et ceux de nos gagnants et de nos listes, qu'une version d'avant ignore)
 local function SayBook(d, name)
     told[name] = L.DigestKey(d)
     toldW[name] = L.WDigestKey(d)
     local out = L.MonthEntries(d)
     for _, e in ipairs(L.WinnerSums(d)) do out[#out + 1] = e end
+    if L.Lists(GBW:GetGuild(), name) then
+        toldP[name] = L.PDigestKey(d)
+        for _, e in ipairs(L.ListSums(d)) do out[#out + 1] = e end
+    end
     Post(out, name, true)
+end
+-- le résumé de nos listes seul, à un officier
+local function SayLists(d, name)
+    toldP[name] = L.PDigestKey(d)
+    Post(L.ListSums(d), name, true)
+end
+-- (3.3.0) des listes demandées à un officier, toujours pas là : leurs périodes lui sont redemandées (il redit
+-- lesquelles il a, et elles sont redemandées), trois fois au plus par tirage
+L.LIST_RETRY = 300
+function L.ListRetry(who, ids)
+    local guild = GBW:GetGuild()
+    if not guild or not GBW.Viewer() or not (GBW.Online and GBW.Online(who)) then return end
+    local d, months, out = L.Data(guild), {}, {}
+    for _, xid in ipairs(ids) do
+        local e = d.book[xid]
+        if e and not e.p and (retried[xid] or 0) < 3 then
+            retried[xid] = (retried[xid] or 0) + 1
+            local k = MonthOf(xid)
+            if k and not months[k] then months[k] = true; out[#out + 1] = string.format("M~%.0f", k) end
+        end
+    end
+    table.sort(out)
+    if #out > 0 then Post(out, who, true) end
+end
+-- (3.3.0) après un tirage fait ici : le résumé de nos listes à chaque officier connecté qui ne l'a pas ; qui n'a
+-- pas la liste du tirage la demande
+function L.SayListsAll()
+    local guild = GBW:GetGuild()
+    if not guild or not GBW.Viewer() then return end
+    local d = L.Data(guild)
+    local key = L.PDigestKey(d)
+    for _, name in ipairs(GBW.OnlineViewers and GBW.OnlineViewers() or {}) do
+        if L.Lists(guild, name) and toldP[name] ~= key then SayLists(d, name) end
+    end
 end
 -- le résumé de nos gagnants seul, à un officier
 local function SayWinners(d, name)
@@ -1946,6 +2291,70 @@ end
 local answered = {}             -- [qui|tirage] = GetTime() : ses participants lui ont été envoyés
 local warned = {}               -- [tirage] = true : déjà dit dans la discussion
 
+-- (3.3.0) Un morceau de la liste d'un tirage, reçu d'un officier (f : L~id~tickets~participants~morceau~morceaux~
+-- noms) ; vrai quand la liste entière entre au registre. Les morceaux attendent dix minutes au plus (50 listes au
+-- plus à la fois). La liste n'entre qu'entière et juste : chaque nom valide et une seule fois, ses tickets font le
+-- total annoncé, ceux qui en ont font le nombre de participants, les gagnants connus d'un tirage complet y sont
+-- avec au moins un ticket, et elle va avec le tirage si on l'a. Celle d'un tirage fait ici n'est jamais
+-- remplacée. Celle de l'officier qui a fait le tirage fait foi : elle remplace toute autre ; celle d'un autre
+-- officier n'entre que si on l'a demandée et qu'on n'en a aucune (e.pd : la liste vient de qui a fait le tirage).
+local partsP, partsN = {}, 0
+local laterX, laterN = {}, 0      -- [qui|tirage] = GetTime() : sa liste, à demander quand sa ligne arrive (dix minutes)
+function L.ListIn(d, sender, id, f, held)
+    local e = d.book[id]
+    local tickets, n, k, of = tonumber(f[3]), tonumber(f[4]), tonumber(f[5]), tonumber(f[6])
+    if not (e and not e.ph and tickets and n and k and of and tickets % 1 == 0 and n % 1 == 0 and k % 1 == 0 and of % 1 == 0
+        and n >= 1 and n <= 5000 and tickets >= n and tickets <= 10000000 and of >= 1 and of <= 200 and k >= 1 and k <= of) then
+        return false
+    end
+    local now, key = GetTime(), sender .. "|" .. id
+    local buf = partsP[key]
+    if buf and (buf.tickets ~= tickets or buf.n ~= n or buf.of ~= of or now - buf.at > 600) then
+        partsP[key], partsN, buf = nil, partsN - 1, nil
+    end
+    if not buf then
+        if partsN >= 50 then
+            for k2, b in pairs(partsP) do if now - b.at > 600 then partsP[k2], partsN = nil, partsN - 1 end end
+            if partsN >= 50 then return false end
+        end
+        buf = { tickets = tickets, n = n, of = of, got = 0, s = {}, at = now }
+        partsP[key], partsN = buf, partsN + 1
+    end
+    if not buf.s[k] then buf.s[k], buf.got = f[7], buf.got + 1 end
+    if buf.got < of then return false end
+    partsP[key], partsN = nil, partsN - 1
+    local items, seen, sum, count, has, gold = {}, {}, 0, 0, {}, 0
+    for i = 1, of do
+        for _, x in ipairs(Split(buf.s[i], ",")) do
+            local name, gv, tk = x:match("^(.+):(%d+):(%d+)$")
+            local pk = KeyOf(name)
+            gv, tk = tonumber(gv), tonumber(tk)
+            if not pk or seen[pk] or not gv or gv > 1e11 or tk > 10000000 or #items >= 5000 then return false end
+            seen[pk] = true
+            sum, gold = sum + tk, gold + gv
+            if tk >= 1 then count, has[pk] = count + 1, true end
+            items[#items + 1] = Base(pk) .. ":" .. string.format("%.0f", gv) .. ":" .. string.format("%.0f", tk)
+        end
+    end
+    if sum ~= tickets or count ~= n then return false end
+    if e.w and e.w.h then for _, wk in ipairs(e.w.k) do if not has[wk] then return false end end end
+    if held and (held.tickets ~= tickets or held.n ~= n) then return false end
+    table.sort(items)
+    local s = table.concat(items, ",")
+    if held and held.kind == "j" and held.pot and gold ~= held.pot then return false end
+    local drawer = Drawer(id, sender)
+    local mine = held and ListOf(held)
+    if mine and mine ~= s and not drawer then return false end
+    if e.p == s then
+        if drawer and not e.pd then e.pd = true end
+        return false
+    end
+    if e.p and not drawer then return false end
+    if not e.p and not drawer and not (wantedP[id] and GetTime() - wantedP[id] < 900 and askedOf[id] == sender) then return false end
+    e.p, e.pd = s, drawer or nil
+    return true
+end
+
 -- un tirage reçu (jackpot ou loterie d'avant), contrôlé ; nil s'il ne tient pas
 local function Received(f, now, j)
     local id = f[2]
@@ -1991,6 +2400,7 @@ function GBW.TakeDraws(sender, text)
     local repliedQ = false
     local theirs, asked = nil, nil                  -- (3.1.0) ses résumés de période ; les périodes qu'il demande
     local theirsW, askedW = nil, nil                -- (3.2.0) ses résumés de gagnants ; les périodes qu'il demande
+    local theirsP, askedP, wantX, askedX = nil, nil, nil, nil   -- (3.3.0) ses résumés de listes, ses demandes
     local from = Base(sender)                     -- (qui envoie)
     for e in (text .. "^"):gmatch("([^%^]*)%^") do
         local f = Split(e, "~")
@@ -2204,6 +2614,40 @@ function GBW.TakeDraws(sender, text)
                     end
                 end
             end
+        elseif tag == "S" and #f == 4 then
+            -- (3.3.0) le résumé des listes d'une période du registre d'un officier
+            local k, n, h = tonumber(f[2]), tonumber(f[3]), tonumber(f[4])
+            if k and n and h and k % 1 == 0 and n % 1 == 0 and h % 1 == 0 and k >= 0 and k < 1e6 and n >= 1
+                and n <= L.BOOK_MAX and h >= 0 and h < 4294967296 then
+                theirsP = theirsP or {}
+                theirsP[k] = L.Sig({ n, h })
+            end
+        elseif tag == "M" and #f == 2 then
+            -- (3.3.0) les tirages d'une période dont on a la liste, demandés
+            local k = tonumber(f[2])
+            if k and k % 1 == 0 and k >= 0 and k < 1e6 then askedP = askedP or {}; askedP[k] = true end
+        elseif tag == "I" and #f == 3 then
+            -- (3.3.0) les tirages d'une période dont il a la liste : ceux dont la ligne est là sans liste, demandés ;
+            -- ceux dont la ligne n'est pas encore là (elle arrive d'ordinaire juste après), demandés à son arrivée
+            local k = tonumber(f[2])
+            if k and k % 1 == 0 and k >= 0 and k < 1e6 then
+                for _, x in ipairs(Split(f[3], ",")) do
+                    if #x <= 40 and x:find("^%d+%.%w*$") and MonthOf(x) == k then
+                        local e = d.book[x]
+                        if e and not e.x and (not e.p or (not e.ph and not e.pd and Drawer(x, sender))) then wantX = wantX or {}; wantX[x] = true
+                        elseif not e and laterN < 500 and not laterX[sender .. "|" .. x] then
+                            laterX[sender .. "|" .. x], laterN = GetTime(), laterN + 1
+                        end
+                    end
+                end
+            end
+        elseif tag == "X" and #f == 2 and id then
+            -- (3.3.0) la liste d'un tirage, demandée
+            askedX = askedX or {}
+            askedX[id] = true
+        elseif tag == "L" and #f == 7 and id then
+            -- (3.3.0) un morceau de la liste d'un tirage
+            if L.ListIn(d, sender, id, f, byId[id]) then changed = true end
         elseif tag == "T" and (#f == 5 or #f == 6) and id then
             -- (3.1.0) une ligne du registre : ses lots, la révision de son état, son état ; l'heure du tirage
             -- est dans son id
@@ -2289,6 +2733,83 @@ function GBW.TakeDraws(sender, text)
         table.sort(want)
         if #want > 0 then Post(want, sender, true) end
         if differ and toldW[sender] ~= L.WDigestKey(d) then SayWinners(d, sender) end
+    end
+    -- (3.3.0) les listes : celles qu'il demande (chacune une fois toutes les 4 minutes, 20 par message au plus) ;
+    -- les tirages d'une période dont on a la liste (une fois par minute) ; ceux dont il a la liste et pas nous,
+    -- demandés (chacun une fois toutes les 4 minutes) ; les périodes d'un résumé qui ne sont pas les nôtres,
+    -- demandées (une fois pour ce résumé), et notre résumé redit (une fois tant qu'il ne change pas)
+    if changed then L.Book(d) end
+    if askedX then
+        local out, n, low = {}, 0, ns.RS and ns.RS.Queue
+        for xid in pairs(askedX) do
+            local key, e = sender .. "|X|" .. xid, d.book[xid]
+            if n < 20 and e and e.p and not (answered[key] and GetTime() - answered[key] < 240) then
+                answered[key], n = GetTime(), n + 1
+                if low then ns.RS.Queue(sender, L.Messages(L.ListEntries(d, xid)), "L|" .. xid)
+                else for _, x in ipairs(L.ListEntries(d, xid)) do out[#out + 1] = x end end
+            end
+        end
+        if #out > 0 then Post(out, sender, true) end
+    end
+    if askedP then
+        local out = {}
+        for k in pairs(askedP) do
+            local key = sender .. "|M|" .. k
+            if not (answered[key] and GetTime() - answered[key] < 60) then
+                answered[key] = GetTime()
+                for _, x in ipairs(L.ListIds(d, k)) do out[#out + 1] = x end
+            end
+        end
+        if #out > 0 then Post(out, sender, true) end
+    end
+    if laterN > 0 then
+        local clock = GetTime()
+        for lk, at in pairs(laterX) do
+            local who, xid = lk:match("^(.-)|(.+)$")
+            if clock - at > 600 then laterX[lk], laterN = nil, laterN - 1
+            elseif who == sender and d.book[xid] then
+                laterX[lk], laterN = nil, laterN - 1
+                if not d.book[xid].p then wantX = wantX or {}; wantX[xid] = true end
+            end
+        end
+    end
+    if wantX then
+        local out, ids = {}, {}
+        for xid in pairs(wantX) do
+            if #out < 20 and not (wantedP[xid] and GetTime() - wantedP[xid] < 240) then
+                wantedP[xid], askedOf[xid] = GetTime(), sender
+                out[#out + 1], ids[#ids + 1] = "X~" .. xid, xid
+            end
+        end
+        table.sort(out)
+        if #out > 0 then
+            Post(out, sender, true)
+            local who = sender
+            C_Timer.After(L.LIST_RETRY, function() L.ListRetry(who, ids) end)
+        end
+    end
+    if theirsP then
+        -- (une liste restée en morceaux plus de dix minutes, un message perdu : oubliée, et sa période se
+        -- redemande à ce résumé)
+        local clock = GetTime()
+        for pk, buf in pairs(partsP) do
+            local who, pid = pk:match("^(.-)|(.+)$")
+            if clock - buf.at > 600 then
+                partsP[pk], partsN = nil, partsN - 1
+                if who == sender then pulledP[sender .. "|P|" .. MonthOf(pid)] = nil end
+            end
+        end
+        local mine, want, differ = L.PMonths(d), {}, false
+        for k, sig in pairs(theirsP) do
+            if not mine[k] or L.Sig(mine[k]) ~= sig then
+                differ = true
+                local key = sender .. "|P|" .. k
+                if pulledP[key] ~= sig then pulledP[key] = sig; want[#want + 1] = string.format("M~%.0f", k) end
+            end
+        end
+        table.sort(want)
+        if #want > 0 then Post(want, sender, true) end
+        if differ and toldP[sender] ~= L.PDigestKey(d) then SayLists(d, sender) end
     end
     -- un tirage reçu qui compte une partie des dons d'un des nôtres (tirés sans se connaître) : on le dit
     for _, y in ipairs(fresh) do
@@ -3386,8 +3907,13 @@ function L:Build(parent)
     self.top = T.dore and T.TOOLS_H or 40
     local line = T.dore and -T.TOOLS_H / 2 or -21
     -- en haut : le jackpot ou les tirages passés ; et qui voit cet onglet
-    self.seg = L.Seg(root, { { "now", "Jackpot" }, { "past", "Tirages passés" }, { "rank", "Classement" } }, function(key)
-        L.mode = (key == "past" or key == "rank") and key or "now"
+    -- (3.3.0) les trophées, seulement si le jeu a leurs fichiers (il ne lit un fichier ajouté par une mise à jour
+    -- qu'après un redémarrage, pas au /reload : sans eux, pas de bouton, rien d'autre ne change)
+    local trophyOK = ns.Trophies and ns.TrophyAtlas and ns.Trophies.Ready(root) or false
+    local segs = { { "now", "Jackpot" }, { "past", "Tirages passés" }, { "rank", "Classement" } }
+    if trophyOK then segs[#segs + 1] = { "trophy", "Trophées" } end
+    self.seg = L.Seg(root, segs, function(key)
+        L.mode = (key == "past" or key == "rank" or key == "trophy") and key or "now"
         L.from, L.key = nil, nil
         UI:Refresh()
     end)
@@ -3503,6 +4029,16 @@ function L:Build(parent)
         -- (sur la scène : dans le thème Doré, le puits du podium couvrirait un texte du podium lui-même)
         self.podEmpty = W.Text(self.podium.stage, F.body, T.EMPTY, "CENTER", "OVERLAY")
         self.podEmpty:SetPoint("CENTER", self.podium.stage, "CENTER", 0, 0)
+    end
+    -- (3.3.0) les trophées : le mur (Trophies.lua), la ligne du bas, « Ma carte » à sa droite
+    self.trophy = trophyOK and ns.Trophies.New(root) or nil
+    L.trophy = self.trophy
+    self.trophySum = W.Text(root, F.small, C.muted)
+    if self.trophy then
+        self.trophy.sum = self.trophySum            -- (un trophée découvert : la ligne du bas compte un de moins)
+        self.myCard = W.Button(root, "Ma carte", function() if self.trophy then self.trophy:OpenCard(GBW.Me()) end end,
+            { h = T.dore and 18 or 16, font = F.small, pad = 22 })
+        self.myCard:Hide()
     end
 end
 
@@ -4394,11 +4930,12 @@ end
 function L:Refresh0(guild)
     local PAD = UI.PAD
     local parts = { self.setup, self.act, self.card, self.flags, self.pause, self.tbl.well or self.tbl.host,
-        self.past.well or self.past.host, self.pastSum, self.total, self.rank.well or self.rank.host, self.rankSum }
+        self.past.well or self.past.host, self.pastSum, self.total, self.rank.well or self.rank.host, self.rankSum, self.trophySum }
+    if self.myCard then parts[#parts + 1] = self.myCard end
     for _, c in ipairs(self.cards) do parts[#parts + 1] = c end
     for _, f in ipairs(parts) do f:Hide() end
     -- (le podium n'est caché que s'il doit l'être : caché puis remontré, ses animations repartiraient)
-    if not guild then if self.podium then self.podium:Hide() end; return end
+    if not guild then if self.podium then self.podium:Hide() end; if self.trophy then self.trophy:Hide() end; return end
     local d = L.Data(guild)
     local live = d.live
     if live and not ticker and Mine(live) then L.Arm() end
@@ -4410,8 +4947,11 @@ function L:Refresh0(guild)
     local mode = L.mode
     -- (la question de la validation ne vaut que pour le panneau de départ)
     if mode ~= "now" or live then self.ask:Hide() end
-    self.seg:Set((mode == "past" or L.from == "past") and "past" or ((mode == "rank") and "rank" or "now"))
+    if mode == "trophy" and not self.trophy then L.mode, mode = "now", "now" end
+    self.seg:Set((mode == "past" or L.from == "past") and "past" or ((mode == "rank" or mode == "trophy") and mode or "now"))
     if self.podium then Show(self.podium, mode == "rank") end
+    -- (le mur n'est caché que s'il doit l'être : caché puis remontré, son apparition repartirait)
+    if self.trophy then Show(self.trophy, mode == "trophy") end
     local draws = L.Draws(guild)
     local pastB, label = self.seg.buttons.past, Tf("Tirages passés (%s)", #draws)
     if not T.dore then
@@ -4436,6 +4976,25 @@ function L:Refresh0(guild)
             x = x + w
         end
         self.seg:SetWidth(math.max(1, x))
+    end
+    if mode == "trophy" then
+        -- (3.3.0) le mur des trophées sur toute la place (sans le bandeau du total) ; la ligne du bas et « Ma carte »
+        local tw = self.trophy
+        tw:ClearAllPoints()
+        tw:SetPoint("TOPLEFT", self.root, "TOPLEFT", PAD, -self.top)
+        tw:SetPoint("BOTTOMRIGHT", self.root, "BOTTOMRIGHT", -PAD, 30)
+        self.trophySum:Show()
+        self.trophySum:ClearAllPoints()
+        self.trophySum:SetPoint("BOTTOMLEFT", PAD + 2, 10)
+        self.myCard:ClearAllPoints()
+        self.myCard:SetPoint("BOTTOMRIGHT", self.root, "BOTTOMRIGHT", -PAD, 8)
+        self.myCard:Show()
+        -- (bornée à gauche de « Ma carte » : trop longue, elle se coupe au lieu de passer dessous)
+        self.trophySum:SetPoint("BOTTOMRIGHT", self.myCard, "BOTTOMLEFT", -24, 2)    -- (suit la fenêtre redimensionnée)
+        if self.trophySum.SetWordWrap then self.trophySum:SetWordWrap(false) end
+        self.trophySum:SetJustifyH("LEFT")
+        self.trophySum:SetText(tw:Fill(guild))
+        return
     end
     if mode == "rank" then
         -- (3.2.0) le total en haut ; le podium à gauche, le tableau à droite, la ligne du bas

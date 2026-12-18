@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.3.0
+
+Bug fixes and new trophies to unlock.
+
+Correctifs de bugs et ajout de trophées à débloquer.
+
 ## 3.2.1
 
 Fixed a lottery bug: during the draw, names appeared late.

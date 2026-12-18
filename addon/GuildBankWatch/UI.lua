@@ -116,7 +116,7 @@ local DEFAULT_W, DEFAULT_H = 900, 560
 -- les huit colonnes de Membres tiennent ; Statistiques (2.10.0) : la phrase d'une classe choisie avec
 -- une case du haut et « Tous les membres » tiennent à côté de la recherche, dans le thème Doré
 local MIN_W = 900
-local MIN_H = 460      -- thème Doré : 560, les trois rangées de cartes des Onglets tiennent (posé par Build)
+local MIN_H = 560      -- les trois rangées de cartes des Onglets (Doré) et le mur des trophées (3.3.0) tiennent
 
 -- « 3 objets » dans la langue choisie (Widgets.lua)
 local Plural = W.Plural
@@ -2001,7 +2001,7 @@ local function Build()
     -- (le thème est choisi quand la sauvegarde est lue, après le chargement de ce fichier)
     PAD = T.dore and T.PAD or 14
     UI.PAD = PAD
-    MIN_H = T.dore and 560 or 460
+    MIN_H = 560                                    -- (3.3.0 : le thème Simple aussi, pour le mur des trophées)
     S.period = s.period or S.period
     local f = CreateFrame("Frame", "GuildBankWatchFrame", UIParent)
     frame = f
