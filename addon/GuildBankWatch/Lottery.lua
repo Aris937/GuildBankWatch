@@ -3123,9 +3123,21 @@ end
 
 -- la liste qui défile, calée sur la roue : chaque nom passe quand la flèche passe sa part, le gagnant au
 -- milieu du cadre à l'arrêt (le format de L.Reel, et pos(t) : sa place à t secondes)
+-- (3.2.1) Un nom par part, c'est plus de 500 noms en 8,5 s pour 100 joueurs, 200 par seconde au départ : trop
+-- vite pour être lus, la bande restait vide jusqu'à 5 s (le tirage de 105 joueurs vu en direct). Elle avance
+-- donc d'abord régulièrement, L.PACE noms par seconde, puis, à l'instant où la roue a ralenti à ce rythme (en
+-- moyenne), elle prend exactement sa place : le nom sous la flèche, puis le gagnant à 8,5 s. Calculé du tirage
+-- seul, le même sur chaque machine ; un petit tirage, déjà lisible, suit la roue tout du long.
+L.PACE = 15
 function L.WheelReel(wd, meter)
     local Wh, m, c = ns.Wheel, wd.m, wd.c
     local c0 = math.ceil(Wh.Track(m, c, Wh.Rot(c, 0)))
+    local SP, PACE = Wh.SPIN, L.PACE
+    local function exact(t) return c0 - Wh.Track(m, c, Wh.Rot(c, t)) + 0.5 end
+    -- (la roue fait en moyenne c.d * 3 * u² / SP * n / 360 noms par seconde, u = 1 - t / SP : à ts, PACE)
+    local us = math.sqrt(PACE * SP * 360 / (3 * math.max(1, c.d) * math.max(1, m.n)))
+    local ts = (us < 1) and SP * (1 - us) or 0
+    local ps = exact(ts)
     local names = {}
     for k = 1, m.n do names[k] = m.order[(c0 - (k - 1)) % m.n + 1].name end
     local cw = math.floor(Wh.Track(m, c, Wh.Rot(c, Wh.SPIN)))
@@ -3139,7 +3151,7 @@ function L.WheelReel(wd, meter)
         meter:SetText("")
     end
     return { names = names, n = m.n, last = c0 + 1 - cw, slot = math.max(L.SLOT, math.ceil(wide) + 40), wd = wd,
-        pos = function(t) return c0 - Wh.Track(m, c, Wh.Rot(c, t)) + 0.5 end }
+        pace = ts, pos = function(t) if t >= ts then return exact(t) end return ps - PACE * (ts - t) end }
 end
 
 -- l'infobulle d'une part : à droite du cadre de la roue, à la hauteur de la souris (y, depuis son haut)
@@ -4116,12 +4128,12 @@ function L:Roll()
     -- (3.2.0) la bande qui suit la roue avance d'un nom par part : une part fine passée vite à la fin la faisait
     -- sauter d'un nom d'un coup. Sa place est une moyenne de celles de la roue de 0,15 s avant à 0,15 s après
     -- (pondérée en triangle : elle démarre et s'arrête en douceur), rendue à la place exacte dans les 0,15 s avant
-    -- l'arrêt : sans retard, la même sur chaque machine, exactement sur le gagnant à 8,5 s. Ses noms apparaissent
-    -- une fois, quand la roue a assez ralenti pour qu'il en passe moins de 15 par seconde en moyenne, et
-    -- s'effacent seulement pendant le passage éclair d'un groupe de parts fines, en fondu (0,12 s au plus du tout
-    -- au rien ; après l'arrêt, ils reviennent en fondu, celui du gagnant compris). Simulé sur 1 500 tirages, gros
-    -- donneurs compris : toujours sur le gagnant, l'opacité jamais plus de 0,14 d'une image à l'autre à 60 images
-    -- par seconde.
+    -- l'arrêt : sans retard, la même sur chaque machine, exactement sur le gagnant à 8,5 s. (3.2.1) Ses noms
+    -- sont là dès le départ (elle avance d'abord à un rythme lisible, L.WheelReel) et s'effacent seulement
+    -- pendant le passage éclair d'un groupe de parts fines, en fondu (0,12 s au plus du tout au rien ; après
+    -- l'arrêt, ils reviennent en fondu, celui du gagnant compris). Simulé sur des milliers de tirages de 2 à 150
+    -- joueurs, gros donneurs compris : toujours sur le gagnant, l'opacité jamais plus de 0,14 d'une image à
+    -- l'autre à 60 images par seconde.
     local legible = 1
     if list.pos then
         local SP = L.SPIN
@@ -4140,10 +4152,14 @@ function L:Roll()
         pos = (tt >= SP) and raw(SP) or at(tt)
         local wd = list.wd
         local u = 1 - tt / SP
-        local speed = wd and (wd.c.d * 3 * u * u / SP * wd.m.n / 360) or 0
+        -- (sa vitesse moyenne : régulière jusqu'à list.pace, puis celle de la roue)
+        local speed = wd and ((tt < (list.pace or 0)) and L.PACE or (wd.c.d * 3 * u * u / SP * wd.m.n / 360)) or 0
         local a, b = math.max(0, tt - 0.25), math.min(SP, tt + 0.25)
         if b - a > 0.05 then speed = math.max(speed, math.abs(raw(b) - raw(a)) / (b - a)) end
         local goal = (t >= SP) and 1 or math.max(0, math.min(1, (40 - speed) / 25))
+        -- (3.2.1, relecture) en roue, la bande montrerait jusqu'à list.pace d'autres noms que la part sous la
+        -- flèche, qu'on lit sur la roue : elle n'y apparaît, en fondu, qu'une fois calée sur elle (comme en 3.2.0)
+        if L.view == "wheel" and self.wheel and tt < (list.pace or 0) then goal = 0 end
         local now = GetTime()
         -- (une nouvelle course, ou son temps qui saute : le fondu repart de là où il doit être)
         local jump = math.abs((t - (reel.att or t)) - (now - (reel.aat or now))) > 0.25

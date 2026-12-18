@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.2.1
+
+Fixed a lottery bug: during the draw, names appeared late.
+
+Correction d'un bug de la loterie : pendant le tirage, les pseudos apparaissaient avec du retard.
+
 ## 3.2.0
 
 New in the Lottery: a winners' Ranking, and a jackpot wheel with a magnifier and draw replays.
