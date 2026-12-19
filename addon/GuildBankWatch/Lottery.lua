@@ -493,7 +493,10 @@ function L.Open(guild, live)
         live.pre, live.nopre = pre, (not ok) or nil
     end
     mark = GetTime()
-    if live.announce then Say(L.Opening(live)) end
+    if live.announce then
+        Say(L.Opening(live))
+        if ns.Banner then ns.Banner.SendOpen(live) end      -- (3.4.0) et le bandeau, à l'écran de toute la guilde
+    end
     L.Notice(live)
     L.ver = L.ver + 1
     GBW.ScheduleRefresh()
@@ -875,7 +878,10 @@ function L.Finish(guild, late)
     if not winner or res.each <= 0 then
         -- rien à tirer : personne n'a donné, personne n'a assez donné pour un ticket, ou le lot est nul
         local text = (#res.list == 0) and L.NOBODY or ((res.tickets == 0) and L.NO_TICKET or L.NO_LOT)
-        if live.announce then Say(Tr(text)) end
+        if live.announce then
+            Say(Tr(text))
+            if ns.Banner then ns.Banner.SendEnd(live) end     -- (3.4.0) et son bandeau d'ouverture n'est plus montré
+        end
         L.empty = { t = now, text = text }     -- (la clé : montrée dans la langue du moment)
         GBW.ScheduleRefresh()
         return
@@ -946,6 +952,7 @@ function L.SayEnd(dr, late)
     if dr.rules.announce and GetServerTime() - at <= 300 then               -- (5 min après : trop tard)
         Say(L.Ending(dr))
         dr.said = GetServerTime()
+        if ns.Banner then ns.Banner.SendWin(dr) end         -- (3.4.0) et le bandeau, à l'écran de toute la guilde
         if late then L.Changed(dr) end
     else
         GBW.Print(Tf("Jackpot terminé : %s gagne %s. Rien n'a été écrit dans la guilde : l'onglet Loterie peut l'annoncer.",
@@ -1024,7 +1031,10 @@ function L.Cancel(guild)
     local live = d.live
     if not live then return end
     d.live, mark = nil, nil
-    if live.announce and Mine(live) and not live.opening then Say(Tr(L.CANCELLED)) end
+    if live.announce and Mine(live) and not live.opening then
+        Say(Tr(L.CANCELLED))
+        if ns.Banner then ns.Banner.SendEnd(live) end         -- (3.4.0) et son bandeau d'ouverture n'est plus montré
+    end
     L.Notice(live, true)
     L.mode, L.key = "now", nil
     GBW.ScheduleRefresh()

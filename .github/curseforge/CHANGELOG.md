@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.4.0
+
+Added an animated on-screen notification, for those who have the addon, when a lottery starts and when it ends.
+
+Ajout d'une notification animée à l'écran, pour ceux qui ont l'addon, quand une loterie commence et quand elle se termine.
+
 ## 3.3.1
 
 Lottery fixes: very small chances no longer show as 0%, the names of the draw slow down without jerks, and the wheel magnifier shows long names.

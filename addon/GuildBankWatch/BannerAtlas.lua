@@ -1,0 +1,4 @@
+-- (généré par Developpement/tools/banner_media.py : ne pas modifier à la main)
+-- les pièces des bandeaux du jackpot (3.4.0) : leur place dans Media/Banner.tga, en pixels : { x, y, largeur, hauteur }
+local ADDON, ns = ...
+ns.BannerAtlas = { size = 512, cap = 12, extra = 2, shadow = { 46, 32, 62 }, medal = { 33, 33 }, aura = { 2, 207, 190, 100 }, coin = { 262, 311, 13, 13 }, krL = { 262, 355, 27, 3 }, krR = { 293, 355, 27, 3 }, medal_start = { 196, 207, 66, 70 }, medal_win = { 266, 207, 66, 70 }, plateL = { 368, 2, 14, 107 }, plateM = { 404, 2, 4, 107 }, plateR = { 386, 2, 14, 107 }, rglow = { 2, 311, 256, 40 }, rule = { 2, 355, 256, 4 }, sep = { 295, 311, 3, 12 }, shadowL = { 2, 2, 93, 201 }, shadowM = { 196, 2, 4, 201 }, shadowR = { 99, 2, 93, 201 }, sheen = { 204, 2, 160, 107 }, spark = { 279, 311, 12, 12 } }

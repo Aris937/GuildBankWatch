@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "3.3.1"
+local VERSION = "3.4.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -4207,7 +4207,15 @@ end
 local function SendOne()
     local item = sendQueue[1]
     if item and item.at and GetServerTime() - item.at > MAX_QUEUE_AGE then table.remove(sendQueue, 1); return end
+    if item and item.til and GetServerTime() > item.til then table.remove(sendQueue, 1); return end   -- (3.4.0, GBW.TellGuild)
     if not IsInGuild() then return end
+    -- (3.4.0) un message gardé pour une guilde (GBW.TellGuild) ne part que dans elle ; tant que le jeu ne la donne pas
+    -- encore (juste après une connexion), il attend
+    if item and item.guild then
+        local cur = GuildKey()
+        if not cur then return end
+        if item.guild ~= cur then table.remove(sendQueue, 1); return end
+    end
     -- en instance, les messages d'addon peuvent être bloqués : on attend d'en sortir
     if IsInInstance and IsInInstance() then return end
     if item then                -- d'abord ce qui est dit à la guilde (présence, réglage)
@@ -4228,6 +4236,20 @@ local function StartSender()
     sendTicker = C_Timer.NewTicker(SEND_INTERVAL, SendOne)
 end
 GBW.PostWake = function() viewersAt = -1000; StartSender() end
+
+-- (3.4.0) un message à toute la guilde, devant ceux qui attendent (les bandeaux du jackpot, Banner.lua) ; ttl : au-delà
+-- de ce délai (en secondes), il n'est plus envoyé
+function GBW.TellGuild(msg, ttl)
+    if not GuildBankWatchDB.settings.sync then return end
+    local now = GetServerTime()
+    -- (la file est commune aux personnages du compte : le message ne part que dans sa guilde ; ces messages-là gardent
+    -- leur ordre entre eux, devant la présence (P3, toujours ajoutée à la fin) : après le dernier d'entre eux, où qu'il
+    -- soit (un réglage T3 peut s'être mis devant eux))
+    local i = 1
+    for k = #sendQueue, 1, -1 do if sendQueue[k].til then i = k + 1; break end end
+    table.insert(sendQueue, i, { msg = msg, at = now, til = now + (ttl or 600), guild = GuildKey() })
+    StartSender()
+end
 
 -- messages de synchro en attente (ceux de la guilde, et ce qui reste des morceaux)
 local function Pending()
@@ -4763,6 +4785,11 @@ local function OnAddonMessage(prefix, text, channel, sender)
         end
         return
     end
+    -- (3.4.0) les bandeaux du jackpot, envoyés à toute la guilde : chez chacun, membres compris (Banner.lua)
+    if f[1] == "B3" then
+        if channel == "GUILD" and GBW.TakeBanner then GBW.TakeBanner(s, f) end
+        return
+    end
     -- les choix des officiers, en privé seulement
     if f[1] == "V3" then
         if channel == "WHISPER" and f[2] then GBW.TakeVerdicts(s, f[2]) end
@@ -5051,6 +5078,15 @@ local function Command(msg)
         if s.sync and not was then SayPresent() end   -- (2.14.0 : un réglage fait partage coupé part tout de suite)
         Print(Tr(s.sync and "Partage avec la guilde : activé (/gbw sync on ou off)"
             or "Partage avec la guilde : coupé (/gbw sync on ou off)"))
+    elseif cmd == "bandeau" or cmd == "banner" then
+        if rest == "off" then s.banner = false elseif rest == "on" then s.banner = true end
+        if ns.Banner and ns.Banner.Setting then ns.Banner.Setting() end      -- (ce qui attend ou se montre s'arrête)
+        Print(Tr(s.banner ~= false and "Bandeaux du jackpot à l'écran : oui (/gbw bandeau on ou off)"
+            or "Bandeaux du jackpot à l'écran : non (/gbw bandeau on ou off)"))
+    elseif cmd == "son" or cmd == "sound" then
+        if rest == "off" then s.bannerSound = false elseif rest == "on" then s.bannerSound = true end
+        Print(Tr(s.bannerSound ~= false and "Son des bandeaux du jackpot : oui (/gbw son on ou off)"
+            or "Son des bandeaux du jackpot : non (/gbw son on ou off)"))
     elseif cmd == "notify" then
         if rest == "off" then s.notify = false elseif rest == "on" then s.notify = true end
         Print(Tr(s.notify and "Prévenir des gualeux : oui (/gbw notify on ou off)"
@@ -5135,16 +5171,19 @@ local function Command(msg)
         Print(Tr("|cffffff00/gbw trust 2|r donne accès à l'addon aux rangs 0 (chef de guilde) à 2, comme les Réglages, Accès à l'addon."))
         Print(Tr("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."))
         Print(Tr("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."))
+        Print(Tr("|cffffff00/gbw bandeau on|r ou |cffffff00off|r : les bandeaux du jackpot à l'écran ; |cffffff00/gbw son on|r ou |cffffff00off|r : leur son."))
         Print(Tr("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."))
         Print(Tr("|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte."))
         Print(Tr("|cffffff00/gbw purge confirm|r efface tout l'historique de la guilde."))
     end
 end
 
--- Un membre : l'addon ne répond à rien. Ce que tape quelqu'un qui voit l'addon lui répond jusqu'au
--- bout, même si sa commande le sort des rangs de confiance (/gbw trust plus bas que son rang).
+-- Un membre : l'addon ne répond à rien, sauf aux deux commandes des bandeaux du jackpot (3.4.0), qu'il voit
+-- lui aussi. Ce que tape quelqu'un qui voit l'addon lui répond jusqu'au bout, même si sa commande le sort des
+-- rangs de confiance (/gbw trust plus bas que son rang).
+local BANNER_CMD = { bandeau = true, banner = true, son = true, sound = true }
 SlashCmdList.GUILDBANKWATCH = function(msg)
-    if not Viewer() then return end
+    if not Viewer() and not BANNER_CMD[((msg or ""):match("^%s*(%S*)") or ""):lower()] then return end
     talking = true
     local ok, err = pcall(Command, msg)
     talking = false
@@ -5155,6 +5194,13 @@ end
 -- L'anglais des textes de ce fichier (voir Langues, en haut)
 -- ---------------------------------------------------------------------------
 ns.AddEN({
+    -- (3.4.0) les bandeaux du jackpot
+    ["Bandeaux du jackpot à l'écran : oui (/gbw bandeau on ou off)"] = "Jackpot banners on screen: on (/gbw banner on or off)",
+    ["Bandeaux du jackpot à l'écran : non (/gbw bandeau on ou off)"] = "Jackpot banners on screen: off (/gbw banner on or off)",
+    ["Son des bandeaux du jackpot : oui (/gbw son on ou off)"] = "Jackpot banner sound: on (/gbw sound on or off)",
+    ["Son des bandeaux du jackpot : non (/gbw son on ou off)"] = "Jackpot banner sound: off (/gbw sound on or off)",
+    ["|cffffff00/gbw bandeau on|r ou |cffffff00off|r : les bandeaux du jackpot à l'écran ; |cffffff00/gbw son on|r ou |cffffff00off|r : leur son."] =
+        "|cffffff00/gbw banner on|r or |cffffff00off|r: the jackpot banners on screen; |cffffff00/gbw sound on|r or |cffffff00off|r: their sound.",
     -- les actions (GBW.TYPE_LABEL), et ce que la sauvegarde garde en français (GBW.WhoLabel, GBW.TabLabel)
     ["Dépôt"] = "Deposit",
     ["Retrait"] = "Withdrawal",
