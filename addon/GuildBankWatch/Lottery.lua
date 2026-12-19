@@ -940,6 +940,18 @@ function L.Finish(guild, late)
     GBW.ScheduleRefresh()
 end
 
+-- (3.5.0) Le bandeau du gagnant, L.BANNER_AFTER secondes après le message de guilde (L.SayEnd) : jamais avant la fin
+-- du tirage, même chez qui voit le défilement un peu en retard. Une seule fois ; son heure (bnAt) reste dans le tirage
+-- jusque-là, pour un /reload pendant ces secondes (L.Pending). Au-delà de 10 minutes, plus rien (BN.LATE).
+L.BANNER_AFTER = 2
+function L.WinBanner(dr)
+    local at = dr.bnAt
+    if not at then return end
+    dr.bnAt = nil
+    if GetServerTime() - at > 600 then return end
+    if ns.Banner then ns.Banner.SendWin(dr) end
+end
+
 -- Le gagnant dit dans la guilde (ou, sans annonce, seulement dans notre fenêtre de discussion) quand le
 -- défilement s'arrête sur lui : pas avant, le canal de guilde le dévoilerait. sayAt reste dans le tirage
 -- jusque-là, pour un /reload pendant le défilement (L.Pending). late : après le tirage, il faut le redire
@@ -952,7 +964,9 @@ function L.SayEnd(dr, late)
     if dr.rules.announce and GetServerTime() - at <= 300 then               -- (5 min après : trop tard)
         Say(L.Ending(dr))
         dr.said = GetServerTime()
-        if ns.Banner then ns.Banner.SendWin(dr) end         -- (3.4.0) et le bandeau, à l'écran de toute la guilde
+        -- (3.4.0) et le bandeau, à l'écran de toute la guilde : (3.5.0) 2 s après ce message (L.WinBanner)
+        dr.bnAt = GetServerTime() + L.BANNER_AFTER
+        C_Timer.After(L.BANNER_AFTER, function() L.WinBanner(dr) end)
         if late then L.Changed(dr) end
     else
         GBW.Print(Tf("Jackpot terminé : %s gagne %s. Rien n'a été écrit dans la guilde : l'onglet Loterie peut l'annoncer.",
@@ -969,6 +983,10 @@ function L.Pending(guild)
     for _, dr in ipairs(L.Data(guild).draws) do
         if dr.sayAt and dr.by == me then
             C_Timer.After(math.max(0, dr.sayAt - now), function() L.SayEnd(dr, true) end)
+        end
+        -- (3.5.0) le bandeau du gagnant pas encore parti (L.WinBanner)
+        if dr.bnAt and dr.by == me then
+            C_Timer.After(math.max(0, dr.bnAt - now), function() L.WinBanner(dr) end)
         end
     end
 end
@@ -3375,7 +3393,7 @@ end
 -- La médaille d'une ligne et son chiffre, au pixel près. Le rond au milieu de la colonne du rang, sur des pixels
 -- entiers ; le chiffre centré sur son dessin et pas sur la largeur que le jeu lui donne, qui compte en plus
 -- l'espace qui suit le dernier chiffre (deux dixièmes de la taille de la police : mesuré en jeu pour la pastille
--- des Gualeux, W.Center). Le chiffre est posé au milieu de la hauteur du rond, ce qui le centre en hauteur.
+-- des Galeux, W.Center). Le chiffre est posé au milieu de la hauteur du rond, ce qui le centre en hauteur.
 -- La taille du rond suit la parité des chiffres mesurés en jeu le 2026-12-17 : en Simple (taille 10), des
 -- chiffres de 2 et 4 pixels, un rond de 16 (18 avec son bord) ; en Doré (taille 12), de 3, 5 et 4 pixels, une
 -- pièce de 15 (17 avec son bord noir).

@@ -447,7 +447,7 @@ function W.ChipGroup(parent, chips)
     return g
 end
 
--- onglet de navigation, souligné quand il est actif ; red : son texte en rouge (l'onglet des gualeux)
+-- onglet de navigation, souligné quand il est actif ; red : son texte en rouge (l'onglet des galeux)
 function W.NavTab(parent, label, onClick, red)
     local b = CreateFrame("Button", nil, parent)
     b:SetHeight(34)
@@ -479,6 +479,12 @@ function W.NavTab(parent, label, onClick, red)
     if W.Poli() then
         b.badge:SetSize(17, 17)
         b.badge.bg, b.badge.edge = W.Panel(b.badge, { C.red[1], C.red[2], C.red[3], 0.18 }, { C.red[1], C.red[2], C.red[3], 0.34 }, 99)
+        -- (3.5.0) un rond d'une seule pièce au pixel exact, disque et anneau : la pilule ci-dessus, en sept morceaux
+        -- translucides, laissait un trait au milieu ; elle ne sert plus qu'à trois chiffres
+        b.badge.disc = W.Sh.Tex(b.badge, "disc", 17, { C.red[1], C.red[2], C.red[3], 0.18 }, "BACKGROUND", 0)
+        b.badge.disc:SetPoint("CENTER")
+        b.badge.ring = W.Sh.Tex(b.badge, "ring1", 17, { C.red[1], C.red[2], C.red[3], 0.34 }, "BORDER", 0)
+        b.badge.ring:SetPoint("CENTER")
         -- (l'échelle de l'interface change : l'onglet refait sa largeur et recentre sa pastille ; le suivi
         -- gardé par l'onglet)
         b.gbwRefit = W.Sh.Track({ Refit = function() if b.key then b:SetLabel(b.key, b.count) end end })
@@ -515,7 +521,40 @@ function W.NavTab(parent, label, onClick, red)
         local w = (self.label:GetStringWidth() or 60) + 28
         if count and count > 0 then
             self.badge.text:SetText(count)
-            if W.Poli() then W.Center(self.badge, self.badge.text, 17, 5) else
+            if W.Poli() then
+                -- (3.5.0) en pixels entiers : le chiffre centré par son encre (W.Center ôtait deux dixièmes de la taille de
+                -- la police et le décalait d'un pixel à droite), de la même parité que la pastille ;
+                -- un rond aussi haut que large tant qu'il ne dépasse pas 21 unités (deux chiffres), au-delà la pilule
+                local u = W.Sh.Unit(self.badge)
+                local tw = math.floor((self.badge.text:GetStringWidth() or 0) / u + 0.5)
+                local th = math.floor((self.badge.text:GetStringHeight() or 0) / u + 0.5)
+                -- (l'encre des chiffres : la police laisse environ un dixième de sa taille après le dernier, mesuré en jeu le
+                -- 2026-12-19 : le « 2 » encré sur les 5 premiers de ses 6 pixels)
+                -- (en hauteur, le demi-pixel qui reste vers le bas : l'encre d'un chiffre est plus près du haut de sa ligne)
+                local _, size = self.badge.text:GetFont()
+                local ink = math.max(1, tw - math.floor(0.1 * (size or 10) / u + 0.5))
+                local px = math.max(math.floor(17 / u + 0.5), ink + 2 * math.floor(4 / u + 0.5))
+                if (px - ink) % 2 == 1 then px = px + 1 end
+                -- (le rond jamais plus grand que ses cases de l'atlas, 48 pixels : sur un écran très fin, 4K à l'échelle 1,
+                -- deux chiffres en demandent plus ; la pilule alors)
+                local A = ns.ShapeAtlas
+                local round = px * u <= 21 and self.badge.disc ~= nil and A ~= nil and px <= math.min(A.disc.max, A.ring1.max)
+                local ph = round and px or math.floor(18 / u + 0.5)
+                if not round then
+                    -- (la pilule : une hauteur paire, sans rang du milieu, jamais plus haute que large)
+                    if ph % 2 == 1 then ph = ph + 1 end
+                    if px < ph then px = ph; if (px - ink) % 2 == 1 then px = px + 1 end end
+                end
+                self.badge:SetSize(px * u, ph * u)
+                self.badge.text:ClearAllPoints()
+                self.badge.text:SetPoint("TOPLEFT", self.badge, "TOPLEFT", (px - ink) / 2 * u, -math.floor((ph - th) / 2 + 0.5) * u)
+                if self.badge.disc then
+                    self.badge.disc:SetUnits(px * u); self.badge.ring:SetUnits(px * u)
+                    self.badge.disc:SetShown(round); self.badge.ring:SetShown(round)
+                end
+                self.badge.bg:SetShown(not round)
+                if self.badge.edge then self.badge.edge:SetShown(not round) end
+            else
             self.badge:SetWidth(math.max(18, (self.badge.text:GetStringWidth() or 8) + 10)) end
             self.badge:Show()
             w = w + self.badge:GetWidth() + 6
@@ -525,6 +564,16 @@ function W.NavTab(parent, label, onClick, red)
             self.label:SetPoint("CENTER", 0, 0)
         end
         self:SetWidth(math.floor(w))
+        -- (3.5.0) thème Simple poli : la pastille posée sur des pixels entiers de l'onglet, là où le bout du nom la
+        -- mettait à un demi-pixel près (accrochée à lui, elle tombait à cheval sur deux pixels, en largeur comme en hauteur)
+        if count and count > 0 and W.Poli() then
+            local u = W.Sh.Unit(self)
+            local x = math.floor((math.floor(w) / 2 - math.floor((self.badge:GetWidth() + 6) / 2)
+                + (self.label:GetStringWidth() or 60) / 2 + 6) / u + 0.5)
+            local y = math.floor((math.floor(self:GetHeight() / u + 0.5) - math.floor(self.badge:GetHeight() / u + 0.5)) / 2)
+            self.badge:ClearAllPoints()
+            self.badge:SetPoint("TOPLEFT", self, "TOPLEFT", x * u, -y * u)
+        end
     end
     b:SetLabel(label)
     fixed[#fixed + 1] = { b, label, nil, nil, nil, "nav" }

@@ -3,7 +3,7 @@
 -- Quatre vues et une fiche :
 --   Historique    toutes les lignes, filtres par type et par onglet, recherche
 --   Membres       le bilan de chacun (déposé, retiré, solde), trié comme on veut
---   Gualeux       ceux dont le comportement ressemble à celui d'un preneur, avec les raisons
+--   Galeux       ceux dont le comportement ressemble à celui d'un preneur, avec les raisons
 --                 (l'onglet « À surveiller » jusqu'à la 2.4.0)
 --   Onglets       ce qui entre et sort de chaque onglet, qui y prend le plus
 --   Loterie       un tirage au sort parmi ceux qui ont donné de l'or (Lottery.lua, 2.6.0)
@@ -231,11 +231,11 @@ local function Pill(parent, big)
         if state == "white" then key, label = "ign", "Liste blanche"
         elseif state == "watch" then key, label = "watch", "Surveillé"
         elseif state == "ok" then key, label = "ok", "Validé"
-        elseif level == "high" then key, label = "high", long and "Gualeux confirmé" or "Gualeux"
-        elseif level == "mid" then key, label = "mid", long and "Gualeux potentiel" or "Potentiel"
+        elseif level == "high" then key, label = "high", long and "Galeux confirmé" or "Galeux"
+        elseif level == "mid" then key, label = "mid", long and "Galeux potentiel" or "Potentiel"
         elseif long then key, label = "low", "Rien à signaler" end
         if key then
-            -- (contexte « pill » : un état, « Gualeux » y dit un joueur et non l'onglet)
+            -- (contexte « pill » : un état, « Galeux » y dit un joueur et non l'onglet)
             self.text:SetText(Tr(label, "pill"))
             T.PillColors(self, key)
             self:Show()
@@ -254,13 +254,13 @@ end
 -- (des clés de traduction : traduites au moment de les montrer)
 local CHOICES = {
     { "ok", "Valider", "Validé", "Valider : vu, c'est normal",
-        "Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près).",
+        "Sort de la liste des galeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près).",
         "Validé %s. Clic : annuler." },
     { "watch", "Surveiller", "Surveillé", "Surveillance accrue",
-        "Toujours en tête de la liste des gualeux, même sans rien de suspect.",
+        "Toujours en tête de la liste des galeux, même sans rien de suspect.",
         "Surveillé %s. Clic : annuler." },
     { "white", "Liste blanche", "Liste blanche", "Liste blanche",
-        "Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en gualeux ; son historique reste visible.",
+        "Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en galeux ; son historique reste visible.",
         "Liste blanche %s. Clic : annuler." },
 }
 
@@ -897,7 +897,7 @@ function M:Refresh(guild, r)
 end
 
 -- ---------------------------------------------------------------------------
--- Vue : Gualeux (ceux à surveiller)
+-- Vue : Galeux (ceux à surveiller)
 -- ---------------------------------------------------------------------------
 local Wv = {}
 V.watch = Wv
@@ -1009,7 +1009,7 @@ function Wv:Refresh(guild, r)
     local key = tostring(r) .. "|" .. q .. "|" .. ns.Lang()
     if self.key ~= key then self.list:SetData(list, self.key ~= nil); self.key = key else self.list:Update() end
     if #list == 0 then
-        self.empty:SetText(Tr((#r.watch == 0) and "Aucun gualeux sur cette période." or "Personne ne correspond à la recherche."))
+        self.empty:SetText(Tr((#r.watch == 0) and "Aucun galeux sur cette période." or "Personne ne correspond à la recherche."))
         self.empty:Show()
     else
         self.empty:Hide()
@@ -1427,12 +1427,12 @@ function P:Refresh(guild, r)
     local white = v and v.s == "white"
     local quiet = m and m.validated
     if v and v.s == "white" then
-        lines[1] = Tf("En liste blanche, %s : ne sort plus en gualeux, son historique reste visible.", Said(v))
+        lines[1] = Tf("En liste blanche, %s : ne sort plus en galeux, son historique reste visible.", Said(v))
     elseif v and v.s == "watch" then
-        lines[1] = Tf("Surveillé %s : toujours en tête de la liste des gualeux.", Said(v))
+        lines[1] = Tf("Surveillé %s : toujours en tête de la liste des galeux.", Said(v))
     elseif v and v.s == "ok" then
         lines[1] = Tf((m and m.relapse) and "Validé %s, mais a recommencé depuis :"
-            or "Validé %s : revient dans les gualeux en cas de récidive.", Said(v))
+            or "Validé %s : revient dans les galeux en cas de récidive.", Said(v))
     end
     if not r then
         lines[#lines + 1] = Tr("Calcul en cours...")
@@ -1915,8 +1915,8 @@ local STATUS_TIP = { "D'où viennent ces lignes",
     "Blizzard ne garde que les 25 dernières actions par onglet, et donne l'heure à l'heure près. Plus il y a de joueurs avec l'addon, plus rien ne passe entre deux lectures." }
 
 -- les vues, dans l'ordre des onglets
--- l'onglet des gualeux s'écrit en rouge (Widgets.NavTab, Themes.Tab : red)
-local NAV_VIEWS = { { "history", "Historique" }, { "members", "Membres" }, { "watch", "Gualeux", red = true }, { "gold", "Or" },
+-- l'onglet des galeux s'écrit en rouge (Widgets.NavTab, Themes.Tab : red)
+local NAV_VIEWS = { { "history", "Historique" }, { "members", "Membres" }, { "watch", "Galeux", red = true }, { "gold", "Or" },
     { "costs", "Coûts" }, { "tabs", "Onglets" }, { "lottery", "Loterie" }, { "stats", "Statistiques" } }
 -- ce dont les vues Loterie, Statistiques et Coûts se servent (Lottery.lua, Stats.lua, Costs.lua : ce
 -- fichier approche des 200 variables locales de Lua)
@@ -2615,11 +2615,11 @@ function UI:Refresh()
     end)
     local got, r = UI.Try("fenetre:calcul", function() return guild and A.Get(S.period, function() UI:Refresh() end) or nil end)
     if not got then r = nil end
-    UI.Try("fenetre:gualeux", function()
+    UI.Try("fenetre:galeux", function()
         local watching = 0
         if r then for _, m in ipairs(r.watch) do if m.shownLevel ~= "low" then watching = watching + 1 end end end
         navTabs.watch:SetLabel(navTabs.watch.text, watching)
-        UI.FitPeriod()          -- (la pastille des gualeux élargit les onglets : le titre « PÉRIODE » y tient-il encore ?)
+        UI.FitPeriod()          -- (la pastille des galeux élargit les onglets : le titre « PÉRIODE » y tient-il encore ?)
         if frame.chrome then
             frame.chrome.watch:SetCount(watching)
             frame.chrome.PlaceRight(watching > 0)
@@ -2753,20 +2753,20 @@ ns.AddEN({
     ["pill\1Liste blanche"] = "Whitelisted",
     ["Surveillé"] = "Watched",
     ["Validé"] = "Approved",
-    ["Gualeux confirmé"] = "Confirmed leech",
-    ["pill\1Gualeux"] = "Leech",
-    ["Gualeux potentiel"] = "Possible leech",
+    ["Galeux confirmé"] = "Confirmed leech",
+    ["pill\1Galeux"] = "Leech",
+    ["Galeux potentiel"] = "Possible leech",
     ["Potentiel"] = "Possible",
     ["Rien à signaler"] = "All clear",
     ["Valider"] = "Approve",
     ["Surveiller"] = "Watch",
     ["Valider : vu, c'est normal"] = "Approve: seen, it's fine",
-    ["Sort de la liste des gualeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près)."] =
+    ["Sort de la liste des galeux et n'y revient qu'en cas de récidive : seules comptent alors ses actions de plus d'une heure après la validation (le journal de la banque ne date qu'à l'heure près)."] =
         "Takes them off the leech list. They only come back if they do it again: from now on, only what happens more than an hour after the approval counts (the bank log only gives times to the hour).",
     ["Surveillance accrue"] = "Close watch",
-    ["Toujours en tête de la liste des gualeux, même sans rien de suspect."] =
+    ["Toujours en tête de la liste des galeux, même sans rien de suspect."] =
         "Always at the top of the leech list, even with nothing suspicious.",
-    ["Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en gualeux ; son historique reste visible."] =
+    ["Pour un membre de confiance qui retire pour la guilde (consommables de raid, artisanat). Ne sort plus jamais en galeux ; son historique reste visible."] =
         "For a trusted member who withdraws for the guild (raid consumables, crafting). Never flagged as a leech again; their history stays visible.",
     ["Pour tous les officiers."] = "Applies to all officers.",
     ["Validé %s. Clic : annuler."] = "Approved %s. Click to undo.",
@@ -2830,13 +2830,13 @@ ns.AddEN({
     ["Personne n'a déposé ni retiré sur cette période."] = "No one deposited or withdrew in this period.",
     ["Aucun membre ne correspond à la recherche."] = "No member matches your search.",
 
-    -- les gualeux
+    -- les galeux
     ["parti le %s"] = "left %s",
     ["Rien de suspect sur la période."] = "Nothing suspicious in this period.",
     ["Valeur retirée %s    déposée %s"] = "Value withdrawn %s    deposited %s",
     ["Ceux qui prennent beaucoup plus qu'ils ne rendent, retirent par rafales, reprennent ce que d'autres viennent de déposer, ou partent après avoir retiré. Ce sont des indices, pas des preuves : ouvre la fiche pour voir le détail avant d'agir."] =
         "Players who take far more than they give back, withdraw in bursts, take what others just deposited, or leave right after withdrawing. These are clues, not proof: open the profile to see the details before acting.",
-    ["Aucun gualeux sur cette période."] = "No leeches in this period.",
+    ["Aucun galeux sur cette période."] = "No leeches in this period.",
     ["Personne ne correspond à la recherche."] = "No one matches your search.",
 
     -- les onglets
@@ -2862,11 +2862,11 @@ ns.AddEN({
     ["risque %s / 100"] = "risk %s / 100",
     ["aucune"] = "none",
     ["sur la période"] = "in this period",
-    ["En liste blanche, %s : ne sort plus en gualeux, son historique reste visible."] =
+    ["En liste blanche, %s : ne sort plus en galeux, son historique reste visible."] =
         "Whitelisted %s: never flagged as a leech, their history stays visible.",
-    ["Surveillé %s : toujours en tête de la liste des gualeux."] = "Watched %s: always at the top of the leech list.",
+    ["Surveillé %s : toujours en tête de la liste des galeux."] = "Watched %s: always at the top of the leech list.",
     ["Validé %s, mais a recommencé depuis :"] = "Approved %s, but has done it again since:",
-    ["Validé %s : revient dans les gualeux en cas de récidive."] = "Approved %s: back on the leech list if they do it again.",
+    ["Validé %s : revient dans les galeux en cas de récidive."] = "Approved %s: back on the leech list if they do it again.",
     ["Aucun dépôt ni retrait sur la période choisie."] = "No deposits or withdrawals in the chosen period.",
     ["Rien d'inhabituel : ses retraits restent dans la moyenne de la guilde ou sont compensés par ses dépôts."] =
         "Nothing unusual: their withdrawals stay within the guild average or are offset by their deposits.",
@@ -2919,7 +2919,7 @@ ns.AddEN({
         "Blizzard only keeps the last 25 actions per tab, and gives the time to the nearest hour. The more players run the addon, the less slips through between reads.",
     ["Historique"] = "History",
     ["Membres"] = "Members",
-    ["Gualeux"] = "Leeches",
+    ["Galeux"] = "Leeches",
     ["Coûts"] = "Costs",
     ["Onglets"] = "Tabs",
     ["Loterie"] = "Lottery",

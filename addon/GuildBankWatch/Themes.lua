@@ -447,7 +447,7 @@ function T.Segment(parent, items, onPick)
     return g
 end
 
--- la pastille rouge d'un compte (onglet Gualeux)
+-- la pastille rouge d'un compte (onglet Galeux)
 function T.Badge(parent)
     local b = CreateFrame("Frame", nil, parent)
     b:SetSize(18, 18)
@@ -469,7 +469,7 @@ end
 -- Un onglet du bas, accroché sous la fenêtre (son haut passe sous le cadre) : le choisi est plus
 -- haut, son bord doré et son texte blanc ; ses coins du bas arrondis.
 local TAB_BG, TAB_ON, TAB_HOT = hex("141416"), hex("111113"), hex("18181b")
--- red : le texte en rouge (l'onglet des gualeux) au lieu de doré
+-- red : le texte en rouge (l'onglet des galeux) au lieu de doré
 function T.Tab(parent, label, onClick, red)
     local b = CreateFrame("Button", nil, parent)
     b:SetHeight(23)
@@ -523,7 +523,7 @@ function T.Tab(parent, label, onClick, red)
     return b
 end
 
--- le bouton rouge « N gualeux détectés » de l'en-tête (caché à zéro)
+-- le bouton rouge « N galeux détectés » de l'en-tête (caché à zéro)
 local WATCH_BG, WATCH_RING, WATCH_HOT, WATCH_HOT_RING = hex("2c1a1c"), hex("74262a"), hex("3c1d1e"), hex("882a28")
 function T.WatchPill(parent, onClick)
     local b = CreateFrame("Button", nil, parent)
@@ -543,7 +543,7 @@ function T.WatchPill(parent, onClick)
     b:SetScript("OnClick", function() onClick() end)
     function b:SetCount(n)
         if not n or n <= 0 then self:Hide(); return end
-        self.label:SetText(W.Plural(n, "gualeux détecté", "gualeux détectés"))
+        self.label:SetText(W.Plural(n, "galeux détecté", "galeux détectés"))
         self:SetWidth(math.floor((self.label:GetStringWidth() or 120) + 38))
         self:Show()
     end
@@ -795,7 +795,7 @@ function T.Chrome(f, ctx)
     sealTex:SetTexture(MEDIA .. "Seal")
     sealTex:SetAllPoints()
 
-    -- l'en-tête : la guilde, la période, les gualeux
+    -- l'en-tête : la guilde, la période, les galeux
     local head = CreateFrame("Frame", nil, f)
     head:SetPoint("TOPLEFT", 0, -T.TITLE_H)
     head:SetPoint("TOPRIGHT", 0, -T.TITLE_H)
@@ -903,8 +903,8 @@ ns.AddEN({
     ["retraits"] = "withdrawals",
     ["%s fois"] = "%s times",
     ["one\1%s fois"] = "once",
-    ["gualeux détecté"] = "leech detected",
-    ["gualeux détectés"] = "leeches detected",
+    ["galeux détecté"] = "leech detected",
+    ["galeux détectés"] = "leeches detected",
     ["Nouvelle mise à jour"] = "Update available",
     ["Une version plus récente de Guild Bank Watch est sortie."] = "A newer version of Guild Bank Watch is out.",
     ["Quitte le jeu, mets l'addon à jour avec le lanceur ou CurseForge, puis relance le jeu."] =

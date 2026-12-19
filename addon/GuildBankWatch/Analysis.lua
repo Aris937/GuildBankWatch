@@ -206,10 +206,10 @@ end
 -- Une raison est gardée sans être écrite : { clé, valeurs... } (day : une date, dite comme « 08/12 »),
 -- écrite dans la langue choisie au moment de la montrer (A.ReasonText) ; changer de langue ne demande
 -- aucun nouveau calcul.
-local function Share(ratio)
+local function Share(ratio, p)
     local pct = math.floor(ratio * 100 + 0.5)
-    if pct < 1 then return { "Ses dépôts valent moins de 1 % de ses retraits" } end
-    return { "Ses dépôts valent %d %% de ses retraits", pct }
+    if pct < 1 then return { "Ses dépôts valent moins de 1 % de ses retraits", p = p } end
+    return { "Ses dépôts valent %d %% de ses retraits", pct, p = p }
 end
 
 function A.ReasonText(r)
@@ -237,7 +237,7 @@ local function Score(m, refV, refN, guild, now)
     m.score, m.reasons, m.level = 0, {}, "low"
     local R, s = m.reasons, 0
     -- Un témoin dont deux lignes ont été démenties par la banque : dit sur sa fiche, sans le classer.
-    -- (Jusqu'à la 2.5.1, deux démentis valaient 40 points et suffisaient pour « Gualeux potentiel » :
+    -- (Jusqu'à la 2.5.1, deux démentis valaient 40 points et suffisaient pour « Galeux potentiel » :
     -- des membres honnêtes, dont le jeu lisait des lignes sans leur objet, y étaient classés alors
     -- qu'ils déposaient plus qu'ils ne retiraient.)
     local lies = guild.liars[m.key] or 0
@@ -262,11 +262,11 @@ local function Score(m, refV, refN, guild, now)
     -- des membres : un raider qui prend sa part de consommables n'est pas signalé
     if rel >= 2 and m.outN >= 2 then
         if m.inN == 0 then
-            s = s + 30; R[#R + 1] = { "N'a rien déposé sur la période" }
+            s = s + 30; R[#R + 1] = { "N'a rien déposé sur la période", p = 30 }      -- (p : ses points, 3.5.0)
         elseif ratio < 0.2 then
-            s = s + 22; R[#R + 1] = Share(ratio)
+            s = s + 22; R[#R + 1] = Share(ratio, 22)
         elseif ratio < 0.5 then
-            s = s + 10; R[#R + 1] = Share(ratio)
+            s = s + 10; R[#R + 1] = Share(ratio, 10)
         end
     end
     if m.outN >= 3 and damp > 0 then
@@ -274,9 +274,9 @@ local function Score(m, refV, refN, guild, now)
         if p > 0 then
             s = s + p * damp
             if rel >= 20 then
-                R[#R + 1] = { "Retire plus de 20 fois plus que la plupart des membres" }
+                R[#R + 1] = { "Retire plus de 20 fois plus que la plupart des membres", p = p * damp }
             else
-                R[#R + 1] = { "Retire %d fois plus que la plupart des membres", math.floor(rel) }
+                R[#R + 1] = { "Retire %d fois plus que la plupart des membres", math.floor(rel), p = p * damp }
             end
         end
     end
@@ -284,22 +284,24 @@ local function Score(m, refV, refN, guild, now)
         local p = (m.burst >= 12 and 20) or (m.burst >= 6 and 10) or 0
         if p > 0 then
             s = s + p * damp
-            R[#R + 1] = { "%d retraits en moins d'une heure", m.burst }
+            R[#R + 1] = { "%d retraits en moins d'une heure", m.burst, p = p * damp }
         end
     end
     if m.snipes >= 2 and damp > 0 then
-        s = s + ((m.snipes >= 5) and 12 or 6) * damp
-        R[#R + 1] = { "A repris %d fois ce que d'autres venaient de déposer", m.snipes }
+        local p = ((m.snipes >= 5) and 12 or 6) * damp
+        s = s + p
+        R[#R + 1] = { "A repris %d fois ce que d'autres venaient de déposer", m.snipes, p = p }
     end
     if m.left and m.left >= m.lastOut - 3600 and m.balance < 0 then
-        s = s + ((rel >= 1) and 40 or 15)
-        R[#R + 1] = { "N'est plus dans la guilde depuis le %s", day = m.left }
+        local p = (rel >= 1) and 40 or 15
+        s = s + p
+        R[#R + 1] = { "N'est plus dans la guilde depuis le %s", day = m.left, p = p }
     end
     if m.joined and now - m.joined < 14 * 86400 and m.balance < 0 then
         s = s + 10
         local days = math.floor((now - m.joined) / 86400)
-        R[#R + 1] = (days < 1) and { "Dans la guilde depuis moins d'un jour" }
-            or { (days > 1) and "Dans la guilde depuis %d jours seulement" or "Dans la guilde depuis %d jour seulement", days }
+        R[#R + 1] = (days < 1) and { "Dans la guilde depuis moins d'un jour", p = 10 }
+            or { (days > 1) and "Dans la guilde depuis %d jours seulement" or "Dans la guilde depuis %d jour seulement", days, p = 10 }
     end
     s = math.min(100, math.floor(s + 0.5))
     m.score = s
@@ -662,6 +664,7 @@ function A.Get(periodKey, onReady)
         if pending[periodKey] == p then pending[periodKey] = nil end
         cache[periodKey] = { ver = ver, guild = guild, result = r }
         result = r
+        if A.LiveResult then A.LiveResult(periodKey, r, guild, ver) end      -- (3.5.0) l'alerte galeux en direct
         if p.job and onReady then onReady() end
     end)
     if result then return result, false end
@@ -683,7 +686,8 @@ function A.NotifyRisks()
         if not r then return end
         local now, names = GetServerTime(), {}
         for _, m in ipairs(r.watch) do
-            if m.shownLevel == "high" and now - (guild.notified[m.key] or 0) > 7 * 86400 then
+            if m.shownLevel == "high" and now - (guild.notified[m.key] or 0) > 7 * 86400
+                and not (A.LiveMarked and A.LiveMarked(m.key)) then        -- (3.5.0, son alerte va venir)
                 guild.notified[m.key] = now
                 names[#names + 1] = m.name
             end
@@ -694,10 +698,10 @@ function A.NotifyRisks()
         shown = table.concat(shown, ", ")
         local more = #names - 3
         if more <= 0 then
-            GBW.Print(ns.Tf("|cffff6666Gualeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi.", shown))
+            GBW.Print(ns.Tf("|cffff6666Galeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi.", shown))
         else
-            GBW.Print(ns.Tf(ns.W.One(more) and "|cffff6666Gualeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."
-                or "|cffff6666Gualeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi.", shown, GBW.Num(more)))
+            GBW.Print(ns.Tf(ns.W.One(more) and "|cffff6666Galeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."
+                or "|cffff6666Galeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi.", shown, GBW.Num(more)))
         end
     end
     local r, busy = A.Get("30", function() report((A.Get("30"))) end)
@@ -707,6 +711,238 @@ end
 function A.Busy()
     return #jobs > 0
 end
+
+-- ---------------------------------------------------------------------------
+-- (3.5.0) L'alerte galeux en direct, chez un officier
+-- ---------------------------------------------------------------------------
+-- Un joueur qui passe « Galeux confirmé » (sur 30 jours, comme le bouton rouge et A.NotifyRisks) à cause de retraits
+-- que la banque date de moins d'une heure, dans une lecture faite il y a moins de 10 minutes : la nôtre, celle qu'un
+-- officier vient de faire et nous envoie, une ligne de témoin confirmée sur le moment (Core.lua, GBW.LiveLine).
+-- Rien n'est en direct avant la fin de notre premier rattrapage d'historique de la session (H.CaughtUp), ni dans une
+-- lecture rejouée après un historique, ni dans la première lecture de chaque journal dans l'heure qui suit la connexion
+-- (w.late : un rattrapage de ce qui s'est passé avant), ni une ligne qu'un autre nous envoie et qui a pu précéder notre
+-- connexion : lue moins d'une heure après elle (la banque ne date qu'à l'heure près), sauf si nous avons déjà lu ce journal
+-- nous-mêmes depuis (une ligne encore dans le journal y était alors : neuve pour nous, elle est venue après).
+-- Le repère (live.base) dit qui était confirmé ; il est refait par chaque jugement et chaque bilan à jour, et au plus
+-- toutes les 10 minutes quand l'archive a changé. Entre deux repères, un joueur dont arrive ce qui n'est pas en direct
+-- (un retrait plus ancien, lu plus tôt ou en retard, une ligne que l'historique apporte ou vérifie, un choix d'officier)
+-- est mis de côté (live.touched, GBW.LiveTouch) : ce qui le ferait passer ne serait pas seulement en direct. Un retrait
+-- en direct marque son joueur s'il n'était ni confirmé ni mis de côté ; LIVE_WAIT s après le dernier, sur un bilan qui
+-- contient ces retraits, chaque joueur marqué qui est confirmé a son alerte : une ligne dans le chat, et un bandeau rouge
+-- chez soi (Banner.lua, BN.Alert). Une fois par joueur (guild.alerted), de nouveau s'il a été validé depuis ; jamais
+-- soi-même, jamais « Inconnu » (la liste blanche et les validés ne sont jamais confirmés). Seulement un rang qui voit la
+-- fenêtre, /gbw notify à oui. Le gros calcul ne tourne que pour un joueur marqué, ou pour refaire le repère.
+local LIVE_FRESH = 3600         -- la banque date la ligne de 0 h : faite il y a moins d'une heure
+local LIVE_READ = 600           -- et la lecture qui l'apporte a été faite il y a moins de 10 minutes
+local LIVE_WAIT = 2             -- le jugement, 2 s après le dernier retrait en direct
+local LIVE_LOOK = 15            -- le battement qui pose le repère quand il manque
+local LIVE_REFRESH = 600        -- le repère refait au plus toutes les 10 minutes quand l'archive a changé
+local LIVE_TOUCH_WAIT = 30      -- ... et 30 s après le dernier joueur mis de côté (pour qu'il ne le reste pas), au plus
+local LIVE_TOUCH_GAP = 60       -- une fois par minute
+local LIVE_STUCK = 120          -- un calcul attendu depuis 2 minutes sans finir : relancé
+local LIVE_POLLS = 180          -- un bilan qui ne finit pas : chaque seconde, puis toutes les 5 s, environ 11 minutes
+local live = { marks = {}, touched = {}, base = nil, ver = nil, guild = nil, timer = false, at = 0, refreshed = 0,
+    polls = 0, markVer = 0 }
+
+local function LiveOn()
+    return GBW.Viewer and GBW.Viewer() and GuildBankWatchDB and GuildBankWatchDB.settings.notify and true or false
+end
+
+local function CaughtUp() return ns.H and ns.H.CaughtUp and ns.H.CaughtUp() end
+
+-- qui est « Galeux confirmé » dans ce bilan (la liste des galeux : ni la liste blanche, ni un validé qui n'a pas
+-- recommencé)
+local function Confirmed(r)
+    local set = {}
+    for _, m in ipairs(r.watch) do if m.shownLevel == "high" then set[m.key] = true end end
+    return set
+end
+
+-- le repère ; les joueurs mis de côté ne le sont plus que si ce bilan est à jour (il contient ce qui les a touchés)
+local function SetBase(r, guild, ver)
+    live.base, live.ver, live.guild, live.refreshed = Confirmed(r), ver, guild, GetTime()
+    if ver == Version() then for k in pairs(live.touched) do live.touched[k] = nil end end
+end
+
+-- un bilan de 30 jours vient d'être fait (A.Get) : le repère le suit s'il est à jour, sauf si des retraits en direct
+-- attendent leur jugement (le repère doit dire qui était confirmé avant eux)
+function A.LiveResult(periodKey, r, guild, ver)
+    -- (un calcul relancé par le jugement : la fenêtre qui l'attendait se refait)
+    if periodKey == "30" and live.kicked then live.kicked = nil; GBW.ScheduleRefresh() end
+    if periodKey ~= "30" or not r or ver ~= Version() or next(live.marks) then return end
+    SetBase(r, guild, ver)
+end
+
+local function Touch(key)
+    live.touched[key] = true
+    live.marks[key] = nil
+    live.touchedAt = GetTime()
+end
+
+-- ce qui arrive d'un joueur sans être en direct (History.lua, Core.lua) : mis de côté jusqu'au prochain repère
+function GBW.LiveTouch(guild, who)
+    if live.base and who and who ~= "" then Touch(GBW.Key(who)) end
+end
+
+-- (le message de la fermeture de la banque ne dit pas un joueur qui attend son jugement, A.NotifyRisks)
+function A.LiveMarked(key) return live.marks[key] == true end
+
+-- les deux raisons qui pèsent le plus (leurs points, p), pour la ligne du bas du bandeau : en minuscule au début ;
+-- « sur la période » y est « en 30 jours »
+function A.BannerReasons(R)
+    local list = {}
+    for i, r in ipairs(R or {}) do list[#list + 1] = { r = r, i = i } end
+    table.sort(list, function(a, b)
+        local pa, pb = a.r.p or 0, b.r.p or 0
+        if pa ~= pb then return pa > pb end
+        return a.i < b.i
+    end)
+    local out = {}
+    for k = 1, math.min(2, #list) do
+        local r = list[k].r
+        local text = (type(r) == "table" and r[1] == "N'a rien déposé sur la période") and ns.Tr("n'a rien déposé en 30 jours")
+            or A.ReasonText(r)
+        out[k] = text:gsub("^%u", string.lower)
+    end
+    return out
+end
+
+-- une alerte de plus pour ce joueur ? une seule, sauf s'il a été validé depuis ; jamais soi-même
+local function Allowed(guild, key)
+    if key == GBW.Key(GBW.Me()) then return false end
+    local at = guild.alerted and guild.alerted[key]
+    if at then
+        local v = GBW.Verdict(guild, key)
+        if not (v and v.s == "ok" and (v.t or 0) > at) then return false end
+    end
+    return true
+end
+
+local function Alert(guild, m)
+    local now = GetServerTime()
+    guild.alerted = guild.alerted or {}
+    guild.alerted[m.key] = now
+    guild.notified[m.key] = now          -- (le message de la fermeture de la banque ne le redit pas, A.NotifyRisks)
+    local c = ns.UI and ns.UI.ClassColor and ns.UI.ClassColor(m.class)
+    local name = GBW.WhoLabel(m.name)
+    if c then name = string.format("|cff%02x%02x%02x", math.floor(c[1] * 255 + 0.5), math.floor(c[2] * 255 + 0.5),
+        math.floor(c[3] * 255 + 0.5)) .. name .. "|r" end
+    GBW.Print(ns.Tf("|cffff6666Galeux détecté|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi.", name))
+    if ns.Banner and ns.Banner.Alert then ns.Banner.Alert(m.key, m.class, A.BannerReasons(m.shownReasons)) end
+end
+A.LiveAlert = Alert
+
+-- le jugement, sur un bilan qui contient chaque retrait marqué ; puis le repère, refait sur lui
+local function Decide(guild, r, ver)
+    local conf = Confirmed(r)
+    if live.base and live.guild == guild and LiveOn() then
+        local keys = {}
+        for key in pairs(live.marks) do
+            if conf[key] and not live.base[key] and not live.touched[key] and r.members[key] and Allowed(guild, key) then
+                keys[#keys + 1] = key
+            end
+        end
+        table.sort(keys)
+        for _, key in ipairs(keys) do Alert(guild, r.members[key]) end
+    end
+    for k in pairs(live.marks) do live.marks[k] = nil end
+    SetBase(r, guild, ver)
+end
+
+local function DataOf(ver) return tonumber(tostring(ver):match("^(%d+)")) or -1 end
+
+local function Judge()
+    live.timer = false
+    local guild = GBW:GetGuild()
+    if not guild or not next(live.marks) then live.polls = 0; return end
+    -- le dernier bilan fini, s'il contient déjà les retraits marqués
+    local c = cache["30"]
+    if c and c.guild == guild and DataOf(c.ver) >= live.markVer then live.polls = 0; Decide(guild, c.result, c.ver); return end
+    -- un calcul en cours qui les contiendra : on l'attend sans le relancer (relancé à chaque changement de l'archive, il
+    -- ne finirait jamais pendant qu'on est à la banque) ; sinon un calcul neuf
+    local p = pending["30"]
+    if p and p.guild == guild and DataOf(p.ver) >= live.markVer then
+        -- (un calcul qui ne finit pas en 2 minutes, arrêté par une erreur : relancé)
+        if live.waitJob ~= p then live.waitJob, live.waitSince = p, GetTime() end
+        if GetTime() - live.waitSince > LIVE_STUCK then
+            live.waitJob, live.kicked = nil, true
+            A.Cancel(p.job)
+            pending["30"] = nil
+            p = nil
+        end
+    end
+    if not (p and p.guild == guild and DataOf(p.ver) >= live.markVer) then
+        local r, busy = A.Get("30")
+        if r and not busy then live.polls = 0; Decide(guild, r, Version()); return end
+    end
+    live.polls = live.polls + 1
+    if live.polls > LIVE_POLLS then
+        live.polls = 0
+        for k in pairs(live.marks) do live.marks[k] = nil end
+        return
+    end
+    live.timer = true
+    C_Timer.After(live.polls > 60 and 5 or 1, Judge)
+end
+
+local function JudgeSoon()
+    live.at = GetTime() + LIVE_WAIT
+    if live.timer then return end
+    live.timer, live.polls = true, 0
+    local function Wait()
+        local left = live.at - GetTime()
+        if left > 0.05 then C_Timer.After(left, Wait) else Judge() end
+    end
+    C_Timer.After(LIVE_WAIT, Wait)
+end
+
+-- un retrait qui vient de devenir vérifié pendant une lecture (Core.lua) ; w : la ligne de cette lecture, avec ce que
+-- la banque y disait de son âge (o, en secondes, à l'heure près : t + o est l'heure de la lecture), late (en retard) et
+-- own (notre propre lecture)
+function GBW.LiveLine(guild, w)
+    local d = w and w.data
+    if not d or d.type ~= "withdraw" or not d.who or d.who == "" or d.who == GBW.UNKNOWN then return end
+    local key = GBW.Key(d.who)
+    local R = type(d.t) == "number" and type(w.o) == "number" and d.t + w.o
+    local once = GBW.readOnce
+    local read = once and once[(d.kind == "money") and "money" or ("tab" .. tostring(d.tab))]
+    local fresh = not w.late and R and w.o < LIVE_FRESH and GetServerTime() - R <= LIVE_READ
+        and (w.own or R - LIVE_FRESH >= (GBW.loginAt or 0) or (read and R >= read)) and CaughtUp() and LiveOn()
+    if not fresh then
+        if live.base then Touch(key) end
+        return
+    end
+    if not live.base or live.guild ~= guild or live.base[key] or live.touched[key] or not Allowed(guild, key) then return end
+    live.marks[key] = true
+    if GBW.dataVersion > live.markVer then live.markVer = GBW.dataVersion end
+    JudgeSoon()
+end
+
+-- le repère : posé quand il manque (notre premier rattrapage fini, l'accès donné), refait au plus toutes les
+-- 10 minutes quand l'archive a changé, 30 s après qu'un joueur a été mis de côté (rien n'est calculé tant que rien ne
+-- change)
+if C_Timer and C_Timer.NewTicker then
+    C_Timer.NewTicker(LIVE_LOOK, function()
+        if live.timer or next(live.marks) or not LiveOn() or not CaughtUp() then return end
+        local guild = GBW:GetGuild()
+        if not guild then return end
+        if live.base and live.guild == guild then
+            if live.ver == Version() then
+                -- (rien n'a changé depuis ce repère : ce qui a été mis de côté depuis n'a rien changé)
+                for k in pairs(live.touched) do live.touched[k] = nil end
+                return
+            end
+            if next(live.touched) then
+                if GetTime() - (live.touchedAt or 0) < LIVE_TOUCH_WAIT or GetTime() - live.refreshed < LIVE_TOUCH_GAP then return end
+            elseif GetTime() - live.refreshed < LIVE_REFRESH then return end
+        end
+        local r, busy = A.Get("30")
+        if r and not busy then SetBase(r, guild, Version()) end      -- (en cours : A.LiveResult le pose à la fin)
+    end)
+end
+
+-- (pour le simulateur)
+function A.LiveState() return live end
 
 -- ---------------------------------------------------------------------------
 -- L'anglais des textes de ce fichier
@@ -722,6 +958,9 @@ ns.AddEN({
     ["Ses dépôts valent %d %% de ses retraits"] = "Deposits worth %d%% of withdrawals",
     ["A envoyé %d lignes démenties par le journal de la banque"] = "Sent %d entries that the bank log disproved",
     ["N'a rien déposé sur la période"] = "Deposited nothing in this period",
+    ["n'a rien déposé en 30 jours"] = "deposited nothing in 30 days",          -- (3.5.0, le bandeau de l'alerte)
+    ["|cffff6666Galeux détecté|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+        "|cffff6666Leech detected|r: %s. Type |cffffff00/gbw|r to see why.",
     ["Retire plus de 20 fois plus que la plupart des membres"] = "Withdraws over 20 times more than most members",
     ["Retire %d fois plus que la plupart des membres"] = "Withdraws %d times more than most members",
     ["%d retraits en moins d'une heure"] = "%d withdrawals in under an hour",
@@ -731,10 +970,10 @@ ns.AddEN({
     ["Dans la guilde depuis %d jours seulement"] = "Joined the guild only %d days ago",
     ["Dans la guilde depuis %d jour seulement"] = "Joined the guild only %d day ago",
     -- après une visite à la banque (A.NotifyRisks)
-    ["|cffff6666Gualeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+    ["|cffff6666Galeux détectés|r : %s. Tape |cffffff00/gbw|r pour voir pourquoi."] =
         "|cffff6666Leeches detected|r: %s. Type |cffffff00/gbw|r to see why.",
-    ["|cffff6666Gualeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+    ["|cffff6666Galeux détectés|r : %s et %s autre. Tape |cffffff00/gbw|r pour voir pourquoi."] =
         "|cffff6666Leeches detected|r: %s and %s more. Type |cffffff00/gbw|r to see why.",
-    ["|cffff6666Gualeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi."] =
+    ["|cffff6666Galeux détectés|r : %s et %s autres. Tape |cffffff00/gbw|r pour voir pourquoi."] =
         "|cffff6666Leeches detected|r: %s and %s more. Type |cffffff00/gbw|r to see why.",
 })

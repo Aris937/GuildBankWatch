@@ -462,8 +462,11 @@ local function Confirm0(guild, j, p)
     elseif p[9] and p[9]:sub(1, 1) ~= "*" then GBW.Verify(guild, j, p[9]) end  -- un officier la tient d'un témoin
 end
 local function Confirm(guild, j, p)
+    local E0 = guild.E
+    local v0, rd0, cf0 = E0.v[j], E0.rd[j], E0.cf[j]
     Confirm0(guild, j, p)
     local E = guild.E
+    if GBW.LiveTouch and (E.v[j] ~= v0 or E.rd[j] ~= rd0 or E.cf[j] ~= cf0) then GBW.LiveTouch(guild, E.who[j]) end   -- (3.5.0)
     if p.trusted then Gave(guild, p.from, E.u[j], E.t[j], E.v[j], E.rd[j], E.cf[j], p) end
 end
 
@@ -477,6 +480,7 @@ local function Insert(guild, p)
     local name = false
     if id and C_Item and C_Item.GetItemNameByID then name = C_Item.GetItemNameByID(id) or false end
     local u = GBW.StoreRaw(guild, t, kt, who, id, n, tab, name, ex, GetServerTime(), v, rd, cf)
+    if GBW.LiveTouch then GBW.LiveTouch(guild, who) end         -- (3.5.0) jamais en direct
     if p.coarse then
         guild.coarse = guild.coarse or {}
         guild.coarse[u] = p.coarse
@@ -500,6 +504,10 @@ end
 function H.OnLogin()
     Wake(START_DELAY)
 end
+
+-- (3.5.0) Notre premier rattrapage d'historique de la session est fini, ou la synchro est coupée : avant, rien n'est
+-- en direct pour l'alerte galeux (Analysis.lua)
+function H.CaughtUp() return settled or not GuildBankWatchDB.settings.sync end
 
 -- La vérification (2.5.2). Une ligne reçue « relayée » (l'historique d'un témoin ; jusqu'à la
 -- 2.5.1, sur WoW Forever, celui de tout officier, qui ne se reconnaissait pas comme tel) reste
@@ -1181,7 +1189,8 @@ function H.OnLines(payload)
             -- est-ce ? elle attend le rapprochement d'ensemble)
             -- (une ligne d'objet sans son objet, venue d'une archive d'avant la 2.5.2, n'entre
             -- pas : l'archive n'en garde aucune, voir Same dans Core.lua)
-            if not BlankLine(p) then
+            -- ((3.5.0) ni une ligne qu'aucune action de la banque ne peut donner, GBW.Impossible)
+            if not BlankLine(p) and not GBW.Impossible(p[2], p[4], p[5], p[6]) then
                 local took = p.su and SuOf(s, req.from)
                 local same = took and Took(E, took[p.su], p[1])
                 if same then

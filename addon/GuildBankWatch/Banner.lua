@@ -10,6 +10,9 @@
 -- animations du jeu. Le cadre est fait au premier bandeau, puis réutilisé. Les traits fins sont posés au pixel de
 -- l'écran. Les images : Media/Banner.tga (Developpement/tools/banner_media.py), leur place dans BannerAtlas.lua.
 -- /gbw bandeau on|off (banner) : les bandeaux ; /gbw son on|off (sound) : leur son.
+-- (3.5.0) L'alerte galeux en direct (Analysis.lua) : le même bandeau en rouge (sorte « g »), seulement chez l'officier
+-- qui l'a repérée, jamais envoyé ; son liseré, sa lueur et son aura clignotent doucement (toutes les 1,3 s) ; 10 s à
+-- l'écran (la maquette : maquette/Galeux). Le bandeau du gagnant part 2 s après le message de guilde (L.WinBanner).
 
 local ADDON, ns = ...
 local GBW, W, UI = ns.GBW, ns.W, ns.UI
@@ -29,15 +32,17 @@ local SEP_GAP, COIN, COIN_GAP = 9, 13, 5
 local SHEEN_IN = 0                        -- le reflet va jusqu'aux bouts arrondis (ses coins : presque rien)
 BN.Y = -186                               -- le haut du bandeau, depuis le haut de l'écran
 BN.OPEN, BN.CLOSE = 0.45, 0.28
-BN.HOLD = { o = 6, w = 8 }                -- ce qu'il reste à l'écran
+BN.HOLD = { o = 6, w = 8, g = 10 }        -- ce qu'il reste à l'écran
 BN.LATE = 600                             -- au-delà de 10 minutes, il ne s'affiche plus
--- les sons du jeu joués à l'ouverture du bandeau : l'hôtel des ventes qui s'ouvre, les pièces ramassées
-BN.SOUND = { o = SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN or 5274, w = SOUNDKIT and SOUNDKIT.LOOT_WINDOW_COIN_SOUND or 120 }
+-- les sons du jeu joués à l'ouverture du bandeau : l'hôtel des ventes qui s'ouvre, les pièces ramassées ; l'alerte
+BN.SOUND = { o = SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN or 5274, w = SOUNDKIT and SOUNDKIT.LOOT_WINDOW_COIN_SOUND or 120,
+    g = SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959 }
 
 local INK = { 0.914, 0.922, 0.941 }
 local MUTED = { 0.643, 0.667, 0.710 }
 local GOLD = { 0.953, 0.780, 0.310 }
 local KICK = { 0.871, 0.710, 0.380 }
+local KICK_RED = { 0.910, 0.525, 0.486 }  -- (3.5.0) le titre de l'alerte
 
 local function Hex(c)
     local f = math.floor
@@ -62,6 +67,16 @@ local function GlowOpen(t)
 end
 local function AuraBreath(t) return 0.85 + 0.15 * math.cos(TWO_PI * (t - 0.45) / 2.6) end
 BN.GLOW_HELD = Breath(BN.OPEN)            -- la lueur quand le jeu prend la suite (0,82)
+-- (3.5.0) l'alerte : le clignotement (de 0 à 1, au plus fort à 0,45 s, toutes les 1,3 s), sa lueur, son liseré
+local BLINK = 1.3
+local function Blink(t) return 0.5 + 0.5 * math.cos(TWO_PI * (t - 0.45) / BLINK) end
+local function GlowOpenAlert(t)
+    local r = OutCubic(Clamp((t - 0.05) / 0.30))
+    local d = (t - 0.30) / 0.07
+    return math.min(1, r * (0.55 + 0.35 * Blink(t)) + 0.32 * math.exp(-d * d))
+end
+BN.GLOW_ALERT = 0.90                      -- sa lueur au plus fort (0,55 à 0,90)
+BN.EDGE_HELD = 0.85                       -- son liseré au plus fort (0,30 à 0,85)
 -- les étincelles du gagnant : leur direction (en degrés, 0 vers le haut) et leur course, depuis le bord du médaillon
 local RIM = 22
 local SPARKS = { { -100, 34 }, { -75, 44 }, { -50, 30 }, { -25, 48 }, { 0, 36 }, { 25, 46 }, { 50, 32 }, { 75, 42 }, { 100, 38 } }
@@ -118,7 +133,8 @@ local function Font(fs, path, size)
     fs:SetShadowOffset(0, -1)
 end
 
--- une animation de transparence qui va et vient (la lueur qui respire), jouée par le jeu
+-- une animation de transparence qui va et vient (la lueur qui respire), jouée par le jeu ; (3.5.0) son plus bas et sa
+-- demi-période se règlent avant chaque bandeau (Breathe)
 local function BreathGroup(frame, low)
     local g = frame:CreateAnimationGroup()
     if not g then return nil end
@@ -126,7 +142,14 @@ local function BreathGroup(frame, low)
     local a = g:CreateAnimation("Alpha")
     a:SetFromAlpha(1); a:SetToAlpha(low)
     a:SetDuration(1.3); a:SetSmoothing("IN_OUT")
+    g.fade = a
     return g
+end
+
+local function Breathe(g, low, half)
+    if not g then return end
+    if g.fade then g.fade:SetToAlpha(low); g.fade:SetDuration(half) end
+    g:Play()
 end
 
 local function Build()
@@ -192,6 +215,12 @@ local function Build()
     F.rglow:SetHeight(40)
     F.rglow:SetPoint("TOP", root, "TOP", 0, -TOP)
     F.glowBreath = BreathGroup(F.glowF, 0.58 / BN.GLOW_HELD)
+    -- (3.5.0) 6. le liseré rouge de l'alerte, sur la plaque : son apparition (edgeOut), son clignotement (edgeF)
+    F.edgeOut = Child(root, 6, F.plate)
+    F.edgeF = Child(F.edgeOut, 6, F.edgeOut)
+    ThreeSlice(F.edgeF, "ARTWORK", "edge")
+    F.edgeBlink = BreathGroup(F.edgeF, 0.30 / BN.EDGE_HELD)
+    F.edgeOut:Hide()
     F.ruleF = Child(root, 7, root)
     F.rule = Piece(F.ruleF, "ARTWORK", "rule", "H")
     F.rule:SetPoint("TOP", root, "TOP", 0, -TOP)
@@ -251,8 +280,8 @@ local function Width(path, size, text)
     return m:GetStringWidth()
 end
 
--- le titre espacé : une lettre par texte (le jeu n'espace pas les lettres), placées une fois par bandeau
-local function Letters(text)
+-- le titre espacé : une lettre par texte (le jeu n'espace pas les lettres), placées une fois par bandeau ; c : sa couleur
+local function Letters(text, c)
     local space = K_SPACE * K_SIZE
     local x, k, total = 0, 0, 0
     local chars = {}
@@ -265,9 +294,9 @@ local function Letters(text)
             if not fs then
                 fs = F.textF:CreateFontString(nil, "OVERLAY")
                 Font(fs, W.BODY, K_SIZE)
-                fs:SetTextColor(KICK[1], KICK[2], KICK[3])
                 F.letters[k] = fs
             end
+            fs:SetTextColor(c[1], c[2], c[3])
             fs:SetText(ch)
             fs:Show()
             F.kx[k] = x
@@ -311,7 +340,9 @@ local function Lay(q)
         return w
     end
     local subW = Sub()
-    local kickW = Letters(q.kicker) + 2 * (K_RULE + K_GAP)
+    local alert = q.kind == "g"
+    F.alert = alert
+    local kickW = Letters(q.kicker, alert and KICK_RED or KICK) + 2 * (K_RULE + K_GAP)
     -- trop large (un nom « Prénom Nom » de WoW Forever et un gros lot) : la ligne en plus petit, jusqu'à 14
     local room = MAX_W - 2 * PAD
     while mainW > room and size > 14 do
@@ -319,6 +350,8 @@ local function Lay(q)
         Font(F.main, W.HEAD, size)
         mainW = MainW()
     end
+    -- (3.5.0) les deux raisons d'une alerte qui ne tiennent pas : la seconde n'est pas dite
+    while q.drop and subW > room and #q.sub > 1 do table.remove(q.sub); subW = Sub() end
     while subW > room and subSize > 11 do subSize = subSize - 1; subW = Sub() end
     -- la largeur : de 440 à 620, plus large seulement si un texte ne tiendrait pas (jamais coupé) ; un nombre pair de
     -- pixels, pour que son milieu tombe sur un pixel
@@ -350,9 +383,17 @@ local function Lay(q)
     -- la ligne dorée : deux points de haut, au pixel
     F.rule:SetHeight(math.max(F.unit, Snap(2)))
     -- le médaillon de ce bandeau
-    local p, s = A[q.kind == "w" and "medal_win" or "medal_start"], A.size
+    local p, s = A[(q.kind == "w" and "medal_win") or (alert and "medal_alert") or "medal_start"], A.size
     F.medal:SetTexCoord(p[1] / s, (p[1] + p[3]) / s, p[2] / s, (p[2] + p[4]) / s)
     F.medalW, F.medalH = p[3], p[4]
+    -- (3.5.0) ses couleurs : dorées, ou rouges pour l'alerte (la ligne, sa lueur, l'aura, les filets ; le liseré)
+    local red = alert and "_red" or ""
+    F.rule:SetTexCoord(Coords("rule" .. red, "H"))
+    F.rglow:SetTexCoord(Coords("rglow" .. red))
+    F.aura:SetTexCoord(Coords("aura" .. red))
+    F.krL:SetTexCoord(Coords("krL" .. red, "KL"))
+    F.krR:SetTexCoord(Coords("krR" .. red, "KR"))
+    F.edgeOut:SetShown(alert)
 end
 
 -- le titre posé (il glisse avec son apparition)
@@ -398,19 +439,21 @@ local function PlaceSub(dy, alpha)
 end
 
 -- le mouvement à un instant : ouverture (open) ou fermeture, t secondes après son départ (make_bandeaux.py,
--- state()). y : le décalage du bandeau vers le haut ; tx : les trois lignes, { transparence, décalage vers le haut }
-local function Motion(t, open)
-    local v = { tx = {} }
+-- state()). y : le décalage du bandeau vers le haut ; tx : les trois lignes, { transparence, décalage vers le haut }.
+-- (3.5.0) alert : l'alerte galeux (make_galeux.py, state()) : sa lueur et son aura clignotent, son liseré (edge)
+local function Motion(t, open, alert)
+    local v = { tx = {}, edge = 0 }
     if open then
         local a = Clamp(t / 0.30)
         v.a, v.y = OutQuad(Clamp(t / 0.16)), 12 * (1 - OutCubic(a))          -- (part de 12 plus haut, descend)
         v.plate = 0.18 + 0.82 * OutCubic(a)
         v.rule = OutCubic(Clamp((t - 0.05) / 0.30))
-        v.glow = GlowOpen(t)
+        v.glow = alert and GlowOpenAlert(t) or GlowOpen(t)
         local m = Clamp((t - 0.08) / 0.26)
         v.medA = OutQuad(Clamp((t - 0.08) / 0.12))
         v.medK = 0.72 + 0.28 * OutBack(m)
-        v.aura = v.medA * AuraBreath(t)
+        v.aura = v.medA * (alert and (0.55 + 0.45 * Blink(t)) or AuraBreath(t))
+        if alert then v.edge = OutQuad(Clamp((t - 0.10) / 0.30)) * (0.30 + 0.55 * Blink(t)) end
         for i, d in ipairs({ { 0.14, 0.20 }, { 0.18, 0.22 }, { 0.23, 0.20 } }) do
             local x = Clamp((t - d[1]) / d[2])
             v.tx[i] = { OutQuad(x), -6 * (1 - OutCubic(x)) }                  -- (part de 6 plus bas, monte)
@@ -420,9 +463,10 @@ local function Motion(t, open)
         v.a, v.y = 1 - InQuad(Clamp((t - 0.12) / 0.16)), 10 * InCubic(Clamp((t - 0.06) / 0.22))   -- (remonte)
         v.plate = 1 - 0.82 * InCubic(Clamp((t - 0.06) / 0.22))
         v.rule = 1 - InCubic(Clamp((t - 0.02) / 0.22))
-        v.glow = BN.GLOW_HELD * (1 - InQuad(Clamp(t / 0.16)))
+        v.glow = (alert and BN.GLOW_ALERT or BN.GLOW_HELD) * (1 - InQuad(Clamp(t / 0.16)))
         v.medA, v.medK = 1 - InQuad(c), 1 - 0.08 * InQuad(c)
         v.aura = 1 - InQuad(c)
+        if alert then v.edge = BN.EDGE_HELD * (1 - InQuad(c)) end
         for i = 1, 3 do v.tx[i] = { 1 - InQuad(c), 4 * InQuad(c) } end
     end
     return v
@@ -432,7 +476,8 @@ BN.Motion = Motion
 -- une image du mouvement
 local function Frame(t, open)
     local w = F.w
-    local v = Motion(t, open)
+    local v = Motion(t, open, F.alert)
+    if F.alert then F.edgeOut:SetAlpha(v.edge) end
     local rootA, rootY, plate, rule, glow, aura, medA, medK, tx = v.a, v.y, w * v.plate, v.rule, v.glow, v.aura, v.medA, v.medK, v.tx
     F.root:SetAlpha(rootA)
     if F.x then F.root:SetPoint("TOPLEFT", UIParent, "TOPLEFT", F.x, Snap(BN.Y + rootY))
@@ -489,6 +534,7 @@ local function Done()
     f.root:Hide()
     if f.glowBreath then f.glowBreath:Stop() end
     if f.auraBreath then f.auraBreath:Stop() end
+    if f.edgeBlink then f.edgeBlink:Stop() end
     if f.sheenGroup then f.sheenGroup:Stop() end
     for _, s in ipairs(f.sparks) do if s.g then s.g:Stop() end; s.t:SetAlpha(0) end
     f.sheen:SetAlpha(0)
@@ -535,13 +581,22 @@ local function Show(q)
             end
         end
         if t >= BN.OPEN then
-            -- le jeu prend la suite : la lueur respire, le reflet et les étincelles finissent seuls
+            -- le jeu prend la suite : la lueur respire, le reflet et les étincelles finissent seuls ; (3.5.0) l'alerte
+            -- clignote : sa lueur, son aura et son liseré, toutes les 1,3 s
             Frame(BN.OPEN, true)
-            f.rglow:SetAlpha(BN.GLOW_HELD)
             f.aura:SetAlpha(1)
             f.root:SetScript("OnUpdate", nil)
-            if f.glowBreath then f.glowBreath:Play() end
-            if f.auraBreath then f.auraBreath:Play() end
+            if f.alert then
+                f.rglow:SetAlpha(BN.GLOW_ALERT)
+                f.edgeOut:SetAlpha(BN.EDGE_HELD)
+                Breathe(f.glowBreath, 0.55 / BN.GLOW_ALERT, BLINK / 2)
+                Breathe(f.auraBreath, 0.55, BLINK / 2)
+                Breathe(f.edgeBlink, 0.30 / BN.EDGE_HELD, BLINK / 2)
+            else
+                f.rglow:SetAlpha(BN.GLOW_HELD)
+                Breathe(f.glowBreath, 0.58 / BN.GLOW_HELD, 1.3)
+                Breathe(f.auraBreath, 0.70, 1.3)
+            end
             return
         end
         Frame(t, true)
@@ -701,7 +756,20 @@ function BN.SendEnd(live)
     Send({ "B3", "x", live.id, GetServerTime() })
 end
 
+-- (3.5.0) l'alerte galeux en direct (Analysis.lua) : un bandeau rouge chez soi seulement, jamais envoyé. key : le joueur ;
+-- class : sa classe ; reasons : ses deux raisons qui pèsent le plus (la seconde n'est pas dite si elles ne tiennent pas)
+function BN.Alert(key, class, reasons)
+    if not key or key == "" then return end
+    local now = GetServerTime()
+    local q = { kind = "g", id = key .. ":" .. now, t = now, kicker = Tr("BANQUE DE GUILDE"), drop = true,
+        main = Tf("Galeux détecté : %s", Hex(UI.ClassColor(class)) .. GBW.Short(key) .. "|r"), sub = {} }
+    for i = 1, math.min(2, #(reasons or {})) do q.sub[i] = reasons[i] end
+    BN.Take(q)
+end
+
 ns.AddEN({
+    ["BANQUE DE GUILDE"] = "GUILD BANK",
+    ["Galeux détecté : %s"] = "Leech detected: %s",
     ["JACKPOT DE LA GUILDE"] = "GUILD JACKPOT",
     ["Jackpot ouvert pour %s"] = "Jackpot open for %s",
     ["donne de l'or à la banque de guilde : %s po = 1 ticket"] = "deposit gold in the guild bank: %sg = 1 ticket",

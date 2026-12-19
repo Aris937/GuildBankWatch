@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.5.0
+
+Fixes and lottery improvements.
+
+Correctifs et améliorations de la loterie.
+
 ## 3.4.0
 
 Added an animated on-screen notification, for those who have the addon, when a lottery starts and when it ends.
@@ -48,7 +54,7 @@ Correctifs de bugs importants, dont les doublons.
 
 New: in the history, a gold deposit made during a jackpot now says "during a lottery", in yellow (for jackpots from this version on). Fixes: a validated player no longer comes back in Leeches on their own, and a large history arrives much faster and in full, with no duplicate lines after a /reload.
 
-Nouveau : dans l'historique, un dépôt d'or fait pendant un jackpot est marqué « durant une loterie », en jaune (pour les jackpots à partir de cette version). Correctifs : un joueur validé ne revient plus tout seul dans les Gualeux, et un gros historique arrive bien plus vite et en entier, sans lignes en double après un /reload.
+Nouveau : dans l'historique, un dépôt d'or fait pendant un jackpot est marqué « durant une loterie », en jaune (pour les jackpots à partir de cette version). Correctifs : un joueur validé ne revient plus tout seul dans les Galeux, et un gros historique arrive bien plus vite et en entier, sans lignes en double après un /reload.
 
 ## 2.19.1
 

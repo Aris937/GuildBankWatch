@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "3.4.0"
+local VERSION = "3.5.0"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 
@@ -444,6 +444,46 @@ local function EncodeKT(kind, ttype)
     return k .. (TYPE_CODE[ttype] or (":" .. Clean(ttype, 30)))
 end
 
+-- (3.5.0) Une ligne qu'aucune action de la banque ne peut donner : un objet sans onglet, sans quantité ou en plus de
+-- 1 000 d'un coup (un paquet en fait au plus 200 dans ce jeu) ; de l'or avec un onglet, un objet ou un montant de 0 (sauf un
+-- « Dépôt auto ») ; un trou avec une quantité ou un objet. Vu le 2026-12-19 chez plusieurs officiers : des lignes reçues par l'historique dont la quantité
+-- et l'onglet venaient d'une ligne voisine (« 50 000 Potions de mana majeure », « 3 502 Peaux immaculées »), recopiées
+-- d'officier en officier. Elles n'entrent plus (History.lua) et celles déjà là sont démenties (GBW.Neutralize).
+function GBW.Impossible(kt, id, n, tab)
+    if type(kt) ~= "string" then return false end
+    local k = kt:sub(1, 1)
+    n = tonumber(n) or 0
+    if k == "i" then return type(tab) ~= "number" or tab < 1 or n < 1 or n > 1000 end
+    if k == "m" then return (tab ~= nil and tab ~= false) or (id ~= nil and id ~= false) or (n < 1 and kt ~= "ms") end
+    if k == "g" then return n ~= 0 or (id ~= nil and id ~= false) end
+    return false
+end
+
+-- (3.5.0) les lignes impossibles de l'archive deviennent démenties (v = -1), une fois par session : gardées, mais ni
+-- montrées, ni comptées, ni renvoyées par l'historique, comme une ligne que la banque a démentie ; personne n'en est
+-- accusé (guild.liars ne bouge pas). Une ligne non vérifiée ne compte plus dans ce que son témoin a en attente.
+function GBW.Neutralize(g)
+    local E = g.E
+    if not E then return 0 end
+    local T, KT, ID, N, TAB, V, RD, U = E.t, E.kt, E.id, E.n, E.tab, E.v, E.rd, E.u
+    -- (leurs numéros : /gbw status ne les compte pas comme démenties ; la table créée à la première, une sauvegarde
+    -- sans ligne impossible reste celle de la 3.4.0)
+    local NU = g.neutralU
+    local done = 0
+    for i = 1, #T do
+        if V[i] ~= -1 and GBW.Impossible(KT[i], ID[i], N[i], TAB[i]) then
+            local rd = RD[i]
+            if V[i] == 1 and rd and g.wcount and g.wcount[rd] then g.wcount[rd] = math.max(0, g.wcount[rd] - 1) end
+            V[i] = -1
+            if not NU then NU = {}; g.neutralU = NU end
+            NU[U[i]] = true
+            done = done + 1
+        end
+    end
+    if done > 0 then GBW.dataVersion = GBW.dataVersion + 1 end
+    return done
+end
+
 -- partie utile d'un lien d'objet, gardée seulement si elle dit plus que le numéro
 -- (suffixe "de l'ours", enchantement, châsses, bonus)
 local function ExtraLink(link)
@@ -795,7 +835,7 @@ local function InitDB()
     if s.alertItemCount == nil then s.alertItemCount = 0 end
     if s.sync == nil then s.sync = true end
     if s.discord == nil then s.discord = false end   -- file pour le futur script Discord
-    if s.notify == nil then s.notify = true end      -- prévenir des gualeux (ceux de l'onglet Gualeux)
+    if s.notify == nil then s.notify = true end      -- prévenir des galeux (ceux de l'onglet Galeux)
     db.outbox = db.outbox or {}
     db.sendQueue = db.sendQueue or {}
     db.postQueue = db.postQueue or {}
@@ -1191,6 +1231,12 @@ function GBW:GetGuild()
     end
     g.readAt   = g.readAt or {}
     g.notified = g.notified or {}
+    -- (3.5.0) l'alerte galeux en direct : [joueur] = son heure (Analysis.lua, qui la crée à la première alerte ; ni
+    -- créée ni gardée vide ici : une sauvegarde sans alerte reste celle de la 3.4.0)
+    if g.alerted then
+        for who, t in pairs(g.alerted) do if GetServerTime() - t > 90 * 86400 then g.alerted[who] = nil end end
+        if next(g.alerted) == nil then g.alerted = nil end
+    end
     g.pool     = nil
     g.hist     = g.hist or {}
     g.wseq     = g.wseq or {}      -- séquences de journal vues par les témoins
@@ -1209,6 +1255,12 @@ function GBW:GetGuild()
     if not g.unknownFixed then FixUnknown(g) end
     if not g.blankDone then FixBlank(g) end
     if not g.twinsDone then FixTwins(g) end
+    -- (3.5.0) une fois par session et par guilde : les lignes impossibles de l'archive (GBW.Neutralize)
+    GBW.neutral = GBW.neutral or {}
+    if not GBW.neutral[key] then
+        GBW.neutral[key] = true
+        GBW.Neutralize(g)
+    end
     g.vers = g.vers or {}          -- la version que chaque addon dit avec sa présence (2.5.2)
     -- une fois par session : les lignes de séquence d'avant la 2.5.1 retrouvent leur ligne d'archive
     if not GBW.linked[key] then
@@ -1276,6 +1328,7 @@ function GBW.SetVerdict(guild, key, s)
     guild.verdicts[key] = v
     GBW.infoVersion = GBW.infoVersion + 1
     if GBW.ShareVerdict then GBW.ShareVerdict(key, v) end
+    if GBW.LiveTouch then GBW.LiveTouch(guild, key) end                       -- (3.5.0)
 end
 
 -- roster, prix ou réglage changé : regroupé en une seule mise à jour
@@ -3147,11 +3200,11 @@ local function ProcessWindow(guild, bucket, W, own, tab, label, whole, fresh)
     if not own or fresh then GBW.WitnessAges(guild, bucket, W, rest, claims) end
     for i, j in pairs(Rematch(guild, bucket, W, rest, claims, born, unglued)) do found[i] = j end
     if #late > 0 then
-        for _, i in ipairs(late) do list[#list + 1] = i end
+        for _, i in ipairs(late) do list[#list + 1] = i; W[i].late = true end     -- (3.5.0, l'alerte galeux : en retard)
         table.sort(list)
     end
     GBW.MorePairs(guild, bucket, W, list, found, claims, born)
-    for _, i in ipairs(orphan) do list[#list + 1] = i end
+    for _, i in ipairs(orphan) do list[#list + 1] = i; W[i].late = true end     -- (3.5.0, de même)
     -- (3.0) Une ligne neuve pour nous, reçue d'un officier qui l'a lue, prend chez nous une ligne déjà
     -- vérifiée, à une autre heure : la même action lue par un autre, ou une action identique plus ancienne
     -- dont il tient, lui, la ligne à part. Rien ne change ici ; il est redemandé par l'historique, qui
@@ -3171,13 +3224,16 @@ local function ProcessWindow(guild, bucket, W, own, tab, label, whole, fresh)
         local j = found[i]
         if j then
             W[i].el.u, W[i].el.et = guild.E.u[j], guild.E.t[j]
+            local was = guild.E.v[j]
             Verify(guild, j, nil)
+            if was == 1 and guild.E.v[j] == 2 and GBW.LiveLine then GBW.LiveLine(guild, W[i]) end   -- (3.5.0)
         end
     end
     for k = #list, #list - #orphan + 1, -1 do list[k] = nil end
     for _, i in ipairs(list) do
         if not found[i] then
             local _, u = AddEntry(guild, W[i].data)
+            if GBW.LiveLine then GBW.LiveLine(guild, W[i]) end                -- (3.5.0) une ligne en direct
             W[i].el.u, W[i].el.et = u, W[i].data.t
             W[i].made = u          -- (2.19.2) la ligne que cette lecture a créée pour cette ligne du journal (TakeRead)
             -- (3.0) la ligne née d'une ligne qu'un officier a lue et nous envoie : il tient la sienne à
@@ -3363,7 +3419,11 @@ local function WitnessWindow(guild, bucket, W, sender)
             -- identiques ci-dessus, notre élément tient la ligne non vérifiée au nom du témoin : la lecture
             -- d'un second témoin, recollée sur l'élément du premier, la vérifiait, et un morceau forgé
             -- donnait ainsi deux lignes vérifiées pour une action.)
-            if j and known[i] ~= el.u then Verify(guild, j, sender) end
+            if j and known[i] ~= el.u then
+                local was = E.v[j]
+                Verify(guild, j, sender)
+                if was == 1 and E.v[j] == 2 and GBW.LiveLine then GBW.LiveLine(guild, W[i]) end   -- (3.5.0)
+            end
         elseif not known[i] and W[i].data.type ~= "move" and not Blank(W[i].data) and W[i].data.who ~= UNKNOWN then
             -- (ce que nos séquences de confiance connaissent déjà n'est ni ajouté ni confirmé ;
             -- une ligne lue sans son objet, voir Same, ne sert qu'à recoller : elle n'entre jamais
@@ -3410,14 +3470,16 @@ local function WitnessWindow(guild, bucket, W, sender)
     end
     for i, j in pairs(Rematch(guild, bucket, W, list, claims, nil, #newIdx == #W and next(known) == nil)) do found[i] = j end
     if #late > 0 then
-        for _, i in ipairs(late) do list[#list + 1] = i end
+        for _, i in ipairs(late) do list[#list + 1] = i; W[i].late = true end     -- (3.5.0, l'alerte galeux : en retard)
         table.sort(list)
     end
     for _, i in ipairs(list) do
         local j = found[i]
         if j then
             W[i].el.u, W[i].el.et = E.u[j], E.t[j]
+            local was = E.v[j]
             Verify(guild, j, sender)
+            if was == 1 and E.v[j] == 2 and GBW.LiveLine then GBW.LiveLine(guild, W[i]) end   -- (3.5.0)
         end
     end
     for _, i in ipairs(list) do
@@ -3487,6 +3549,14 @@ local function TakeRead(guild, r)
     guild.lastRaw[r.bucket] = r.fp
     guild.seq[r.bucket] = guild.seq[r.bucket] or {}
     local W = Orient(r.W, guild)
+    -- (3.5.0) une lecture rejouée après un historique, ou la première de ce journal dans l'heure qui suit la connexion
+    -- (ses lignes de « 0 h » ont pu précéder la connexion) : un rattrapage, pas du direct (l'alerte galeux, Analysis.lua ;
+    -- GBW.readOnce : les journaux déjà lus cette session)
+    local once = GBW.readOnce
+    if not once then once = {}; GBW.readOnce = once end
+    local late = r.late or (not once[r.bucket] and GetServerTime() - (GBW.loginAt or 0) < 3600)
+    for _, w in ipairs(W) do w.own = true; if late then w.late = true end end
+    once[r.bucket] = once[r.bucket] or GetServerTime()
     ConfirmHeads(guild)
     -- tant que le sens du journal n'est pas appris, W est peut-être à l'envers
     local whole = (GuildBankWatchDB.apiOrder ~= nil or #W == 1) or "maybe"
@@ -3551,6 +3621,13 @@ function GBW:ReadOne(which)
     -- journal vide, ou identique à la dernière lecture (rien de neuf, ou cache périmé)
     if #W == 0 then return end
     if fp == guild.lastRaw[bucket] then
+        -- (3.5.0) notre demande, et le journal revenu tel qu'il était : rien de neuf, mais lu (GBW.readOnce, l'alerte
+        -- galeux : ce qui y entrera ensuite viendra après)
+        if scanPending == which then
+            local once = GBW.readOnce
+            if not once then once = {}; GBW.readOnce = once end
+            once[bucket] = once[bucket] or GetServerTime()
+        end
         if which == "money" then GBW.MoneyLines(fp) end
         -- rien de neuf, mais le serveur vient de le redonner à notre demande : ce journal prouve
         -- encore ce que l'archive compte en trop (une fois par session et par journal ; la
@@ -3625,7 +3702,7 @@ end
 -- un journal gardé pendant l'historique d'un témoin, rangé maintenant
 GBW.ReplayRead = function(r)
     local guild = GBW:GetGuild()
-    if guild then TakeRead(guild, r) end
+    if guild then r.late = true; TakeRead(guild, r) end            -- (3.5.0, en retard : l'alerte galeux)
 end
 
 -- Loin de la banque, le jeu peut ne pas connaître le nombre d'onglets : on prend aussi ceux
@@ -4602,11 +4679,13 @@ function GBW.TakeVerdicts(sender, text)
             local mine = guild.verdicts[key]
             if not mine or t > (mine.t or 0) or (t == (mine.t or 0) and by > (mine.by or "")) then
                 guild.verdicts[key] = { s = s, t = t, by = by }
+                if GBW.LiveTouch then GBW.LiveTouch(guild, key) end           -- (3.5.0)
                 changed = true
             end
         end
     end
-    if changed then GBW:InfoChanged() end
+    -- ((3.5.0) la version change tout de suite : l'alerte galeux ne juge jamais sur un bilan d'avant ce choix)
+    if changed then GBW.infoVersion = GBW.infoVersion + 1; GBW:InfoChanged() end
 end
 
 local function ProcessReceived(sender, c, replay)
@@ -4637,7 +4716,7 @@ local function ProcessReceived(sender, c, replay)
             d.tab, d.tab1, d.tab2 = c.tab, tonumber(f[11]), tonumber(f[12])
             sig = ItemSig(d.type, d.who, d.id, (f[9] ~= "" and f[9]) or nil, d.n, d.tab1, d.tab2)
         end
-        W[i] = { sig = sig, t = t, o = o, data = d }
+        W[i] = { sig = sig, t = t, o = o, data = d, late = replay or nil }   -- (3.5.0, late : l'alerte galeux)
     end
     local seq = c.trusted and guild.seq[bucket] or guild.wseq[bucket]
     -- morceau plus vieux que tout ce qu'on garde : impossible à vérifier, on l'ignore
@@ -4939,6 +5018,14 @@ GBW:SetScript("OnEvent", function(self, event, ...)
             StartSender()
         end
     elseif event == "PLAYER_LOGIN" then
+        -- (3.5.0, l'alerte galeux : ce qui précède la connexion n'est pas en direct) l'heure de la connexion, gardée
+        -- après un /reload (revenu moins de 2 minutes après la déconnexion)
+        do
+            local db, now = GuildBankWatchDB, GetServerTime()
+            local l = db and db.login
+            if type(l) == "table" and l.who == MeKey() and l.at and l.out and now - l.out < 120 then GBW.loginAt = l.at
+            else GBW.loginAt = now end
+        end
         -- (2.18.1) le gestionnaire d'erreurs du jeu suivi dès la connexion (UI.Watch), pas seulement
         -- une fois la fenêtre ouverte
         if ns.UI and ns.UI.Watch then pcall(ns.UI.Watch) end
@@ -4960,6 +5047,8 @@ GBW:SetScript("OnEvent", function(self, event, ...)
             C_Timer.NewTicker(30, RemoteScan)
         end)
     elseif event == "PLAYER_LOGOUT" then
+        -- (3.5.0, ce personnage seulement : un autre du compte qui se connecte ensuite a sa propre heure)
+        if GuildBankWatchDB and GBW.loginAt then GuildBankWatchDB.login = { who = MeKey(), at = GBW.loginAt, out = GetServerTime() } end
         -- un historique reçu à moitié : le tour en cours s'arrête et range ce qu'il a apporté, avant
         -- la sauvegarde (History.lua, H.OnLogout ; sans faire échouer le reste si quelque chose casse)
         if ns.H and ns.H.OnLogout then pcall(ns.H.OnLogout) end
@@ -5089,8 +5178,8 @@ local function Command(msg)
             or "Son des bandeaux du jackpot : non (/gbw son on ou off)"))
     elseif cmd == "notify" then
         if rest == "off" then s.notify = false elseif rest == "on" then s.notify = true end
-        Print(Tr(s.notify and "Prévenir des gualeux : oui (/gbw notify on ou off)"
-            or "Prévenir des gualeux : non (/gbw notify on ou off)"))
+        Print(Tr(s.notify and "Prévenir des galeux : oui (/gbw notify on ou off)"
+            or "Prévenir des galeux : non (/gbw notify on ou off)"))
     elseif cmd == "discord" then
         if rest == "off" then s.discord = false elseif rest == "on" then s.discord = true end
         Print(Tr(s.discord and "File pour Discord : activée" or "File pour Discord : désactivée"))
@@ -5112,12 +5201,16 @@ local function Command(msg)
             or (remoteNow == "pas encore essayée" and "Lecture loin de la banque : pas encore essayée.")
             or "Lecture loin de la banque : pas de réponse du serveur."))
         if guild then
-            local unsure, wrong = 0, 0
-            for _, v in ipairs(guild.E.v) do
-                if v == 1 then unsure = unsure + 1 elseif v == -1 then wrong = wrong + 1 end
+            local unsure, wrong, set = 0, 0, 0
+            local NU, U = guild.neutralU or {}, guild.E.u
+            for i, v in ipairs(guild.E.v) do
+                if v == 1 then unsure = unsure + 1
+                elseif v == -1 then if NU[U[i]] then set = set + 1 else wrong = wrong + 1 end end
             end
             Print(Tf("Lignes de témoins non vérifiées : %s. Lignes démenties : %s. Lignes en double retirées : %s.",
                 Num(unsure), Num(wrong), Num(guild.dedup or 0)))
+            -- (3.5.0) les lignes impossibles écartées (GBW.Neutralize)
+            if set > 0 then Print(Tf("Lignes impossibles écartées : %s.", Num(set))) end
             -- qui a quelle version, parmi ceux entendus depuis une semaine
             local now, same, older, names = GetServerTime(), 0, 0, {}
             for name, t in pairs(guild.addon) do
@@ -5170,7 +5263,7 @@ local function Command(msg)
         Print(Tr("|cffffff00/gbw alertitems 100|r prévient d'un retrait d'au moins 100 objets d'un coup."))
         Print(Tr("|cffffff00/gbw trust 2|r donne accès à l'addon aux rangs 0 (chef de guilde) à 2, comme les Réglages, Accès à l'addon."))
         Print(Tr("|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."))
-        Print(Tr("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."))
+        Print(Tr("|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des galeux."))
         Print(Tr("|cffffff00/gbw bandeau on|r ou |cffffff00off|r : les bandeaux du jackpot à l'écran ; |cffffff00/gbw son on|r ou |cffffff00off|r : leur son."))
         Print(Tr("|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."))
         Print(Tr("|cffffff00/gbw bouton|r cache ou remet le bouton de la minicarte."))
@@ -5246,8 +5339,8 @@ ns.AddEN({
     ["Exemple : /gbw alertitems 100"] = "Example: /gbw alertitems 100",
     ["Partage avec la guilde : activé (/gbw sync on ou off)"] = "Sharing with the guild: on (/gbw sync on or off)",
     ["Partage avec la guilde : coupé (/gbw sync on ou off)"] = "Sharing with the guild: off (/gbw sync on or off)",
-    ["Prévenir des gualeux : oui (/gbw notify on ou off)"] = "Leech warnings: on (/gbw notify on or off)",
-    ["Prévenir des gualeux : non (/gbw notify on ou off)"] = "Leech warnings: off (/gbw notify on or off)",
+    ["Prévenir des galeux : oui (/gbw notify on ou off)"] = "Leech warnings: on (/gbw notify on or off)",
+    ["Prévenir des galeux : non (/gbw notify on ou off)"] = "Leech warnings: off (/gbw notify on or off)",
     ["File pour Discord : activée"] = "Discord queue: on",
     ["File pour Discord : désactivée"] = "Discord queue: off",
     ["Pas de minicarte : pas de bouton."] = "No minimap, so no button.",
@@ -5269,6 +5362,7 @@ ns.AddEN({
     ["Lecture loin de la banque : marche."] = "Remote bank reading: works.",
     ["Lecture loin de la banque : pas encore essayée."] = "Remote bank reading: not tried yet.",
     ["Lecture loin de la banque : pas de réponse du serveur."] = "Remote bank reading: no answer from the server.",
+    ["Lignes impossibles écartées : %s."] = "Impossible lines set aside: %s.",
     ["Lignes de témoins non vérifiées : %s. Lignes démenties : %s. Lignes en double retirées : %s."] =
         "Unverified entries from other players: %s. Disproved entries: %s. Duplicates removed: %s.",
     ["Addon en %s chez %s autres joueurs, autre version chez %s."] =
@@ -5286,7 +5380,7 @@ ns.AddEN({
         "|cffffff00/gbw trust 2|r gives ranks 0 (Guild Master) to 2 access to the addon, like the settings, Addon access.",
     ["|cffffff00/gbw sync on|r ou |cffffff00off|r : partager avec la guilde ce qu'on lit."] =
         "|cffffff00/gbw sync on|r or |cffffff00off|r: share what you read with the guild.",
-    ["|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des gualeux."] =
+    ["|cffffff00/gbw notify on|r ou |cffffff00off|r : prévenir des galeux."] =
         "|cffffff00/gbw notify on|r or |cffffff00off|r: warn about leeches.",
     ["|cffffff00/gbw status|r état de l'addon. |cffffff00/gbw reset|r recentre la fenêtre."] =
         "|cffffff00/gbw status|r shows the addon's state. |cffffff00/gbw reset|r centers the window.",
