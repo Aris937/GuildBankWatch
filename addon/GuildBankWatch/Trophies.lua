@@ -125,9 +125,11 @@ local function Signed(c)
 end
 local function Gold(c) return W.Group(math.floor((c or 0) / 10000 + 0.5)) end
 local function Date(t) return W.Date("%d/%m", t) end
+-- (3.3.1) sous 10 %, et de 99,5 à 100, comme la liste du jackpot (L.PctDigits) : jamais 0 pour une chance, même
+-- de 1 sur 300 000, ni 100 tant qu'elle n'est pas entière
 local function Pct(x)
     local v = (x or 0) * 100
-    local s = (v < 10) and string.format("%.1f", v) or string.format("%.0f", v)
+    local s = (v < 9.95 or (v >= 99.5 and v < 100)) and ns.L.PctDigits(v) or string.format("%.0f", v)
     if ns.Lang() == "en" then return s .. "%" end
     return s:gsub("%.", ",") .. " %"
 end

@@ -84,11 +84,26 @@ end
 -- tickets comme pour le pot ; ses pa restent dans la banque et ne sont pas montrées
 function L.Gold(c) return Tf("%s po", W.Group(math.floor((c or 0) / 10000))) end
 
--- « 12,0 % » (en anglais « 12.0% »)
+-- (3.3.1) le nombre d'un pourcentage (v : 12 pour 12 %), avec un point : une décimale ; sous 0,95, autant qu'il
+-- faut pour en voir le premier chiffre (« 0.02 » pour 1 ticket sur 5 000, « 0.0003 » sur un énorme jackpot), 6 au
+-- plus, sans zéro inutile au bout : une chance n'est jamais montrée à 0 (« 0,0 % » se lisait comme aucune chance) ;
+-- ni à 100 quand d'autres en ont une (99,997 donne « 99.9 »)
+function L.PctDigits(v)
+    v = v or 0
+    if v >= 99.95 and v < 100 then return "99.9" end
+    if v <= 0 or v >= 0.95 then return string.format("%.1f", math.floor(v * 10 + 0.5) / 10) end
+    local d = 1
+    while d < 6 and math.floor(v * 10 ^ d) < 1 do d = d + 1 end
+    -- (arrondi avant l'écriture, comme au-dessus : le même chiffre sur chaque PC, quelle que soit sa façon d'arrondir)
+    local s = string.format("%." .. d .. "f", math.floor(v * 10 ^ d + 0.5) / 10 ^ d)
+    if d > 1 then s = s:gsub("0+$", "") end
+    return s
+end
+-- « 12,0 % », « 0,02 % » (en anglais « 12.0% », « 0.02% »)
 local function Pct(c)
-    local v = math.floor(c * 1000 + 0.5) / 10
-    if ns.Lang() == "en" then return string.format("%.1f%%", v) end
-    return (string.format("%.1f", v):gsub("%.", ",")) .. " %"
+    local s = L.PctDigits((c or 0) * 100)
+    if ns.Lang() == "en" then return s .. "%" end
+    return (s:gsub("%.", ",")) .. " %"
 end
 L.Pct = Pct
 
@@ -4661,7 +4676,8 @@ function L:Roll()
     -- la position, en noms : vite au départ, de plus en plus lentement, le gagnant sous le cadre à 8,5 s
     local u = math.min(1, t / L.SPIN)
     local pos = list.pos and list.pos(math.min(t, L.SPIN)) or (list.last - 1) * (1 - (1 - u) ^ 3)
-    -- (3.2.0) la bande qui suit la roue avance d'un nom par part : une part fine passée vite à la fin la faisait
+    -- (3.2.0, en vue Roue ; en Liste, voir 3.3.1 plus bas) la bande qui suit la roue avance d'un nom par part :
+    -- une part fine passée vite à la fin la faisait
     -- sauter d'un nom d'un coup. Sa place est une moyenne de celles de la roue de 0,15 s avant à 0,15 s après
     -- (pondérée en triangle : elle démarre et s'arrête en douceur), rendue à la place exacte dans les 0,15 s avant
     -- l'arrêt : sans retard, la même sur chaque machine, exactement sur le gagnant à 8,5 s. (3.2.1) Ses noms
@@ -4686,12 +4702,28 @@ function L:Roll()
         end
         local tt = math.min(t, SP)
         pos = (tt >= SP) and raw(SP) or at(tt)
+        -- (3.3.1) en vue Liste, la roue n'est pas montrée : la bande ne la suit plus (ses grosses et ses fines parts
+        -- la faisaient s'arrêter puis repartir d'un coup, et son recalage final reculer un peu, vu en direct). Elle
+        -- ralentit régulièrement, de L.PACE noms par seconde jusqu'à zéro à 8,5 s, sur la même place finale : le
+        -- même gagnant au même instant que la roue, chez chacun. Passer d'une vue à l'autre pendant le tirage change
+        -- les noms montrés, jamais le gagnant
+        local listView = not (L.view == "wheel" and self.wheel)
+        if listView then
+            local stop = raw(SP)
+            local dist = math.min(L.PACE * SP / 2, math.max(0, stop - raw(0)))
+            local k = 1 - tt / SP
+            pos = stop - dist * k * k
+        end
         local wd = list.wd
         local u = 1 - tt / SP
-        -- (sa vitesse moyenne : régulière jusqu'à list.pace, puis celle de la roue)
-        local speed = wd and ((tt < (list.pace or 0)) and L.PACE or (wd.c.d * 3 * u * u / SP * wd.m.n / 360)) or 0
-        local a, b = math.max(0, tt - 0.25), math.min(SP, tt + 0.25)
-        if b - a > 0.05 then speed = math.max(speed, math.abs(raw(b) - raw(a)) / (b - a)) end
+        -- (sa vitesse moyenne : en Liste, la sienne ; en Roue, régulière jusqu'à list.pace, puis celle de la roue)
+        local speed
+        if listView then speed = L.PACE * u           -- (la sienne, jamais plus que L.PACE : toujours lisible)
+        else
+            speed = wd and ((tt < (list.pace or 0)) and L.PACE or (wd.c.d * 3 * u * u / SP * wd.m.n / 360)) or 0
+            local a, b = math.max(0, tt - 0.25), math.min(SP, tt + 0.25)
+            if b - a > 0.05 then speed = math.max(speed, math.abs(raw(b) - raw(a)) / (b - a)) end
+        end
         local goal = (t >= SP) and 1 or math.max(0, math.min(1, (40 - speed) / 25))
         -- (3.2.1, relecture) en roue, la bande montrerait jusqu'à list.pace d'autres noms que la part sous la
         -- flèche, qu'on lit sur la roue : elle n'y apparaît, en fondu, qu'une fois calée sur elle (comme en 3.2.0)
@@ -4708,6 +4740,7 @@ function L:Roll()
         reel.aid, reel.aat, reel.att = dr.id, now, t
         legible = reel.alpha
     end
+    reel.place = pos
     local landed = t >= L.SPIN
     local fade = landed and math.max(0, 1 - (t - L.SPIN) / 0.6) or 1      -- puis les autres s'effacent
     if reel.landed ~= landed then                                            -- (arrêté : ce qu'il gagne)

@@ -22,6 +22,15 @@ local STEP = 6                                -- un triangle couvre 6° au plus
 local SHADE = 0.14                            -- l'ombre du bord des parts, au bord
 local K_SPIN, K_MAX, NAME_ROOM = 10, 400, 30
 local FONT, SIZE = "Fonts\\ARIALN.TTF", 12
+-- (3.3.1) un nom dans la loupe : la pointe de la flèche est 6 points avant le bord de la roue (wheel_media.py,
+-- tip = R - 6) ; le nom finit 4 points avant elle (son ombre comprise), LENS_END avant le bord. Sa place jusqu'au
+-- bord du verre, à la hauteur d'un nom (7 de part et d'autre du milieu), moins les 5 points du bord : là, il est
+-- écrit en entier, sans fondu (un nom qui glisse vers le bord s'efface dans ces 5 points, en LENS_FADE : la police
+-- étroite du jeu ne rétrécit presque pas en petite taille, « Joueur257 » fait 43 points en taille 12, 42 en 10) ;
+-- sa plus petite taille
+local LENS_END, LENS_FADE, LENS_MIN = 6 + 4, 4, 9.5
+local LENS_ROOM = math.floor(math.sqrt(LR * LR - 7 * 7) - 5 - LENS_END)
+Wh.LENS_END, Wh.LENS_ROOM = LENS_END, LENS_ROOM      -- (pour les essais)
 Wh.R, Wh.SPIN, Wh.TURNS = R, 8.5, 5
 -- (retour du 2026-12-17 : pendant la rotation, la loupe grossit toujours 10 fois, ce qu'elle montre va à
 -- la même vitesse que la roue ; l'arrêt se fait en fondu, 0,6 s : les autres parts s'assombrissent, le
@@ -446,6 +455,40 @@ function Wh.New(parent, opts)
         local w = (self.meter.GetUnboundedStringWidth and self.meter:GetUnboundedStringWidth()) or self.meter:GetStringWidth() or 0
         self.meter:SetText("")
         return w
+    end
+    -- (3.3.1) le nom d'une part dans la loupe : sa taille, son texte et sa largeur. Il tient entre la pointe et le
+    -- bord du verre, sans fondu (LENS_ROOM) : à sa taille s'il y tient, sinon un demi-point plus petit à chaque
+    -- essai jusqu'à 9,5, sinon raccourci, coupé entre deux lettres (un pseudo peut avoir des accents). Chaque
+    -- largeur mesurée à sa taille (les tailles proches ne sont pas proportionnelles à l'écran)
+    function v:LensWidth(s, size)
+        if self.opts.width then return self.opts.width(s) * size / SIZE end
+        if size == SIZE then return self:Width(s) end
+        self.meter:SetFont(FONT, size, "")
+        local w = self:Width(s)
+        self.meter:SetFont(FONT, SIZE, "")
+        return w
+    end
+    function v:LensName(p)
+        local c = p.lens
+        if c then return c end
+        local text = p.name or p.key or "?"
+        local size, w = SIZE, p.w or self:Width(text)
+        while w > LENS_ROOM and size > LENS_MIN do
+            size = size - 0.5
+            w = self:LensWidth(text, size)
+        end
+        if w > LENS_ROOM then
+            local chars = {}
+            for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do chars[#chars + 1] = ch end
+            for n = #chars - 1, 1, -1 do
+                local cut = table.concat(chars, "", 1, n):gsub("%s+$", "") .. "…"
+                local cw = self:LensWidth(cut, size)
+                if cw <= LENS_ROOM or n == 1 then text, w = cut, cw; break end
+            end
+        end
+        c = { text = text, size = size, w = w }
+        p.lens = c
+        return c
     end
 
     -- les parts d'un tirage ou du jackpot en cours (le modèle de Wh.Model) : leurs triangles, leurs traits
@@ -906,7 +949,8 @@ function Wh.New(parent, opts)
                 end
             end
         end
-        -- les noms, alignés à 8 pixels à gauche de la pointe, chacun au milieu de sa bande (une fois par part)
+        -- les noms, alignés 4 points à gauche de la pointe (LENS_END avant le bord), chacun au milieu de sa bande (une
+        -- fois par part)
         local named = self.named or {}
         self.named = named
         for j = 1, nn do named[near[j].i] = nil end
@@ -915,8 +959,9 @@ function Wh.New(parent, opts)
             local fade = (lit and s.i ~= lit) and (1 - lift) or 1
             if fade > 0.01 and not named[s.i] then
                 local p = m.order[s.i]
-                local w = p.w or self:Width(p.name or p.key)
-                local u1 = -14
+                local ln = self:LensName(p)
+                local w = ln.w
+                local u1 = -LENS_END
                 local u0 = u1 - w
                 local t0, t1 = math.tan(rad(max(-89, s.b0))), math.tan(rad(min(89, s.b1)))
                 local top = max((k * LC + u0) * t0, (k * LC + u1) * t0)
@@ -927,7 +972,7 @@ function Wh.New(parent, opts)
                     local y = (top <= -7 and bot >= 7) and ym * (1 - centre) or ym
                     local e = abs(y) + 7
                     a = a * Clamp((LR - 2 - e) / 6)
-                    if a > 0.01 then a = a * Clamp((u0 + sqrt(max(0, LR * LR - e * e)) - 5) / 6) end
+                    if a > 0.01 then a = a * Clamp((u0 + sqrt(max(0, LR * LR - e * e)) - 5) / LENS_FADE + 1) end
                     if a > 0.01 then
                         -- (le gagnant : son encre passe en fondu à celle de sa part éclaircie, sans changer d'un coup)
                         local ink, light = Ink(self.pal, self.cols[s.i])
@@ -946,8 +991,9 @@ function Wh.New(parent, opts)
                         local fs = self.lnames:Take()
                         if fs.p ~= p then
                             fs.p = p
-                            fs:SetText(p.name or p.key)
-                            fs:SetSize(w + 4, SIZE + 6)
+                            if fs.size ~= ln.size then fs.size = ln.size; fs:SetFont(FONT, ln.size, "") end
+                            fs:SetText(ln.text)
+                            fs:SetSize(w + 4, ln.size + 6)
                         end
                         fs:ClearAllPoints()
                         fs:SetPoint("RIGHT", self, "CENTER", LC + u1, -y)

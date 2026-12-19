@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.3.1
+
+Lottery fixes: very small chances no longer show as 0%, the names of the draw slow down without jerks, and the wheel magnifier shows long names.
+
+Correctifs de la loterie : les toutes petites chances ne s'affichent plus à 0 %, les pseudos du tirage ralentissent sans à-coups, et la loupe de la roue écrit les pseudos longs.
+
 ## 3.3.0
 
 Bug fixes and new trophies to unlock.
