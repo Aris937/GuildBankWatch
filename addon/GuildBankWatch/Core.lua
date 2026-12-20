@@ -21,7 +21,7 @@
 --      connectés (gardé jusqu'à ce qu'il y en ait un), sans rien recevoir des autres.
 
 local ADDON, ns = ...
-local VERSION = "3.5.0"
+local VERSION = "3.5.1"
 local GBW = CreateFrame("Frame")
 ns.GBW = GBW
 

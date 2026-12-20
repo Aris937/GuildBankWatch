@@ -2,6 +2,12 @@
 
 The notes sent to CurseForge with each version (`## version`, then the text).
 
+## 3.5.1
+
+Lottery improvements.
+
+Améliorations de la loterie.
+
 ## 3.5.0
 
 Fixes and lottery improvements.

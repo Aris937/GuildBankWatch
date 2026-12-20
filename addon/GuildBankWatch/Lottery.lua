@@ -1443,7 +1443,7 @@ end
 -- (loterie d'avant) ses règles en quelques mots, et en une phrase
 function L.Short(dr)
     local r = dr.rules
-    if dr.kind == "j" then return Tf("Jackpot de %s, %s po le ticket", L.ShortDur(r.dur), W.Group(r.price or 1)) end
+    if dr.kind == "j" then return Tf("%s, %s po le ticket", L.ShortDur(r.dur), W.Group(r.price or 1)) end    -- (3.5.1)
     local p = Tr((r.period == "7" and "7 jours") or (r.period == "30" and "30 jours") or "depuis le dernier")
     if r.mode == "equal" then return Tf("%s, un ticket chacun", p) end
     return Tf("%s, 1 ticket par %s po", p, W.Group(r.step or 1))
@@ -3150,13 +3150,18 @@ L.COLS = {
         tip = { "Chances de gagner", "La chance de ce joueur d'être tiré : ses tickets sur tous les tickets." } },
 }
 L.PAST = {
-    { field = "date", label = "Date", w = 104 },
+    { field = "date", label = "Date", w = 102 },
     { field = "by", label = "Tiré par", w = 96 },
     { field = "rules", label = "Règles", flex = 1, min = 150 },
-    { field = "count", label = "Participants", w = 84, justify = "RIGHT" },
-    { field = "winner", label = "Gagnant", w = 110 },
+    { field = "count", label = "Participants", w = 90, justify = "RIGHT" },
+    { field = "winner", label = "Gagnant", w = 118 },
+    -- (3.5.1) les chances du gagnant ; la place prise à Règles, qui ne redit plus « Jackpot de » (L.Short), et à Lot
+    -- remis ; Participants et Gagnant plus larges qu'avant (en jeu, en Doré, « Participants » et les noms « Prénom
+    -- Nom » d'une vingtaine de lettres étaient coupés)
+    { field = "odds", label = "Chances", w = 58, justify = "RIGHT",
+        tip = { "Chances", "Les chances qu'avait le gagnant d'être tiré : ses tickets sur tous les tickets du tirage. « ? » : la liste des joueurs de ce tirage n'est pas arrivée sur ce PC." } },
     { field = "lot", label = "Lot", w = 70, justify = "RIGHT" },
-    { field = "done", label = "Lot remis", w = 86 },
+    { field = "done", label = "Lot remis", w = 78 },
 }
 -- (3.2.0) le classement des gagnants depuis le début
 L.RANK = {
@@ -3297,6 +3302,28 @@ function L.PaidText(dr, undo)
     return Tf("Lot remis le %s.", day)
 end
 
+-- (3.5.1) les chances qu'avait le gagnant d'un tirage à un seul gagnant (le jackpot ; la loterie d'avant, si elle n'en
+-- voulait qu'un) : ses tickets sur tous les tickets, d'après
+-- la liste du tirage (comme la carte du gagnant), sinon celle que le registre garde (complète, échangée entre officiers
+-- depuis la 3.3.0) ; nil si aucune ne le connaît ici
+function L.WinOdds(dr)
+    if not dr or #dr.winners ~= 1 or Want(dr) ~= 1 then return nil end
+    local key = dr.winners[1].key
+    if (dr.tickets or 0) > 0 then
+        for _, p in ipairs(dr.players or {}) do
+            if p.key == key and (p.tickets or 0) > 0 then return p.tickets / dr.tickets end
+        end
+    end
+    local e = UI.guild and L.Data(UI.guild).book[dr.id]
+    if e and e.p then
+        local list = Parsed(e.p)
+        if list.total > 0 then
+            for _, q in ipairs(list) do if q.key == key and q.tickets > 0 then return q.tickets / list.total end end
+        end
+    end
+    return nil
+end
+
 -- un tirage passé
 function L.PastFill(row, dr)
     row.date:SetText(W.Date("%d/%m à %H h %M", dr.t))
@@ -3313,6 +3340,13 @@ function L.PastFill(row, dr)
     else row.done:SetText(Tr("pas encore")); W.Color(row.done, C.orange) end
     for _, k in ipairs({ "date", "by", "rules", "count", "winner", "lot" }) do W.Color(row[k], gone and C.faint or C.text) end
     if not gone and UI.guild and L.Conflict(UI.guild, dr) then W.Color(row.date, C.orange) end
+    -- (3.5.1) les chances du gagnant, en or ; grisées pour un tirage annulé, « ? » si la liste n'est pas connue ici
+    if #dr.winners ~= 1 or Want(dr) ~= 1 then row.odds:SetText("")             -- (plusieurs gagnants, ou qu'on attend)
+    else
+        local odds = L.WinOdds(dr)
+        row.odds:SetText(odds and Pct(odds) or "?")
+        W.Color(row.odds, (gone or not odds) and C.faint or (T.dore and T.GOLD or C.accent))
+    end
     if not gone and #dr.winners == 1 then
         local m = UI.guild and UI.guild.members[dr.winners[1].key]
         W.Color(row.winner, UI.ClassColor(m and m.c))
@@ -3320,7 +3354,7 @@ function L.PastFill(row, dr)
 end
 
 function L.PastMake(row)
-    for _, c in ipairs(L.PAST) do row[c.field] = W.Text(row, F.small, C.text, c.justify) end
+    for _, c in ipairs(L.PAST) do row[c.field] = W.Text(row, (c.field == "odds") and F.body or F.small, C.text, c.justify) end
     row:SetScript("OnEnter", function(self)
         self.hl:Show()
         local dr = self.datum
@@ -5603,7 +5637,7 @@ ns.AddEN({
     ["Loterie : %s a fait un tirage le %s qui compte une partie des dons de ton tirage du %s. Regarde l'onglet Loterie avant de payer."] =
         "Lottery: %s ran a draw on %s that counts some of the deposits from your draw on %s. Check the Lottery tab before paying out.",
     -- la loterie d'avant
-    ["Jackpot de %s, %s po le ticket"] = "%s jackpot, %sg per ticket",
+    ["%s, %s po le ticket"] = "%s, %sg per ticket",
     ["7 jours"] = "7 days",
     ["30 jours"] = "30 days",
     ["depuis le dernier"] = "since the last draw",
@@ -5774,4 +5808,8 @@ ns.AddEN({
     ["Depuis le début, la guilde a fait gagner"] = "Since the start, the guild has given away",
     ["grâce aux loteries"] = "through lotteries",
     ["clic sur un tirage pour le revoir"] = "click a draw to see it again",
+    -- (3.5.1) les chances du gagnant, dans les tirages passés
+    ["Chances"] = "Odds",
+    ["Les chances qu'avait le gagnant d'être tiré : ses tickets sur tous les tickets du tirage. « ? » : la liste des joueurs de ce tirage n'est pas arrivée sur ce PC."] =
+        "The winner's chance of being drawn: their tickets out of all the draw's tickets. \"?\": this draw's player list has not reached this PC.",
 })
